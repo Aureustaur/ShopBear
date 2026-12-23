@@ -46,6 +46,8 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
   const [returnLine, setReturnLine] = useState('');
   const [returnQty, setReturnQty] = useState('1');
   const [returnAmount, setReturnAmount] = useState('');
+  const [returnTender, setReturnTender] = useState<'cash' | 'card'>('cash');
+  const [returnCardRef, setReturnCardRef] = useState('');
   const [returnDisposition, setReturnDisposition] = useState<'restock' | 'defective'>('restock');
   const returnSale = sales.find(s => s.id === returnSaleId) ?? null;
   const [busy, setBusy] = useState(false);
@@ -193,16 +195,20 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
         await request(`/api/v1/pos/sales/${encodeURIComponent(returnSale.id)}/refunds`, json('POST', {
           session_id: openSession.id,
           lines: [{ sale_line_id: returnLine, quantity: returnQty, disposition: returnDisposition, amount: returnAmount }],
-          tender: { type: 'cash', amount: returnAmount },
+          tender: returnTender === 'card'
+            ? { type: 'card', amount: returnAmount, card_reference: returnCardRef }
+            : { type: 'cash', amount: returnAmount },
         }));
-        setReturnAmount(''); setReturnQty('1');
+        setReturnAmount(''); setReturnQty('1'); setReturnCardRef('');
       }, 'Refund recorded.'); }}>
         <label>Sale<select value={returnSale?.id ?? ''} onChange={(e) => { setReturnSaleId(e.target.value); setReturnLine(''); }} required><option value="" disabled>Choose a sale</option>{sales.map(s => <option key={s.id} value={s.id}>No. {s.number} ({s.total})</option>)}</select></label>
         <label>Line<select value={returnLine} onChange={(e) => setReturnLine(e.target.value)} required><option value="" disabled>Choose a line</option>{(returnSale?.lines ?? []).map(l => <option key={l.id} value={l.id}>{l.quantity} x {l.description} ({l.line_total})</option>)}</select></label>
         <label>Quantity<input inputMode="decimal" value={returnQty} onChange={(e) => setReturnQty(e.target.value)} required /></label>
         <label>Disposition<select value={returnDisposition} onChange={(e) => setReturnDisposition(e.target.value as 'restock' | 'defective')}><option value="restock">Restock</option><option value="defective">Defective</option></select></label>
         <label>Refund amount<input inputMode="decimal" value={returnAmount} onChange={(e) => setReturnAmount(e.target.value)} required /></label>
-        <button type="submit" disabled={busy || !canWrite || !openSession || !returnLine}>Refund cash</button>
+        <label>Refund tender<select value={returnTender} onChange={(e) => setReturnTender(e.target.value as 'cash' | 'card')}><option value="cash">Cash</option><option value="card">Card</option></select></label>
+        {returnTender === 'card' && <label>Card reference<input value={returnCardRef} onChange={(e) => setReturnCardRef(e.target.value)} required /></label>}
+        <button type="submit" disabled={busy || !canWrite || !openSession || !returnLine || (returnTender === 'card' && !returnCardRef)}>Refund {returnTender}</button>
       </form>
     </section>
 

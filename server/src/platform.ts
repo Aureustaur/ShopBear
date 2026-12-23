@@ -23,7 +23,7 @@ const timezone = z.string().min(1).max(100).refine((value) => {
 export const locationFields = {
   name: z.string().trim().min(1).max(200), code: z.string().trim().min(1).max(40), timezone,
   address_line1: shortText.nullable(), address_line2: shortText.nullable(), city: shortText.nullable(),
-  region: shortText.nullable(), postal_code: shortText.nullable(), country: shortText.nullable(),
+  region: shortText.nullable(), county: shortText.nullable(), postal_code: shortText.nullable(), country: shortText.nullable(),
   phone: shortText.nullable(), email: shortText.nullable(), is_active: z.boolean(),
 };
 export const createLocationInput = z.object(locationFields).partial().extend({ name: locationFields.name, code: locationFields.code }).strict();

@@ -45,7 +45,7 @@ describe('inventory integration', () => {
       if (db) {
         try {
           // A failed setup can leave fewer migrations applied; each down is safe when none remain.
-          for (let i = 0; i < 9; i++) await migrate(db, 'down');
+          for (let i = 0; i < 10; i++) await migrate(db, 'down');
         } finally { await db.destroy(); }
       }
     } finally {

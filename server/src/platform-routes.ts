@@ -26,7 +26,7 @@ const brandingQuery = { type: 'object', properties: { location_id: { type: 'stri
 const locationProperties = {
   name: { type: 'string', minLength: 1, maxLength: 200 }, code: { type: 'string', minLength: 1, maxLength: 40 },
   timezone: { type: 'string', minLength: 1, maxLength: 100 }, is_active: { type: 'boolean' },
-  ...Object.fromEntries(['address_line1', 'address_line2', 'city', 'region', 'postal_code', 'country', 'phone', 'email'].map((key) => [key, nullableString])),
+  ...Object.fromEntries(['address_line1', 'address_line2', 'city', 'region', 'county', 'postal_code', 'country', 'phone', 'email'].map((key) => [key, nullableString])),
 };
 const locationResponse = { type: 'object', additionalProperties: true, properties: { id: { type: 'string', format: 'uuid' }, ...locationProperties } };
 const idParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } };

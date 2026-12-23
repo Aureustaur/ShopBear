@@ -10,6 +10,8 @@ import { registerInventoryRoutes } from './inventory-routes.js';
 import { registerWorkOrderRoutes } from './work-orders-routes.js';
 import { registerProcurementRoutes } from './procurement-routes.js';
 import { registerPosRoutes } from './pos-routes.js';
+import { registerTaxRoutes } from './tax-routes.js';
+import { registerInvoiceRoutes } from './invoices-routes.js';
 
 const healthResponse = z.object({
   status: z.enum(['ok', 'unavailable']),
@@ -56,5 +58,7 @@ export async function buildApp(db: Kysely<unknown>) {
   await registerWorkOrderRoutes(app, db);
   await registerProcurementRoutes(app, db);
   await registerPosRoutes(app, db);
+  await registerTaxRoutes(app, db);
+  await registerInvoiceRoutes(app, db);
   return app;
 }

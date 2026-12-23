@@ -1,0 +1,91 @@
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { Kysely } from 'kysely';
+import { z } from 'zod';
+import { principal } from './auth-routes.js';
+import { PlatformError, uuid } from './platform.js';
+import { productTypes, taxLevels } from './tax.js';
+import {
+  createInvoiceInput, createPaymentInput, voidInvoiceInput, listInvoices, createInvoice, getInvoice, addInvoicePayment, voidInvoice,
+} from './invoices.js';
+
+const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
+const str = { type: 'string' };
+const id = { type: 'string', format: 'uuid' };
+const nullableId = { type: ['string', 'null'], format: 'uuid' };
+const nullableString = { type: ['string', 'null'] };
+const timestamp = { type: 'string', format: 'date-time' };
+const numericString = { type: 'string', description: 'Decimal value returned as a string' };
+const moneySchema = { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }], description: 'Money amount, up to two decimal places' };
+const priceSchema = { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,4})?$' }, { type: 'number', minimum: 0 }], description: 'Unit price, up to four decimal places' };
+const quantitySchema = { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,3})?$' }, { type: 'number', exclusiveMinimum: 0 }], description: 'Positive decimal quantity, up to three decimal places' };
+const error = obj({ error: str }, ['error']);
+const errors = { 400: error, 401: error, 403: error, 404: error, 409: error, 503: error };
+const result = (schema: object, status = 200): Record<number, object> => ({ ...errors, [status]: schema });
+const arrayOf = (items: object) => ({ type: 'array', items });
+const params = obj({ id }, ['id']);
+const locationQuery = obj({ location_id: id }, ['location_id']);
+const parsedId = (request: FastifyRequest) => z.object({ id: uuid }).parse(request.params).id;
+const locationInput = z.object({ location_id: uuid }).strict();
+
+const lineBody = obj({
+  product_id: id, description: { type: 'string', minLength: 1, maxLength: 200 }, product_type: { type: 'string', enum: [...productTypes] },
+  quantity: quantitySchema, unit_price: priceSchema, unit_cost: priceSchema,
+}, ['quantity', 'unit_price']);
+const invoiceBody = obj({
+  location_id: id, customer_id: id,
+  lines: { type: 'array', minItems: 1, maxItems: 200, items: lineBody },
+}, ['location_id', 'lines']);
+const paymentBody = obj({
+  amount: moneySchema, method: { type: 'string', enum: ['cash', 'card', 'check', 'bank_transfer', 'other'] },
+  reference: { type: ['string', 'null'], maxLength: 4000 },
+}, ['amount', 'method']);
+const voidBody = obj({ reason: { type: ['string', 'null'], maxLength: 4000 } });
+
+const invoiceLineResponse = obj({
+  id, organization_id: id, location_id: id, invoice_id: id, line_no: { type: 'integer' }, product_id: nullableId,
+  product_type: { type: 'string', enum: [...productTypes] }, description: str, quantity: numericString, unit_price: numericString,
+  unit_cost: nullableString, line_subtotal: numericString, taxable: { type: 'boolean' }, tax_amount: numericString, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'invoice_id', 'line_no', 'product_id', 'product_type', 'description', 'quantity', 'unit_price', 'unit_cost', 'line_subtotal', 'taxable', 'tax_amount', 'created_at'], true);
+const taxLineResponse = obj({
+  id, organization_id: id, location_id: id, invoice_id: id, jurisdiction_level: { type: 'string', enum: [...taxLevels] },
+  jurisdiction_name: str, rate: numericString, taxable_amount: numericString, tax_amount: numericString, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'invoice_id', 'jurisdiction_level', 'jurisdiction_name', 'rate', 'taxable_amount', 'tax_amount', 'created_at'], true);
+const paymentResponse = obj({
+  id, organization_id: id, location_id: id, invoice_id: id, amount: numericString, method: str, reference: nullableString, created_by: nullableId, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'invoice_id', 'amount', 'method', 'reference', 'created_by', 'created_at'], true);
+const voidResponse = obj({
+  id, organization_id: id, location_id: id, invoice_id: id, reason: nullableString, voided_by: nullableId, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'invoice_id', 'reason', 'voided_by', 'created_at'], true);
+const invoiceResponse = obj({
+  id, organization_id: id, location_id: id, customer_id: nullableId, number: str, customer_name: str, customer_tax_exempt: { type: 'boolean' },
+  location_name: str, location_jurisdiction: { type: 'object', additionalProperties: true }, subtotal: numericString, tax_total: numericString,
+  total: numericString, created_by: nullableId, created_at: timestamp, balance_due: numericString,
+  lines: arrayOf(invoiceLineResponse), tax_lines: arrayOf(taxLineResponse), payments: arrayOf(paymentResponse),
+  voided: { anyOf: [voidResponse, { type: 'null' }] },
+}, ['id', 'organization_id', 'location_id', 'customer_id', 'number', 'customer_name', 'customer_tax_exempt', 'location_name', 'location_jurisdiction',
+  'subtotal', 'tax_total', 'total', 'created_by', 'created_at', 'balance_due', 'lines', 'tax_lines', 'payments', 'voided'], true);
+const invoiceSummaryResponse = obj({
+  id, organization_id: id, location_id: id, customer_id: nullableId, number: str, customer_name: str, customer_tax_exempt: { type: 'boolean' },
+  location_name: str, subtotal: numericString, tax_total: numericString, total: numericString, paid: numericString, balance_due: numericString,
+  voided: { type: 'boolean' }, created_by: nullableId, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'customer_id', 'number', 'customer_name', 'customer_tax_exempt', 'location_name', 'subtotal',
+  'tax_total', 'total', 'paid', 'balance_due', 'voided', 'created_by', 'created_at'], true);
+
+export async function registerInvoiceRoutes(app: FastifyInstance, db: Kysely<unknown>): Promise<void> {
+  const actorOf = (request: FastifyRequest) => {
+    const p = principal(request);
+    if (!p) throw new PlatformError('Sign in required', 401);
+    return p;
+  };
+
+  app.get('/api/v1/invoices', { schema: { summary: 'List invoices at a location', querystring: locationQuery, response: result(arrayOf(invoiceSummaryResponse)) } }, async request =>
+    listInvoices(db, actorOf(request), locationInput.parse(request.query).location_id));
+  app.post('/api/v1/invoices', { schema: { summary: 'Create an immutable invoice with frozen lines and tax snapshot', body: invoiceBody, response: result(invoiceResponse, 201) } }, async (request, reply) =>
+    reply.code(201).send(await createInvoice(db, actorOf(request), createInvoiceInput.parse(request.body))));
+  app.get('/api/v1/invoices/:id', { schema: { summary: 'Get an invoice snapshot with lines, tax breakdown, and payments', params, response: result(invoiceResponse) } }, async request =>
+    getInvoice(db, actorOf(request), parsedId(request)));
+  app.post('/api/v1/invoices/:id/payments', { schema: { summary: 'Record an invoice payment', params, body: paymentBody, response: result(invoiceResponse) } }, async request =>
+    addInvoicePayment(db, actorOf(request), parsedId(request), createPaymentInput.parse(request.body)));
+  app.post('/api/v1/invoices/:id/void', { schema: { summary: 'Void an invoice without changing its snapshot', params, body: voidBody, response: result(invoiceResponse) } }, async request =>
+    voidInvoice(db, actorOf(request), parsedId(request), voidInvoiceInput.parse(request.body ?? {})));
+}

@@ -18,6 +18,8 @@ Baseline: **`v0.1.0`** (aligned with [SPEC.md](SPEC.md)).
   - Built: registers, open/close sessions with cash variance, walk-in sales with cash and card tenders, split tenders, restock and defective returns, and Z-reports.
   - Not built yet: store credit tender, cash-drawer kick, thermal receipt printing, and tax (`tax_amount` is stored as 0).
 - [ ] Multi-jurisdiction tax engine and immutable financial invoice snapshots
+  - Built: per-location state/county/city tax rules with effective dates, per-item-type taxability, customer tax-exempt override, tax engine (state + county + city stacking), and immutable invoices with frozen line, customer, jurisdiction, and tax snapshots, append-only payments, balance due, and append-only voids.
+  - Not built yet: PDF generation, email delivery, print support, deposits, POS tax integration (`tax_amount` stays 0), and tax filing or liability reports.
 - [ ] Shift clock and billable work-order job timers
 
 ## Phase 3 — Reporting, Online Sync & Operations

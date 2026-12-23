@@ -240,7 +240,7 @@ See [ROADMAP.md](ROADMAP.md) for the full phased plan derived from [SPEC.md](SPE
 | **Phase 1 Core** | Multi-location platform, branding/themes, auth/RBAC/PINs, CRM & assets, inventory & barcodes | In progress (`v0.1.0`) |
 | **Phase 1 Finish** | Work orders, job lifecycle, quotes, and estimates | Work orders, quotes, and sales tasks complete |
 | **Phase 2** | Procurement & receiving complete; OTC POS core complete (store credit, drawer kick, and thermal printing pending); tax engine and immutable invoice snapshots complete (PDF/email delivery and POS tax pending); time clock and job timers complete (live sync, scheduling, and payroll processing pending) | In progress |
-| **Phase 3** | Expense ledger, P&L, tax liability and inventory valuation reports complete (receipt uploads, recurring expenses, and CSV export pending); sales tasks, e-commerce sync & fulfillment, automated backups & admin console | In progress |
+| **Phase 3** | Expense ledger, P&L, tax liability and inventory valuation reports complete (receipt uploads, recurring expenses, and CSV export pending); sales tasks; e-commerce inbound order webhook and fulfillment queue (store connectors, outbound sync, stock deduction at ship, retry queue, and shipping labels pending), automated backups & admin console | In progress |
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>
 

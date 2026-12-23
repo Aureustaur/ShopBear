@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { for (let i = 0; i < 12; i++) await migrate(db, 'down'); }
+        if (migrated) { for (let i = 0; i < 13; i++) await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -622,6 +622,10 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
+    const fulfillment = await sql<{ orders: string | null; lines: string | null; events: string | null; receipts: string | null }>`SELECT to_regclass('online_orders')::text AS orders, to_regclass('online_order_lines')::text AS lines,
+      to_regclass('online_order_events')::text AS events, to_regclass('webhook_receipts')::text AS receipts`.execute(db);
+    expect(fulfillment.rows[0]).toEqual({ orders: null, lines: null, events: null, receipts: null });
     await migrate(db, 'down');
     const expenses = await sql<{ expenses: string | null; expense_voids: string | null }>`SELECT to_regclass('expenses')::text AS expenses, to_regclass('expense_voids')::text AS expense_voids`.execute(db);
     expect(expenses.rows[0]).toEqual({ expenses: null, expense_voids: null });

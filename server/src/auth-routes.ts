@@ -53,7 +53,8 @@ export async function registerAuth(app: FastifyInstance, db: Kysely<unknown>): P
       if (p && (!bearer || p.kind === 'api_key')) authData.set(request,p);
     }
     const p = principal(request);
-    if (!['GET','HEAD','OPTIONS'].includes(request.method) && (p?.kind !== 'api_key' || request.headers.origin)) requireSameOrigin(request);
+    // Commerce webhooks are server-to-server calls with no browser Origin; they use an HMAC signature instead.
+    if (!request.url.startsWith('/api/v1/webhooks/commerce/') && !['GET','HEAD','OPTIONS'].includes(request.method) && (p?.kind !== 'api_key' || request.headers.origin)) requireSameOrigin(request);
   });
   const login = async (request: FastifyRequest, reply: {header:(key:string,value:string)=>unknown}, method:'password'|'pin'|'badge', identifier:string, password='') => {
     const result = await signIn(db,method,identifier,password,request.ip);

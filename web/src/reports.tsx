@@ -35,6 +35,8 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [asOf, setAsOf] = useState(today());
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [voidingId, setVoidingId] = useState<string | null>(null);
+  const [voidReason, setVoidReason] = useState('');
 
   async function run(action: () => Promise<void>) {
     setBusy(true); onBusyChange(true); setError(null);
@@ -64,11 +66,13 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     });
   }
 
-  async function voidExpense(expense: Expense) {
-    const reason = window.prompt('Reason for voiding this expense?');
+  async function voidExpense(event: React.FormEvent, expense: Expense) {
+    event.preventDefault();
+    const reason = voidReason.trim();
     if (!reason) return;
     await run(async () => {
       await request(`/api/v1/expenses/${expense.id}/void`, json('POST', { reason }));
+      setVoidingId(null); setVoidReason('');
       setExpenses(await request<Expense[]>(`/api/v1/expenses?location_id=${locationId}&from=${from}&to=${to}`));
     });
   }
@@ -111,7 +115,13 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <td>{expense.expense_date}</td><td>{expense.vendor_name ?? '-'}</td><td>{expense.category}</td><td>{expense.description}</td>
             <td>{expense.amount}</td><td>{expense.tax_amount}</td>
             <td>{expense.voided ? `Voided: ${expense.void_reason ?? ''}` : 'Active'}</td>
-            <td>{canExpenseManage && !expense.voided && <button type="button" className="secondary" disabled={busy} onClick={() => void voidExpense(expense)}>Void</button>}</td>
+            <td>{canExpenseManage && !expense.voided && (voidingId === expense.id
+              ? <form onSubmit={event => void voidExpense(event, expense)} aria-label={`Void expense ${expense.description}`} className="row-actions">
+                <label className="field">Reason for voiding<input required maxLength={400} value={voidReason} disabled={busy} onChange={event => setVoidReason(event.target.value)} /></label>
+                <button disabled={busy || !voidReason.trim()}>Confirm void</button>
+                <button type="button" className="secondary" disabled={busy} onClick={() => { setVoidingId(null); setVoidReason(''); }}>Cancel</button>
+              </form>
+              : <button type="button" className="secondary" disabled={busy} onClick={() => { setVoidingId(expense.id); setVoidReason(''); }}>Void</button>)}</td>
           </tr>)}</tbody>
         </table>
       </>}

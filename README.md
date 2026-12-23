@@ -101,7 +101,7 @@ flowchart TD
 | Path | Responsibility |
 | :--- | :--- |
 | `assets/` | Bear Built logo, icon, raster derivatives, and dark/light footer badges |
-| `db/migrations/` | Versioned, reversible Kysely PostgreSQL migrations (`0001`–`0008`) |
+| `db/migrations/` | Versioned, reversible Kysely PostgreSQL migrations (`0001`–`0009`) |
 | `server/src/` | Fastify app, auth/RBAC, platform/branding, CRM, inventory, work order, and procurement modules |
 | `server/test/` | Vitest integration and unit test suites |
 | `web/src/` | React 19 UI, CSS custom-property theme engine, and views |
@@ -230,7 +230,7 @@ See [ROADMAP.md](ROADMAP.md) for the full phased plan derived from [SPEC.md](SPE
 | :--- | :--- | :--- |
 | **Phase 1 Core** | Multi-location platform, branding/themes, auth/RBAC/PINs, CRM & assets, inventory & barcodes | In progress (`v0.1.0`) |
 | **Phase 1 Finish** | Work orders, job lifecycle, quotes, and estimates | Work orders, quotes, and sales tasks complete |
-| **Phase 2** | Procurement & receiving complete; OTC POS, multi-jurisdiction tax engine, immutable invoicing, time clock | In progress |
+| **Phase 2** | Procurement & receiving complete; OTC POS core complete (store credit, drawer kick, and thermal printing pending); multi-jurisdiction tax engine, immutable invoicing, time clock | In progress |
 | **Phase 3** | Expense ledger & P&L, sales tasks, e-commerce sync & fulfillment, automated backups & admin console | Planned |
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>

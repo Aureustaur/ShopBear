@@ -272,6 +272,63 @@ export async function createReservation(db:Kysely<unknown>,p:Principal,input:Res
   return db.transaction().execute(trx=>reserveStock(trx,p,input));
 }
 type Reservation = {id:string;location_id:string;product_id:string;bin_id:string|null;inventory_unit_id:string|null;quantity:string;status:string;reference_type:string;reference_id:string};
+// POS stock helpers. The caller owns the transaction and has checked POS access.
+export type PosStockInput = {locationId:string;productId:string;binId:string|null;unitId:string|null;quantity:string;referenceType:string;referenceId:string};
+// Removes stock for a walk-in sale and returns the average cost used for the sale line.
+export async function posSaleStock(trx:Transaction<unknown>,p:Principal,input:PosStockInput):Promise<{unitCost:string;unitSourceCost:string|null}> {
+  const prod=await product(trx,p,input.productId,true);
+  await bin(trx,p,input.locationId,input.binId); await stockLock(trx,p,input.locationId,input.productId);
+  if(prod.product_type==='part_bulk') {
+    if(input.unitId) throw new PlatformError('Bulk sale lines cannot specify a unit');
+    const updated=await sql`UPDATE stock_levels SET quantity_on_hand=quantity_on_hand-${input.quantity}::numeric,updated_at=now()
+      WHERE location_id=${input.locationId} AND product_id=${input.productId} AND bin_id IS NOT DISTINCT FROM ${input.binId}::uuid
+      AND quantity_on_hand-${input.quantity}::numeric >= COALESCE((SELECT sum(quantity) FROM stock_reservations WHERE location_id=${input.locationId} AND product_id=${input.productId} AND bin_id IS NOT DISTINCT FROM ${input.binId}::uuid AND inventory_unit_id IS NULL AND status='active'),0) RETURNING id`.execute(trx);
+    if(!updated.rows.length) throw new PlatformError('Insufficient available stock',409);
+    const avg=await cost(trx,p,input.locationId,input.productId);
+    await movement(trx,p,input.locationId,input.productId,input.binId,null,'pos_sale',`-${input.quantity}`,avg,null,input.referenceType,input.referenceId,null);
+    return {unitCost:avg,unitSourceCost:null};
+  }
+  if(prod.product_type==='part_serialized') {
+    if(!input.unitId || Number(input.quantity)!==1) throw new PlatformError('Select one serialized unit');
+    const unit=(await sql<{unit_cost:string}>`UPDATE inventory_units SET status='sold' WHERE id=${input.unitId} AND organization_id=${p.orgId} AND location_id=${input.locationId} AND product_id=${input.productId} AND bin_id IS NOT DISTINCT FROM ${input.binId}::uuid AND status='in_stock' RETURNING unit_cost`.execute(trx)).rows[0];
+    if(!unit) throw new PlatformError('Unit not available',409);
+    const avg=await cost(trx,p,input.locationId,input.productId);
+    // Removals never carry a source cost (inventory_movements check). The unit cost is kept on the sale line.
+    await movement(trx,p,input.locationId,input.productId,input.binId,input.unitId,'pos_sale','-1',avg,null,input.referenceType,input.referenceId,null);
+    return {unitCost:avg,unitSourceCost:unit.unit_cost};
+  }
+  throw new PlatformError('Product does not track stock');
+}
+// Puts a sold item back into sellable stock. Restock only; defective items use posDefectiveUnit.
+export async function posRestockStock(trx:Transaction<unknown>,p:Principal,input:PosStockInput,sourceCost:string):Promise<void> {
+  const prod=await product(trx,p,input.productId,true);
+  await bin(trx,p,input.locationId,input.binId); await stockLock(trx,p,input.locationId,input.productId);
+  if(prod.product_type==='part_bulk') {
+    if(input.unitId) throw new PlatformError('Bulk return lines cannot specify a unit');
+    const average=await receiveCost(trx,p,input.locationId,input.productId,input.quantity,sourceCost);
+    await sql`INSERT INTO stock_levels(organization_id,location_id,product_id,bin_id) VALUES (${p.orgId},${input.locationId},${input.productId},${input.binId}) ON CONFLICT(location_id,product_id,bin_id) DO NOTHING`.execute(trx);
+    const level=(await sql`UPDATE stock_levels SET quantity_on_hand=quantity_on_hand+${input.quantity}::numeric,updated_at=now()
+      WHERE location_id=${input.locationId} AND product_id=${input.productId} AND bin_id IS NOT DISTINCT FROM ${input.binId}::uuid RETURNING id`.execute(trx)).rows[0];
+    if(!level) throw new Error('Return stock update failed');
+    await movement(trx,p,input.locationId,input.productId,input.binId,null,'pos_return',input.quantity,average,null,input.referenceType,input.referenceId,sourceCost);
+    return;
+  }
+  if(prod.product_type==='part_serialized') {
+    if(!input.unitId || Number(input.quantity)!==1) throw new PlatformError('Select one serialized unit');
+    const unit=(await sql<{unit_cost:string}>`UPDATE inventory_units SET status='in_stock' WHERE id=${input.unitId} AND organization_id=${p.orgId} AND location_id=${input.locationId} AND product_id=${input.productId} AND bin_id IS NOT DISTINCT FROM ${input.binId}::uuid AND status='sold' RETURNING unit_cost`.execute(trx)).rows[0];
+    if(!unit) throw new PlatformError('Unit is not sold',409);
+    const average=await receiveCost(trx,p,input.locationId,input.productId,'1',unit.unit_cost);
+    await movement(trx,p,input.locationId,input.productId,input.binId,input.unitId,'pos_return','1',average,null,input.referenceType,input.referenceId,unit.unit_cost);
+    return;
+  }
+  throw new PlatformError('Product does not track stock');
+}
+// Marks a sold serialized unit defective. It does not add to sellable stock.
+export async function posDefectiveUnit(trx:Transaction<unknown>,p:Principal,input:PosStockInput):Promise<void> {
+  if(!input.unitId) return;
+  const unit=(await sql`UPDATE inventory_units SET status='defective' WHERE id=${input.unitId} AND organization_id=${p.orgId} AND location_id=${input.locationId} AND product_id=${input.productId} AND status='sold' RETURNING id`.execute(trx)).rows[0];
+  if(!unit) throw new PlatformError('Unit is not sold',409);
+}
 export async function listReservations(db:DB,p:Principal,location:string,productId:string|undefined):Promise<Row[]> {
   return (await sql<Row>`SELECT * FROM stock_reservations WHERE organization_id=${p.orgId} AND location_id=${location} AND (${productId ?? null}::uuid IS NULL OR product_id=${productId ?? null}::uuid) ORDER BY created_at DESC,id`.execute(db)).rows;
 }

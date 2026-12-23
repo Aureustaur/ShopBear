@@ -15,6 +15,8 @@ Baseline: **`v0.1.0`** (aligned with [SPEC.md](SPEC.md)).
 
 - [x] Procurement, vendors, reorder queue, Purchase Orders, and receiving workflow
 - [ ] Over-the-Counter (OTC) POS, cash registers, split tenders, returns, and Z-reports
+  - Built: registers, open/close sessions with cash variance, walk-in sales with cash and card tenders, split tenders, restock and defective returns, and Z-reports.
+  - Not built yet: store credit tender, cash-drawer kick, thermal receipt printing, and tax (`tax_amount` is stored as 0).
 - [ ] Multi-jurisdiction tax engine and immutable financial invoice snapshots
 - [ ] Shift clock and billable work-order job timers
 

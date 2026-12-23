@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); }
+        if (migrated) { for (let i = 0; i < 9; i++) await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -622,6 +622,9 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
+    const pos = await sql<{ table: string | null }>`SELECT to_regclass('pos_sales')::text AS table`.execute(db);
+    expect(pos.rows[0]?.table).toBeNull();
     await migrate(db, 'down');
     const procurement = await sql<{ table: string | null; vendors: string | null; receipts: string | null }>`SELECT to_regclass('purchase_orders')::text AS table, to_regclass('vendors')::text AS vendors, to_regclass('goods_receipts')::text AS receipts`.execute(db);
     expect(procurement.rows[0]).toEqual({ table: null, vendors: null, receipts: null });

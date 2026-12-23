@@ -1,0 +1,217 @@
+import { useEffect, useState, type FormEvent } from 'react';
+
+type Request = <T>(url: string, init?: RequestInit) => Promise<T>;
+type Register = { id: string; code: string; name: string };
+type Session = {
+  id: string; register_id: string; register_code: string; status: 'open' | 'closed'; opening_cash: string;
+  expected_cash: string | null; counted_cash: string | null; variance: string | null; opened_at: string; closed_at: string | null;
+};
+type Product = { id: string; name: string; sku: string; product_type: string; default_sale_price: string };
+type SaleLine = {
+  id: string; product_id: string; description: string; sku: string; quantity: string; unit_price: string; line_total: string;
+  inventory_unit_id: string | null;
+};
+type Sale = { id: string; number: string; total: string; change_due: string; created_at: string; lines: SaleLine[] };
+type Draft = { product_id: string; description: string; quantity: string; unit_price: string };
+type ZReport = {
+  sales_count: number; gross_sales: string; tax_amount: string; refunds: string; net_sales: string;
+  tenders: { cash_sales: string; card_sales: string; cash_refunds: string; card_refunds: string };
+  expected_cash: string | null; counted_cash: string | null; variance: string | null;
+};
+
+const json = (method: string, body?: unknown): RequestInit => ({ method, ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
+const msg = (error: unknown) => error instanceof Error ? error.message : 'Request failed.';
+const money = (value: string) => Number(value).toFixed(2);
+
+export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange }: {
+  locationId: string | null; canWrite: boolean; canRegisters: boolean; request: Request; onBusyChange: (busy: boolean) => void;
+}) {
+  const [registers, setRegisters] = useState<Register[]>([]);
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [sales, setSales] = useState<Sale[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [openSession, setOpenSession] = useState<Session | null>(null);
+  const [registerId, setRegisterId] = useState('');
+  const [openingCash, setOpeningCash] = useState('0.00');
+  const [countedCash, setCountedCash] = useState('');
+  const [search, setSearch] = useState('');
+  const [lines, setLines] = useState<Draft[]>([]);
+  const [cashTendered, setCashTendered] = useState('');
+  const [cardAmount, setCardAmount] = useState('');
+  const [cardRef, setCardRef] = useState('');
+  const [newCode, setNewCode] = useState('');
+  const [newName, setNewName] = useState('');
+  const [zReport, setZReport] = useState<ZReport | null>(null);
+  const [returnSaleId, setReturnSaleId] = useState('');
+  const [returnLine, setReturnLine] = useState('');
+  const [returnQty, setReturnQty] = useState('1');
+  const [returnAmount, setReturnAmount] = useState('');
+  const [returnDisposition, setReturnDisposition] = useState<'restock' | 'defective'>('restock');
+  const returnSale = sales.find(s => s.id === returnSaleId) ?? null;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const location = locationId ? `location_id=${encodeURIComponent(locationId)}` : '';
+
+  async function reload(signal?: AbortSignal) {
+    if (!locationId) return;
+    const [r, s, sa, p] = await Promise.all([
+      request<Register[]>(`/api/v1/pos/registers?${location}`, { signal }),
+      request<Session[]>(`/api/v1/pos/sessions?${location}`, { signal }),
+      request<Sale[]>(`/api/v1/pos/sales?${location}`, { signal }),
+      request<Product[]>(`/api/v1/inventory/products`, { signal }),
+    ]);
+    setRegisters(r);
+    setSessions(s);
+    setSales(sa);
+    setProducts(p.filter(item => item.product_type === 'part_bulk' || item.product_type === 'part_serialized'));
+    setOpenSession(s.find(item => item.status === 'open') ?? null);
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setError(null);
+    reload(controller.signal).catch(err => { if (!controller.signal.aborted) setError(msg(err)); });
+    return () => controller.abort();
+  }, [locationId]);
+
+  useEffect(() => { onBusyChange(busy); }, [busy, onBusyChange]);
+
+  async function run(action: () => Promise<void>, done: string) {
+    setBusy(true); setError(null); setMessage(null);
+    try {
+      await action();
+      await reload();
+      setMessage(done);
+    } catch (err) { setError(msg(err)); } finally { setBusy(false); }
+  }
+
+  function addByScan(event: FormEvent) {
+    event.preventDefault();
+    const term = search.trim().toLowerCase();
+    const found = products.find(item => item.sku.toLowerCase() === term) ?? products.find(item => item.name.toLowerCase().includes(term));
+    if (!found) { setError('No stocked product matches that search.'); return; }
+    setError(null);
+    setLines(current => [...current, { product_id: found.id, description: found.name, quantity: '1', unit_price: found.default_sale_price }]);
+    setSearch('');
+  }
+
+  const total = lines.reduce((sum, line) => sum + Number(line.quantity || 0) * Number(line.unit_price || 0), 0);
+  const cardValue = Number(cardAmount || 0);
+  const cashKept = Math.max(0, total - cardValue);
+  const change = Math.max(0, Number(cashTendered || 0) - cashKept);
+
+  return <main className="page">
+    <h1>Point of sale</h1>
+    {error && <p className="error" role="alert">{error}</p>}
+    {message && <p role="status">{message}</p>}
+
+    {!openSession && <section>
+      <h2>Open a register</h2>
+      {canRegisters && <form onSubmit={(event) => { event.preventDefault(); if (!locationId) return; void run(async () => {
+        await request('/api/v1/pos/registers', json('POST', { location_id: locationId, code: newCode, name: newName }));
+        setNewCode(''); setNewName('');
+      }, 'Register created.'); }}>
+        <label>Code<input value={newCode} onChange={(e) => setNewCode(e.target.value)} required /></label>
+        <label>Name<input value={newName} onChange={(e) => setNewName(e.target.value)} required /></label>
+        <button type="submit" disabled={busy}>Add register</button>
+      </form>}
+      <form onSubmit={(event) => { event.preventDefault(); if (!locationId || !registerId) return; void run(async () => {
+        await request('/api/v1/pos/sessions', json('POST', { location_id: locationId, register_id: registerId, opening_cash: openingCash }));
+      }, 'Session opened.'); }}>
+        <label>Register<select value={registerId} onChange={(e) => setRegisterId(e.target.value)} required><option value="" disabled>Choose a register</option>{registers.map(r => <option key={r.id} value={r.id}>{r.code} {r.name}</option>)}</select></label>
+        <label>Opening cash<input inputMode="decimal" value={openingCash} onChange={(e) => setOpeningCash(e.target.value)} required /></label>
+        <button type="submit" disabled={busy || !canWrite || !registerId}>Open session</button>
+      </form>
+    </section>}
+
+    {openSession && <section>
+      <h2>Sale on {openSession.register_code}</h2>
+      <form onSubmit={addByScan}>
+        <label>Scan or search product<input value={search} onChange={(e) => setSearch(e.target.value)} autoFocus /></label>
+        <button type="submit" className="secondary">Add line</button>
+      </form>
+      <table><thead><tr><th>Item</th><th>Qty</th><th>Price</th><th>Line</th><th /></tr></thead><tbody>
+        {lines.map((line, index) => <tr key={index}>
+          <td>{line.description}</td>
+          <td><input inputMode="decimal" aria-label="Quantity" value={line.quantity} onChange={(e) => setLines(c => c.map((x, i) => i === index ? { ...x, quantity: e.target.value } : x))} /></td>
+          <td><input inputMode="decimal" aria-label="Unit price" value={line.unit_price} onChange={(e) => setLines(c => c.map((x, i) => i === index ? { ...x, unit_price: e.target.value } : x))} /></td>
+          <td>{money(String(Number(line.quantity || 0) * Number(line.unit_price || 0)))}</td>
+          <td><button type="button" className="secondary" onClick={() => setLines(c => c.filter((_, i) => i !== index))}>Remove</button></td>
+        </tr>)}
+      </tbody></table>
+      <p>Total {money(String(total))}. Cash kept {money(String(cashKept))}. Change {money(String(change))}.</p>
+      <form onSubmit={(event) => { event.preventDefault(); if (!lines.length) return; void run(async () => {
+        const tenders: { type: string; amount: string; card_reference?: string }[] = [];
+        if (cardValue > 0) tenders.push({ type: 'card', amount: cardAmount, card_reference: cardRef });
+        if (Number(cashTendered || 0) > 0) tenders.push({ type: 'cash', amount: cashTendered });
+        await request('/api/v1/pos/sales', json('POST', {
+          session_id: openSession.id, lines: lines.map(l => ({ product_id: l.product_id, quantity: l.quantity, unit_price: l.unit_price })), tenders,
+        }));
+        setLines([]); setCashTendered(''); setCardAmount(''); setCardRef('');
+      }, 'Sale completed.'); }}>
+        <label>Cash tendered<input inputMode="decimal" value={cashTendered} onChange={(e) => setCashTendered(e.target.value)} /></label>
+        <label>Card amount<input inputMode="decimal" value={cardAmount} onChange={(e) => setCardAmount(e.target.value)} /></label>
+        <label>Card reference<input value={cardRef} onChange={(e) => setCardRef(e.target.value)} /></label>
+        <button type="submit" disabled={busy || !canWrite || !lines.length}>Finish sale</button>
+      </form>
+    </section>}
+
+    {openSession && <section>
+      <h2>Close session</h2>
+      <form onSubmit={(event) => { event.preventDefault(); void run(async () => {
+        await request(`/api/v1/pos/sessions/${encodeURIComponent(openSession.id)}/close`, json('POST', { counted_cash: countedCash }));
+        const report = await request<ZReport>(`/api/v1/pos/sessions/${encodeURIComponent(openSession.id)}/z-report`);
+        setZReport(report);
+        setCountedCash('');
+      }, 'Session closed.'); }}>
+        <label>Counted cash<input inputMode="decimal" value={countedCash} onChange={(e) => setCountedCash(e.target.value)} required /></label>
+        <button type="submit" disabled={busy || !canWrite}>Close and show Z-report</button>
+      </form>
+    </section>}
+
+    {zReport && <section aria-label="Z-report">
+      <h2>Z-report</h2>
+      <dl>
+        <dt>Sales</dt><dd>{zReport.sales_count}</dd>
+        <dt>Gross sales</dt><dd>{zReport.gross_sales}</dd>
+        <dt>Tax</dt><dd>{zReport.tax_amount}</dd>
+        <dt>Refunds</dt><dd>{zReport.refunds}</dd>
+        <dt>Net sales</dt><dd>{zReport.net_sales}</dd>
+        <dt>Cash sales</dt><dd>{zReport.tenders.cash_sales}</dd>
+        <dt>Card sales</dt><dd>{zReport.tenders.card_sales}</dd>
+        <dt>Expected cash</dt><dd>{zReport.expected_cash ?? '-'}</dd>
+        <dt>Counted cash</dt><dd>{zReport.counted_cash ?? '-'}</dd>
+        <dt>Variance</dt><dd>{zReport.variance ?? '-'}</dd>
+      </dl>
+    </section>}
+
+    <section>
+      <h2>Return or refund</h2>
+      <form onSubmit={(event) => { event.preventDefault(); if (!openSession || !returnSale || !returnLine) return; void run(async () => {
+        await request(`/api/v1/pos/sales/${encodeURIComponent(returnSale.id)}/refunds`, json('POST', {
+          session_id: openSession.id,
+          lines: [{ sale_line_id: returnLine, quantity: returnQty, disposition: returnDisposition, amount: returnAmount }],
+          tender: { type: 'cash', amount: returnAmount },
+        }));
+        setReturnAmount(''); setReturnQty('1');
+      }, 'Refund recorded.'); }}>
+        <label>Sale<select value={returnSale?.id ?? ''} onChange={(e) => { setReturnSaleId(e.target.value); setReturnLine(''); }} required><option value="" disabled>Choose a sale</option>{sales.map(s => <option key={s.id} value={s.id}>No. {s.number} ({s.total})</option>)}</select></label>
+        <label>Line<select value={returnLine} onChange={(e) => setReturnLine(e.target.value)} required><option value="" disabled>Choose a line</option>{(returnSale?.lines ?? []).map(l => <option key={l.id} value={l.id}>{l.quantity} x {l.description} ({l.line_total})</option>)}</select></label>
+        <label>Quantity<input inputMode="decimal" value={returnQty} onChange={(e) => setReturnQty(e.target.value)} required /></label>
+        <label>Disposition<select value={returnDisposition} onChange={(e) => setReturnDisposition(e.target.value as 'restock' | 'defective')}><option value="restock">Restock</option><option value="defective">Defective</option></select></label>
+        <label>Refund amount<input inputMode="decimal" value={returnAmount} onChange={(e) => setReturnAmount(e.target.value)} required /></label>
+        <button type="submit" disabled={busy || !canWrite || !openSession || !returnLine}>Refund cash</button>
+      </form>
+    </section>
+
+    <section>
+      <h2>Recent sales</h2>
+      <table><thead><tr><th>No.</th><th>Total</th><th>Change</th><th>Lines</th></tr></thead><tbody>
+        {sales.map(sale => <tr key={sale.id}><td>{sale.number}</td><td>{sale.total}</td><td>{sale.change_due}</td><td>{sale.lines.map(l => `${l.quantity} x ${l.description}`).join(', ')}</td></tr>)}
+      </tbody></table>
+      <p>{sessions.length} session(s) at this location.</p>
+    </section>
+  </main>;
+}

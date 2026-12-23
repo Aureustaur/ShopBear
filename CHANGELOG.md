@@ -5,6 +5,7 @@ All notable changes to ShopBear are documented in this file.
 ## Unreleased
 
 ### Added
+* **OTC POS (Slice 7):** Registers and register sessions with opening and counted cash, expected cash and variance, walk-in sales with stock removal and cash or card tenders (split tenders allowed; cash overpayment gives change), returns and refunds with restock or defective disposition, and per-session Z-reports (`0009_otc_pos.ts`). Sale lines and refunds are immutable snapshots. New permissions: `pos.read`, `pos.write`, and `pos.registers.manage`. Not built: store credit, cash-drawer kick, thermal printing, and tax (`tax_amount` is 0).
 * **Procurement & receiving (Slice 6):** Organization-wide vendors and vendor-product links (`0008_procurement.ts`), location-scoped reorder queue with preferred-vendor selection, draft purchase orders grouped by vendor, PO lifecycle (`draft` → `ordered` → `partial`/`received`, or cancelled), and immutable goods receipts. Receiving supports barcode lookup, bin placement, serialized units, and damaged/quarantine dispositions without moving stock. New permissions: `procurement.read`, `procurement.write`, and `procurement.receive`.
 
 ## v0.1.0 — 2026-12-23

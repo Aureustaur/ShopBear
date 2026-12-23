@@ -1,0 +1,168 @@
+import { randomBytes } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { InjectOptions } from 'light-my-request';
+import pg from 'pg';
+import { sql, type Kysely } from 'kysely';
+import { buildApp } from '../src/app.js';
+import { createDatabase } from '../src/database.js';
+import { migrate } from '../src/migrations.js';
+import { seed } from '../src/seed.js';
+import { createFirstAdmin } from '../src/first-admin.js';
+
+// A new database on the dedicated test server keeps this file independent of other workers.
+const testUrl = process.env.TEST_DATABASE_URL;
+if (!testUrl) throw new Error('TEST_DATABASE_URL must point to a dedicated test database ending in _test');
+const base = new URL(testUrl);
+if (!decodeURIComponent(base.pathname.slice(1)).endsWith('_test') || process.env.DATABASE_URL === testUrl) {
+  throw new Error('TEST_DATABASE_URL must be a separate database ending in _test');
+}
+const databaseName = `reports_${randomBytes(8).toString('hex')}_test`;
+const isolatedUrl = new URL(testUrl);
+isolatedUrl.pathname = `/${databaseName}`;
+let created = false;
+let db: Kysely<unknown> | undefined;
+let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+const password = 'reports-test-password';
+
+describe('expenses and financial reports integration', () => {
+  beforeAll(async () => {
+    const admin = new pg.Client({ connectionString: testUrl });
+    try {
+      await admin.connect();
+      await admin.query(`CREATE DATABASE "${databaseName}"`);
+      created = true;
+    } finally { await admin.end(); }
+    process.env.AUTH_SECRET = 'test-only-auth-secret-at-least-32-bytes-long';
+    db = createDatabase(isolatedUrl.toString());
+    await migrate(db, 'up');
+    await seed(db);
+    await createFirstAdmin(db, 'Report Admin', 'report-admin@example.test', password);
+    app = await buildApp(db);
+  });
+  afterAll(async () => {
+    try {
+      if (app) await app.close();
+      if (db) {
+        try {
+          // A failed setup can leave fewer migrations applied; each down is safe when none remain.
+          for (let i = 0; i < 12; i++) await migrate(db, 'down');
+        } finally { await db.destroy(); }
+      }
+    } finally {
+      if (created) {
+        const admin = new pg.Client({ connectionString: testUrl });
+        try { await admin.connect(); await admin.query(`DROP DATABASE "${databaseName}"`); }
+        finally { await admin.end(); }
+      }
+    }
+  });
+
+  it('records expenses, voids them, reports P&L, tax, valuation, and enforces access rules', async () => {
+    if (!app || !db) throw new Error('Reports test setup failed');
+    const server = app;
+    const login = await server.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { origin: 'http://localhost:80' }, payload: { email: 'report-admin@example.test', password } });
+    expect(login.statusCode).toBe(200);
+    const cookie = String(login.headers['set-cookie']).split(';')[0];
+    const inject = (options: InjectOptions) => server.inject({ ...options, headers: { ...options.headers, cookie, origin: 'http://localhost:80' } });
+    const loginAs = async (email: string) => {
+      const response = await server.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { origin: 'http://localhost:80' }, payload: { email, password } });
+      expect(response.statusCode).toBe(200);
+      const sessionCookie = String(response.headers['set-cookie']).split(';')[0];
+      return (options: InjectOptions) => server.inject({ ...options, headers: { ...options.headers, cookie: sessionCookie, origin: 'http://localhost:80' } });
+    };
+    const location: string = login.json().active_location_id;
+    for (const [name, email, role] of [['Report Manager', 'report-manager@example.test', 'Manager'], ['Report Tech', 'report-tech@example.test', 'Tech'], ['Report Counter', 'report-counter@example.test', 'Counter']] as const) {
+      expect((await inject({ method: 'POST', url: '/api/v1/users', payload: { display_name: name, email, password, role, location_id: location } })).statusCode).toBe(201);
+    }
+    const managerInject = await loginAs('report-manager@example.test');
+    const techInject = await loginAs('report-tech@example.test');
+    const counterInject = await loginAs('report-counter@example.test');
+
+    // Products: a bulk belt at cost 5.00 (stock 5 at 5.00) and a serialized pump at cost 100.00.
+    const belt = await inject({ method: 'POST', url: '/api/v1/inventory/products', payload: { sku: 'RPT-BELT', name: 'Report belt', product_type: 'part_bulk', default_sale_price: '20.00', default_cost: '5.0000' } });
+    expect(belt.statusCode).toBe(201);
+    const beltId: string = belt.json().id;
+    expect((await inject({ method: 'POST', url: '/api/v1/inventory/adjustments', payload: { location_id: location, product_id: beltId, quantity: '5', unit_cost: '5.0000', reason: 'opening' } })).statusCode).toBe(201);
+    const pump = await inject({ method: 'POST', url: '/api/v1/inventory/products', payload: { sku: 'RPT-PUMP', name: 'Report pump', product_type: 'part_serialized', default_sale_price: '150.00', default_cost: '100.0000' } });
+    expect(pump.statusCode).toBe(201);
+    const pumpId: string = pump.json().id;
+    const unitRes = await inject({ method: 'POST', url: '/api/v1/inventory/units', payload: { location_id: location, product_id: pumpId, serial_number: 'RPT-SN-1', unit_cost: '100.0000' } });
+    expect(unitRes.statusCode).toBe(201);
+
+    // Expenses: create, list, role checks.
+    expect((await counterInject({ method: 'POST', url: '/api/v1/expenses', payload: { location_id: location, expense_date: '2026-12-10', category: 'utilities', description: 'Power bill', amount: '30.00' } })).statusCode).toBe(201);
+    const expense = await managerInject({ method: 'POST', url: '/api/v1/expenses', payload: { location_id: location, expense_date: '2026-12-11', category: 'rent', description: 'Rent test', amount: '500.00' } });
+    expect(expense.statusCode).toBe(201);
+    const expenseId: string = expense.json().id;
+    expect((await techInject({ method: 'POST', url: '/api/v1/expenses', payload: { location_id: location, expense_date: '2026-12-10', category: 'other', description: 'Denied', amount: '1.00' } })).statusCode).toBe(403);
+    expect((await techInject({ method: 'GET', url: `/api/v1/expenses?location_id=${location}` })).statusCode).toBe(403);
+    expect((await counterInject({ method: 'GET', url: `/api/v1/expenses?location_id=${location}` })).statusCode).toBe(200);
+    const listed = await managerInject({ method: 'GET', url: `/api/v1/expenses?location_id=${location}&from=2026-12-01&to=2026-12-31` });
+    expect(listed.statusCode).toBe(200);
+    expect(listed.json()).toHaveLength(2);
+
+    // Void: counter cannot void, manager can. A second void is rejected. Rent is excluded from P&L after void.
+    expect((await counterInject({ method: 'POST', url: `/api/v1/expenses/${expenseId}/void`, payload: { reason: 'Mistake' } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: `/api/v1/expenses/${expenseId}/void`, payload: { reason: 'Entered twice' } })).statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: `/api/v1/expenses/${expenseId}/void`, payload: { reason: 'Again' } })).statusCode).toBe(409);
+    const afterVoid = await managerInject({ method: 'GET', url: `/api/v1/expenses?location_id=${location}` });
+    expect(afterVoid.json().find((row: { id: string }) => row.id === expenseId)).toMatchObject({ voided: true, void_reason: 'Entered twice' });
+
+    // Trigger: expense rows cannot be updated or deleted.
+    await expect(sql`UPDATE expenses SET amount=1 WHERE id=${expenseId}`.execute(db)).rejects.toThrow(/immutable/);
+    await expect(sql`DELETE FROM expenses WHERE id=${expenseId}`.execute(db)).rejects.toThrow(/immutable/);
+
+    // Known dataset, December 2026:
+    // POS: sell 2 belts at 20.00 (cost 5.00 each) = 40.00 revenue, 10.00 cost.
+    const sale = await managerInject({ method: 'POST', url: '/api/v1/pos/registers', payload: { location_id: location, code: 'RPT1', name: 'Report register' } });
+    expect(sale.statusCode).toBe(201);
+    const session = await managerInject({ method: 'POST', url: '/api/v1/pos/sessions', payload: { location_id: location, register_id: sale.json().id, opening_cash: '0.00' } });
+    expect(session.statusCode).toBe(201);
+    const sessionId: string = session.json().id;
+    const sold = await managerInject({ method: 'POST', url: '/api/v1/pos/sales', payload: { session_id: sessionId, lines: [{ product_id: beltId, quantity: '2', unit_price: '20.00' }], tenders: [{ type: 'cash', amount: '40.00' }] } });
+    expect(sold.statusCode).toBe(201);
+    const soldLineId: string = sold.json().lines[0].id;
+    // Refund 1 belt back to stock: refund 20.00, cost 5.00 returned.
+    const refund = await managerInject({ method: 'POST', url: `/api/v1/pos/sales/${sold.json().id}/refunds`, payload: { session_id: sessionId, lines: [{ sale_line_id: soldLineId, quantity: '1', disposition: 'restock', amount: '20.00' }], tender: { type: 'cash', amount: '20.00' } } });
+    expect(refund.statusCode).toBe(201);
+
+    // Invoice: one pump at 100.00 with cost 40.00, paid in full (no tax rules, so tax is 0).
+    const customer = await managerInject({ method: 'POST', url: '/api/v1/customers', payload: { location_id: location, type: 'individual', display_name: 'Report customer' } });
+    expect(customer.statusCode).toBe(201);
+    const invoice = await managerInject({ method: 'POST', url: '/api/v1/invoices', payload: { location_id: location, customer_id: customer.json().id, lines: [{ description: 'Service part', quantity: '1', unit_price: '100.00', unit_cost: '40.0000', product_type: 'part_bulk' }] } });
+    expect(invoice.statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: `/api/v1/invoices/${invoice.json().id}/payments`, payload: { amount: '100.00', method: 'cash' } })).statusCode).toBe(200);
+
+    // P&L (date-independent dataset: use a wide range that covers today's sales and the expenses).
+    const pnl = await managerInject({ method: 'GET', url: `/api/v1/reports/pnl?location_id=${location}&from=2000-01-01&to=2100-01-01` });
+    expect(pnl.statusCode).toBe(200);
+    // Revenue = POS 40.00 - refund 20.00 + invoice paid 100.00 (tax 0) = 120.00.
+    // COGS = POS sold 10.00 - restocked 5.00 + invoice cost 40.00 = 45.00.
+    // Expenses = 30.00 (power bill). The rent row was voided and is excluded.
+    expect(pnl.json()).toMatchObject({ revenue: '120.00', cogs: '45.00', expenses: '30.00', net: '45.00' });
+    expect(pnl.json().expenses_by_category).toEqual([{ category: 'utilities', amount: '30.00', count: 1 }]);
+
+    // Tax liability: no invoice tax rules exist in this test, so no jurisdiction rows.
+    const tax = await managerInject({ method: 'GET', url: `/api/v1/reports/tax-liability?location_id=${location}&from=2000-01-01&to=2100-01-01` });
+    expect(tax.statusCode).toBe(200);
+    expect(tax.json()).toMatchObject({ rows: [], total_tax_collected: '0.00' });
+
+    // Inventory valuation: belts 5 - 2 sold + 1 restocked = 4 at 5.00 average cost = 20.00. The pump unit is in stock at 100.00.
+    const valuation = await managerInject({ method: 'GET', url: `/api/v1/reports/inventory-valuation?location_id=${location}` });
+    expect(valuation.statusCode).toBe(200);
+    const beltRow = valuation.json().rows.find((row: { sku: string }) => row.sku === 'RPT-BELT');
+    expect(beltRow).toMatchObject({ bulk_quantity: '4.000', average_cost: '5.000000', value: '20.00' });
+    expect(Number(valuation.json().total_value)).toBeGreaterThan(0);
+    expect(unitRes.statusCode).toBe(201);
+
+    // RBAC for reports: manager reads; counter and tech are denied.
+    expect((await managerInject({ method: 'GET', url: `/api/v1/reports/pnl?location_id=${location}` })).statusCode).toBe(200);
+    expect((await counterInject({ method: 'GET', url: `/api/v1/reports/pnl?location_id=${location}` })).statusCode).toBe(403);
+    expect((await techInject({ method: 'GET', url: `/api/v1/reports/tax-liability?location_id=${location}` })).statusCode).toBe(403);
+    expect((await counterInject({ method: 'GET', url: `/api/v1/reports/inventory-valuation?location_id=${location}` })).statusCode).toBe(403);
+
+    // Audit rows exist for expense writes.
+    const audit = (await sql<{ action: string }>`SELECT action FROM audit_logs WHERE action IN ('expense.create','expense.void')`.execute(db)).rows.map(row => row.action);
+    expect(audit).toEqual(expect.arrayContaining(['expense.create', 'expense.void']));
+  });
+});

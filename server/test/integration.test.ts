@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { for (let i = 0; i < 11; i++) await migrate(db, 'down'); }
+        if (migrated) { for (let i = 0; i < 12; i++) await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -622,6 +622,9 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
+    const expenses = await sql<{ expenses: string | null; expense_voids: string | null }>`SELECT to_regclass('expenses')::text AS expenses, to_regclass('expense_voids')::text AS expense_voids`.execute(db);
+    expect(expenses.rows[0]).toEqual({ expenses: null, expense_voids: null });
     await migrate(db, 'down');
     const timeclock = await sql<{ shifts: string | null; timers: string | null }>`SELECT to_regclass('shift_entries')::text AS shifts, to_regclass('job_timers')::text AS timers`.execute(db);
     expect(timeclock.rows[0]).toEqual({ shifts: null, timers: null });

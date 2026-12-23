@@ -27,5 +27,7 @@ Baseline: **`v0.1.0`** (aligned with [SPEC.md](SPEC.md)).
 ## Phase 3 — Reporting, Online Sync & Operations
 
 - [ ] Expense ledger, P&L summaries, tax liability reports, and inventory valuation
+  - Built: append-only expense ledger with voids (manager only), P&L summary (revenue, COGS, expenses, net), tax liability by jurisdiction from invoice snapshots, and inventory valuation at weighted average cost.
+  - Not built yet: receipt photo/PDF uploads, editing expenses, recurring expenses, accrual accounting, tax filing forms, multi-currency, balance sheet, cash flow, store credit, e-commerce revenue, and CSV/PDF export (JSON only). POS sales tax is 0, so it is not in tax liability.
 - [ ] E-commerce webhook sync and pick/pack/ship fulfillment queue
 - [ ] Automated local `pg_dump` backups, encrypted offsite sync, and admin console

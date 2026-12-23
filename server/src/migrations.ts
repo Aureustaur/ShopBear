@@ -11,10 +11,11 @@ import * as procurement from '../../db/migrations/0008_procurement.js';
 import * as otcPos from '../../db/migrations/0009_otc_pos.js';
 import * as taxInvoices from '../../db/migrations/0010_tax_invoices.js';
 import * as timeclock from '../../db/migrations/0011_timeclock.js';
+import * as expensesReports from '../../db/migrations/0012_expenses_reports.js';
 
 const provider: MigrationProvider = {
   async getMigrations() {
-    return { '0001_extensions': extensions, '0002_platform_branding': platformBranding, '0003_auth_rbac': authRbac, '0004_pin_failure_window': pinFailureWindow, '0005_crm': crm, '0006_inventory': inventory, '0007_work_orders': workOrders, '0008_procurement': procurement, '0009_otc_pos': otcPos, '0010_tax_invoices': taxInvoices, '0011_timeclock': timeclock };
+    return { '0001_extensions': extensions, '0002_platform_branding': platformBranding, '0003_auth_rbac': authRbac, '0004_pin_failure_window': pinFailureWindow, '0005_crm': crm, '0006_inventory': inventory, '0007_work_orders': workOrders, '0008_procurement': procurement, '0009_otc_pos': otcPos, '0010_tax_invoices': taxInvoices, '0011_timeclock': timeclock, '0012_expenses_reports': expensesReports };
   },
 };
 

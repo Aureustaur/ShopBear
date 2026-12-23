@@ -1,0 +1,277 @@
+import { randomBytes } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { InjectOptions } from 'light-my-request';
+import pg from 'pg';
+import { sql, type Kysely } from 'kysely';
+import { buildApp } from '../src/app.js';
+import { createDatabase } from '../src/database.js';
+import { migrate } from '../src/migrations.js';
+import { seed } from '../src/seed.js';
+import { createFirstAdmin } from '../src/first-admin.js';
+import { roundTimerMinutes, timerHours } from '../src/timeclock.js';
+
+// A new database on the dedicated test server keeps this file independent of other workers.
+const testUrl = process.env.TEST_DATABASE_URL;
+if (!testUrl) throw new Error('TEST_DATABASE_URL must point to a dedicated test database ending in _test');
+const base = new URL(testUrl);
+if (!decodeURIComponent(base.pathname.slice(1)).endsWith('_test') || process.env.DATABASE_URL === testUrl) {
+  throw new Error('TEST_DATABASE_URL must be a separate database ending in _test');
+}
+const databaseName = `timeclock_${randomBytes(8).toString('hex')}_test`;
+const isolatedUrl = new URL(testUrl);
+isolatedUrl.pathname = `/${databaseName}`;
+let created = false;
+let db: Kysely<unknown> | undefined;
+let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+const password = 'timeclock-test-password';
+
+describe('time clock and job timers integration', () => {
+  beforeAll(async () => {
+    const admin = new pg.Client({ connectionString: testUrl });
+    try {
+      await admin.connect();
+      await admin.query(`CREATE DATABASE "${databaseName}"`);
+      created = true;
+    } finally { await admin.end(); }
+    process.env.AUTH_SECRET = 'test-only-auth-secret-at-least-32-bytes-long';
+    db = createDatabase(isolatedUrl.toString());
+    await migrate(db, 'up');
+    await seed(db);
+    await createFirstAdmin(db, 'Time Admin', 'time-admin@example.test', password);
+    app = await buildApp(db);
+  });
+  afterAll(async () => {
+    try {
+      if (app) await app.close();
+      if (db) {
+        try {
+          // A failed setup can leave fewer migrations applied; each down is safe when none remain.
+          for (let i = 0; i < 11; i++) await migrate(db, 'down');
+        } finally { await db.destroy(); }
+      }
+    } finally {
+      if (created) {
+        const admin = new pg.Client({ connectionString: testUrl });
+        try { await admin.connect(); await admin.query(`DROP DATABASE "${databaseName}"`); }
+        finally { await admin.end(); }
+      }
+    }
+  });
+
+  it('runs shifts, breaks, payroll, job timers, efficiency, and access rules', async () => {
+    if (!app || !db) throw new Error('Time clock test setup failed');
+    const server = app;
+    const login = await server.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { origin: 'http://localhost:80' }, payload: { email: 'time-admin@example.test', password } });
+    expect(login.statusCode).toBe(200);
+    const cookie = String(login.headers['set-cookie']).split(';')[0];
+    const inject = (options: InjectOptions) => server.inject({ ...options, headers: { ...options.headers, cookie, origin: 'http://localhost:80' } });
+    const loginAs = async (email: string) => {
+      const response = await server.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { origin: 'http://localhost:80' }, payload: { email, password } });
+      expect(response.statusCode).toBe(200);
+      const sessionCookie = String(response.headers['set-cookie']).split(';')[0];
+      return (options: InjectOptions) => server.inject({ ...options, headers: { ...options.headers, cookie: sessionCookie, origin: 'http://localhost:80' } });
+    };
+    const location: string = login.json().active_location_id;
+    for (const [name, email, role] of [['Time Manager', 'time-manager@example.test', 'Manager'], ['Time Tech', 'time-tech@example.test', 'Tech'], ['Time Counter', 'time-counter@example.test', 'Counter']] as const) {
+      expect((await inject({ method: 'POST', url: '/api/v1/users', payload: { display_name: name, email, password, role, location_id: location } })).statusCode).toBe(201);
+    }
+    const managerInject = await loginAs('time-manager@example.test');
+    const techInject = await loginAs('time-tech@example.test');
+    const counterInject = await loginAs('time-counter@example.test');
+
+    const database = db;
+    const orgId = (await sql<{ id: string }>`SELECT id FROM organizations LIMIT 1`.execute(database)).rows[0]?.id;
+    const userId = async (email: string) => (await sql<{ id: string }>`SELECT id FROM users WHERE email=${email}`.execute(database)).rows[0]?.id ?? '';
+    const techUserId = await userId('time-tech@example.test');
+    const counterUserId = await userId('time-counter@example.test');
+    const managerUserId = await userId('time-manager@example.test');
+    expect(orgId).toBeTruthy();
+    expect(techUserId && counterUserId && managerUserId).toBeTruthy();
+
+    // Work orders: one at the active location and one at another location.
+    const customer = await inject({ method: 'POST', url: '/api/v1/customers', payload: { location_id: location, type: 'individual', display_name: 'Timer Customer' } });
+    expect(customer.statusCode).toBe(201);
+    const workOrder = await inject({ method: 'POST', url: '/api/v1/work-orders', payload: { location_id: location, customer_id: customer.json().id } });
+    expect(workOrder.statusCode).toBe(201);
+    const workOrderId: string = workOrder.json().id;
+    const otherLocation = await inject({ method: 'POST', url: '/api/v1/locations', payload: { name: 'Time Other', code: 'TIME-OTH', timezone: 'UTC' } });
+    expect(otherLocation.statusCode).toBe(201);
+    const otherCustomer = await inject({ method: 'POST', url: '/api/v1/customers', payload: { location_id: otherLocation.json().id, type: 'individual', display_name: 'Other Timer Customer' } });
+    expect(otherCustomer.statusCode).toBe(201);
+    const otherOrder = await inject({ method: 'POST', url: '/api/v1/work-orders', payload: { location_id: otherLocation.json().id, customer_id: otherCustomer.json().id } });
+    expect(otherOrder.statusCode).toBe(201);
+    const otherOrderId: string = otherOrder.json().id;
+
+    // Shift clock: counter clocks in; a second open shift is rejected.
+    const clockIn = await counterInject({ method: 'POST', url: '/api/v1/timeclock/shifts/clock-in', payload: { location_id: location, note: 'Morning' } });
+    expect(clockIn.statusCode).toBe(201);
+    expect(clockIn.json()).toMatchObject({ location_id: location, note: 'Morning', clocked_out_at: null });
+    const shiftId: string = clockIn.json().id;
+    expect((await counterInject({ method: 'POST', url: '/api/v1/timeclock/shifts/clock-in', payload: { location_id: location } })).statusCode).toBe(409);
+
+    const current = await counterInject({ method: 'GET', url: '/api/v1/timeclock/shifts/current' });
+    expect(current.statusCode).toBe(200);
+    expect(current.json().shift.id).toBe(shiftId);
+    expect(current.json().open_break).toBeNull();
+
+    // Tech cannot start a break on another user's shift.
+    expect((await techInject({ method: 'POST', url: `/api/v1/timeclock/shifts/${shiftId}/breaks/start` })).statusCode).toBe(403);
+    const breakStart = await counterInject({ method: 'POST', url: `/api/v1/timeclock/shifts/${shiftId}/breaks/start` });
+    expect(breakStart.statusCode).toBe(201);
+    expect(breakStart.json().ended_at).toBeNull();
+    const breakId: string = breakStart.json().id;
+    expect((await counterInject({ method: 'POST', url: `/api/v1/timeclock/shifts/${shiftId}/breaks/start` })).statusCode).toBe(409);
+    const currentBreak = await counterInject({ method: 'GET', url: '/api/v1/timeclock/shifts/current' });
+    expect(currentBreak.json().open_break.id).toBe(breakId);
+
+    // Clock out while a break is open is rejected.
+    const blocked = await counterInject({ method: 'POST', url: '/api/v1/timeclock/shifts/clock-out', payload: {} });
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.json().error).toContain('break');
+    const breakEnd = await counterInject({ method: 'POST', url: `/api/v1/timeclock/shifts/${shiftId}/breaks/end` });
+    expect(breakEnd.statusCode).toBe(200);
+    expect(breakEnd.json().ended_at).toBeTruthy();
+    expect((await counterInject({ method: 'POST', url: `/api/v1/timeclock/shifts/${shiftId}/breaks/end` })).statusCode).toBe(409);
+
+    // Tech clocks in and forgets to clock out. A manager with timeclock.manage clocks the shift out with a reason.
+    const techShift = await techInject({ method: 'POST', url: '/api/v1/timeclock/shifts/clock-in', payload: { location_id: location } });
+    expect(techShift.statusCode).toBe(201);
+    const techShiftId: string = techShift.json().id;
+    expect((await counterInject({ method: 'POST', url: '/api/v1/timeclock/shifts/clock-out', payload: { user_id: techUserId, reason: 'Not mine' } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/timeclock/shifts/clock-out', payload: { user_id: techUserId } })).statusCode).toBe(400);
+    const managerClose = await managerInject({ method: 'POST', url: '/api/v1/timeclock/shifts/clock-out', payload: { user_id: techUserId, reason: 'Forgot to clock out' } });
+    expect(managerClose.statusCode).toBe(200);
+    expect(managerClose.json()).toMatchObject({ clocked_out_reason: 'Forgot to clock out', clocked_out_by: managerUserId });
+    expect(managerClose.json().clocked_out_at).toBeTruthy();
+
+    // Counter clocks out. A second clock-out finds no open shift.
+    const selfClose = await counterInject({ method: 'POST', url: '/api/v1/timeclock/shifts/clock-out', payload: {} });
+    expect(selfClose.statusCode).toBe(200);
+    expect(selfClose.json().clocked_out_by).toBe(counterUserId);
+    expect((await counterInject({ method: 'POST', url: '/api/v1/timeclock/shifts/clock-out', payload: {} })).statusCode).toBe(404);
+
+    // Shift list: a manager sees all shifts at the location; a counter sees only their own.
+    const allShifts = await managerInject({ method: 'GET', url: `/api/v1/timeclock/shifts?location_id=${location}` });
+    expect(allShifts.statusCode).toBe(200);
+    expect(allShifts.json()).toHaveLength(2);
+    expect(allShifts.json().map((row: { id: string }) => row.id)).toEqual(expect.arrayContaining([shiftId, techShiftId]));
+    const ownShifts = await counterInject({ method: 'GET', url: `/api/v1/timeclock/shifts?location_id=${location}` });
+    expect(ownShifts.json()).toHaveLength(1);
+    expect(ownShifts.json()[0]).toMatchObject({ user_id: counterUserId, user_name: 'Time Counter', break_minutes: 0, adjustment_minutes: 0 });
+
+    // Adjustments are manager-only and reject zero minutes.
+    expect((await counterInject({ method: 'POST', url: `/api/v1/timeclock/shifts/${shiftId}/adjustments`, payload: { minutes: 15, reason: 'Denied' } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: `/api/v1/timeclock/shifts/${shiftId}/adjustments`, payload: { minutes: 0, reason: 'None' } })).statusCode).toBe(400);
+    const adjustment = await managerInject({ method: 'POST', url: `/api/v1/timeclock/shifts/${shiftId}/adjustments`, payload: { minutes: 15, reason: 'Missed break' } });
+    expect(adjustment.statusCode).toBe(201);
+    expect(adjustment.json()).toMatchObject({ shift_entry_id: shiftId, minutes: 15, reason: 'Missed break' });
+    expect((await counterInject({ method: 'POST', url: `/api/v1/timeclock/shifts/${shiftId}/adjustments`, payload: { minutes: -5, reason: 'Too long' } })).statusCode).toBe(403);
+
+    // A fixed closed shift with a 30-minute break and a +10-minute adjustment gives exact payroll totals.
+    // 09:00 to 17:00 = 480 minutes, minus 30 break = 450 worked, plus 10 adjustment = 460 total.
+    const fixedShift = (await sql<{ id: string }>`INSERT INTO shift_entries(organization_id, location_id, user_id, clocked_in_at, clocked_out_at, note)
+      VALUES (${orgId}, ${location}, ${techUserId}, '2026-01-10T09:00:00Z', '2026-01-10T17:00:00Z', 'Fixed test shift') RETURNING id`.execute(db)).rows[0];
+    expect(fixedShift?.id).toBeTruthy();
+    const fixedShiftId = String(fixedShift?.id);
+    await sql`INSERT INTO shift_breaks(organization_id, location_id, shift_entry_id, started_at, ended_at)
+      VALUES (${orgId}, ${location}, ${fixedShiftId}, '2026-01-10T12:00:00Z', '2026-01-10T12:30:00Z')`.execute(db);
+    await sql`INSERT INTO shift_adjustments(organization_id, location_id, shift_entry_id, minutes, reason)
+      VALUES (${orgId}, ${location}, ${fixedShiftId}, 10, 'Fixed test adjustment')`.execute(db);
+    const day = await managerInject({ method: 'GET', url: `/api/v1/timeclock/shifts?location_id=${location}&from=2026-01-10&to=2026-01-10` });
+    expect(day.statusCode).toBe(200);
+    expect(day.json()).toHaveLength(1);
+    expect(day.json()[0]).toMatchObject({ id: fixedShiftId, user_name: 'Time Tech', shift_minutes: 480, break_minutes: 30, worked_minutes: 450, adjustment_minutes: 10 });
+
+    // Payroll CSV is manager-only and returns one row per closed shift.
+    expect((await techInject({ method: 'GET', url: `/api/v1/timeclock/payroll.csv?location_id=${location}&from=2026-01-10&to=2026-01-10` })).statusCode).toBe(403);
+    expect((await counterInject({ method: 'GET', url: `/api/v1/timeclock/payroll.csv?location_id=${location}&from=2026-01-10&to=2026-01-10` })).statusCode).toBe(403);
+    const csv = await managerInject({ method: 'GET', url: `/api/v1/timeclock/payroll.csv?location_id=${location}&from=2026-01-10&to=2026-01-10` });
+    expect(csv.statusCode).toBe(200);
+    expect(csv.headers['content-type']).toContain('text/csv');
+    const csvLines = csv.body.trim().split('\n');
+    expect(csvLines[0]).toBe('user,clocked_in,clocked_out,break_minutes,worked_minutes,adjustment_minutes,total_minutes');
+    expect(csvLines).toHaveLength(2);
+    const cells = (csvLines[1] ?? '').split(',');
+    expect(cells[0]).toBe('Time Tech');
+    expect(cells[1]).toBe('2026-01-10T09:00:00.000Z');
+    expect(cells[2]).toBe('2026-01-10T17:00:00.000Z');
+    expect(cells.slice(3)).toEqual(['30', '450', '10', '460']);
+    expect((await managerInject({ method: 'GET', url: `/api/v1/timeclock/payroll.csv?location_id=${location}&from=2026-13-40` })).statusCode).toBe(400);
+
+    // Job timers: start, duplicate rejection, wrong location, stop, rounding, and labor lines.
+    const timer1 = await techInject({ method: 'POST', url: '/api/v1/timeclock/timers/start', payload: { work_order_id: workOrderId, note: 'First' } });
+    expect(timer1.statusCode).toBe(201);
+    expect(timer1.json()).toMatchObject({ work_order_id: workOrderId, location_id: location, stopped_at: null, note: 'First' });
+    const timer1Id: string = timer1.json().id;
+    expect((await techInject({ method: 'POST', url: '/api/v1/timeclock/timers/start', payload: { work_order_id: workOrderId } })).statusCode).toBe(409);
+    const currentTimer = await techInject({ method: 'GET', url: '/api/v1/timeclock/timers/current' });
+    expect(currentTimer.statusCode).toBe(200);
+    expect(currentTimer.json().timer.id).toBe(timer1Id);
+    expect(currentTimer.json().timer.work_order_number).toMatch(/^WO-\d{6}$/);
+    expect((await managerInject({ method: 'POST', url: `/api/v1/timeclock/timers/${timer1Id}/stop`, payload: {} })).statusCode).toBe(403);
+    const stop1 = await techInject({ method: 'POST', url: `/api/v1/timeclock/timers/${timer1Id}/stop`, payload: {} });
+    expect(stop1.statusCode).toBe(200);
+    expect(stop1.json()).toMatchObject({ rounded_minutes: 6 });
+    expect(stop1.json().stopped_at).toBeTruthy();
+    expect(stop1.json().work_order_line_id).toBeTruthy();
+    expect((await techInject({ method: 'POST', url: `/api/v1/timeclock/timers/${timer1Id}/stop`, payload: {} })).statusCode).toBe(409);
+
+    // A work order at another location is rejected.
+    expect((await techInject({ method: 'POST', url: '/api/v1/timeclock/timers/start', payload: { work_order_id: otherOrderId } })).statusCode).toBe(409);
+
+    // A timer that started 20 minutes ago rounds to 18 minutes (0.300 hours).
+    const timer2 = (await sql<{ id: string }>`INSERT INTO job_timers(organization_id, location_id, work_order_id, user_id, started_at, note)
+      VALUES (${orgId}, ${location}, ${workOrderId}, ${techUserId}, now() - interval '20 minutes', 'Belt swap') RETURNING id`.execute(db)).rows[0];
+    expect(timer2?.id).toBeTruthy();
+    const timer2Id = String(timer2?.id);
+    expect((await techInject({ method: 'POST', url: '/api/v1/timeclock/timers/start', payload: { work_order_id: workOrderId } })).statusCode).toBe(409);
+    const stop2 = await techInject({ method: 'POST', url: `/api/v1/timeclock/timers/${timer2Id}/stop`, payload: { unit_price: '85.50' } });
+    expect(stop2.statusCode).toBe(200);
+    expect(stop2.json()).toMatchObject({ elapsed_minutes: 20, rounded_minutes: 18, note: 'Belt swap' });
+
+    // The stopped timers added labor lines to the work order.
+    const order = await techInject({ method: 'GET', url: `/api/v1/work-orders/${workOrderId}` });
+    expect(order.statusCode).toBe(200);
+    const lines = order.json().lines as { description: string; quantity: string; unit_price: string }[];
+    expect(lines.find(line => line.description === 'Labor - Time Tech (First)')).toMatchObject({ quantity: '0.100', unit_price: '0.00' });
+    expect(lines.find(line => line.description === 'Labor - Time Tech (Belt swap)')).toMatchObject({ quantity: '0.300', unit_price: '85.50' });
+
+    // Timer list for a work order is readable with timeclock.read.
+    const timers = await counterInject({ method: 'GET', url: `/api/v1/timeclock/timers?work_order_id=${workOrderId}` });
+    expect(timers.statusCode).toBe(200);
+    expect(timers.json()).toHaveLength(2);
+    expect(timers.json().every((row: { user_name: string }) => row.user_name === 'Time Tech')).toBe(true);
+
+    // Efficiency summary: 6 + 18 = 24 rounded minutes (0.40 hours) and two labor lines.
+    expect((await techInject({ method: 'GET', url: `/api/v1/timeclock/efficiency?location_id=${location}` })).statusCode).toBe(403);
+    const efficiency = await managerInject({ method: 'GET', url: `/api/v1/timeclock/efficiency?location_id=${location}` });
+    expect(efficiency.statusCode).toBe(200);
+    expect(efficiency.json()).toEqual([expect.objectContaining({ user_id: techUserId, user_name: 'Time Tech', timer_minutes: 24, timer_hours: '0.40', timer_count: 2, labor_line_count: 2 })]);
+
+    // An API key without timeclock scopes cannot clock in.
+    const key = await inject({ method: 'POST', url: '/api/v1/api-keys', payload: { name: 'Time reader', location_id: location, scopes: ['locations.read'], expires_at: new Date(Date.now() + 3600000).toISOString() } });
+    expect(key.statusCode).toBe(201);
+    const noWrite = await server.inject({ method: 'POST', url: '/api/v1/timeclock/shifts/clock-in', headers: { authorization: `Bearer ${key.json().token}`, origin: 'http://localhost:80' }, payload: { location_id: location } });
+    expect(noWrite.statusCode).toBe(403);
+
+    // Audit rows exist for time clock writes.
+    const actions = (await sql<{ action: string }>`SELECT action FROM audit_logs`.execute(db)).rows.map(row => row.action);
+    for (const action of ['timeclock.shift.clock_in', 'timeclock.break.start', 'timeclock.break.end', 'timeclock.shift.clock_out', 'timeclock.shift.clock_out_other', 'timeclock.shift.adjust', 'timeclock.timer.start', 'timeclock.timer.stop']) {
+      expect(actions).toContain(action);
+    }
+  }, 30_000);
+
+  it('rounds timer minutes to 6-minute steps with a 6-minute minimum', () => {
+    expect(roundTimerMinutes(0)).toBe(6);
+    expect(roundTimerMinutes(-5)).toBe(6);
+    expect(roundTimerMinutes(5)).toBe(6);
+    expect(roundTimerMinutes(8)).toBe(6);
+    expect(roundTimerMinutes(9)).toBe(12);
+    expect(roundTimerMinutes(15)).toBe(18);
+    expect(roundTimerMinutes(20)).toBe(18);
+    expect(roundTimerMinutes(21)).toBe(24);
+    expect(timerHours(6)).toBe('0.100');
+    expect(timerHours(18)).toBe('0.300');
+    expect(timerHours(60)).toBe('1.000');
+  });
+});

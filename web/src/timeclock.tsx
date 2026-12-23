@@ -1,0 +1,231 @@
+import { useEffect, useState } from 'react';
+
+type Request = <T>(url: string, init?: RequestInit) => Promise<T>;
+type Shift = {
+  id: string; location_id: string; user_id: string; user_name?: string; location_name?: string; note: string | null;
+  clocked_in_at: string; clocked_out_at: string | null; clocked_out_reason: string | null;
+  break_minutes?: number; adjustment_minutes?: number; shift_minutes?: number | null; worked_minutes?: number | null;
+};
+type OpenBreak = { id: string; shift_entry_id: string; started_at: string; ended_at: string | null };
+type CurrentShift = { shift: Shift | null; open_break: OpenBreak | null };
+type Timer = { id: string; work_order_id: string; work_order_number?: string; started_at: string; note: string | null };
+type WorkOrder = { id: string; number: string; stage: string; customer_name: string };
+type Efficiency = { user_id: string; user_name: string; timer_minutes: number; timer_hours: string; timer_count: number; labor_line_count: number };
+
+const json = (method: string, body?: unknown): RequestInit => ({ method, ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
+const msg = (error: unknown) => error instanceof Error ? error.message : 'Request failed.';
+const time = (value: string | null | undefined) => (value ? new Date(value).toLocaleString() : '-');
+const today = () => new Date().toISOString().slice(0, 10);
+
+export function Timeclock({ locationId, canWrite, canManage, request, onBusyChange }: {
+  locationId: string | null; canWrite: boolean; canManage: boolean; request: Request; onBusyChange: (busy: boolean) => void;
+}) {
+  const [current, setCurrent] = useState<CurrentShift>({ shift: null, open_break: null });
+  const [currentTimer, setCurrentTimer] = useState<Timer | null>(null);
+  const [shifts, setShifts] = useState<Shift[]>([]);
+  const [workOrders, setWorkOrders] = useState<WorkOrder[]>([]);
+  const [efficiency, setEfficiency] = useState<Efficiency[]>([]);
+  const [from, setFrom] = useState(today);
+  const [to, setTo] = useState(today);
+  const [shiftNote, setShiftNote] = useState('');
+  const [timerWorkOrderId, setTimerWorkOrderId] = useState('');
+  const [timerNote, setTimerNote] = useState('');
+  const [timerPrice, setTimerPrice] = useState('');
+  const [closeUserId, setCloseUserId] = useState('');
+  const [closeReason, setCloseReason] = useState('');
+  const [adjustShiftId, setAdjustShiftId] = useState('');
+  const [adjustMinutes, setAdjustMinutes] = useState('');
+  const [adjustReason, setAdjustReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const location = locationId ? `location_id=${encodeURIComponent(locationId)}` : '';
+  const range = `${location}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+
+  async function reload(signal?: AbortSignal) {
+    if (!locationId) return;
+    const [shiftResult, timerResult, shiftList] = await Promise.all([
+      request<CurrentShift>('/api/v1/timeclock/shifts/current', { signal }),
+      request<{ timer: Timer | null }>('/api/v1/timeclock/timers/current', { signal }),
+      request<Shift[]>(`/api/v1/timeclock/shifts?${range}`, { signal }),
+    ]);
+    setCurrent(shiftResult);
+    setCurrentTimer(timerResult.timer);
+    setShifts(shiftList);
+    // Work order access is optional here, so the timer form falls back to a typed work order id.
+    try {
+      const orders = await request<WorkOrder[]>(`/api/v1/work-orders?${location}`, { signal });
+      setWorkOrders(orders);
+    } catch {
+      if (!signal?.aborted) setWorkOrders([]);
+    }
+    if (canManage) {
+      const summary = await request<Efficiency[]>(`/api/v1/timeclock/efficiency?${range}`, { signal });
+      setEfficiency(summary);
+    } else {
+      setEfficiency([]);
+    }
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setError(null);
+    reload(controller.signal).catch(err => { if (!controller.signal.aborted) setError(msg(err)); });
+    return () => controller.abort();
+  }, [locationId, from, to, canManage]);
+
+  useEffect(() => { onBusyChange(busy); }, [busy, onBusyChange]);
+
+  async function run(action: () => Promise<void>, done: string) {
+    setBusy(true); setError(null); setMessage(null);
+    try {
+      await action();
+      await reload();
+      setMessage(done);
+    } catch (err) { setError(msg(err)); } finally { setBusy(false); }
+  }
+
+  async function downloadCsv() {
+    if (!locationId) return;
+    setError(null); setMessage(null);
+    try {
+      const response = await fetch(`/api/v1/timeclock/payroll.csv?${range}`, { credentials: 'include' });
+      if (!response.ok) {
+        let detail = `Download failed (${response.status}).`;
+        try {
+          const data = await response.json() as { error?: string };
+          if (data.error) detail = data.error;
+        } catch { /* Keep the status message if the server did not return JSON. */ }
+        throw new Error(detail);
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `payroll-${from}-to-${to}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) { setError(msg(err)); }
+  }
+
+  const openShifts = shifts.filter(shift => !shift.clocked_out_at);
+
+  return <main className="page">
+    <h1>Time clock</h1>
+    {error && <p className="error" role="alert">{error}</p>}
+    {message && <p role="status">{message}</p>}
+
+    <section>
+      <h2>My shift</h2>
+      {!current.shift && <form onSubmit={(event) => { event.preventDefault(); void run(async () => {
+        await request('/api/v1/timeclock/shifts/clock-in', json('POST', { location_id: locationId, note: shiftNote }));
+        setShiftNote('');
+      }, 'Clocked in.'); }}>
+        <label>Note<input value={shiftNote} onChange={(e) => setShiftNote(e.target.value)} /></label>
+        <button type="submit" disabled={busy || !canWrite || !locationId}>Clock in</button>
+      </form>}
+      {current.shift && <>
+        <p>Clocked in at {time(current.shift.clocked_in_at)}{current.shift.location_name ? ` at ${current.shift.location_name}` : ''}.
+          {current.open_break ? ` On break since ${time(current.open_break.started_at)}.` : ''}</p>
+        <p>
+          {!current.open_break && <button type="button" className="secondary" disabled={busy || !canWrite} onClick={() => void run(async () => {
+            await request(`/api/v1/timeclock/shifts/${encodeURIComponent(current.shift?.id ?? '')}/breaks/start`, json('POST'));
+          }, 'Break started.')}>Start break</button>}
+          {current.open_break && <button type="button" className="secondary" disabled={busy || !canWrite} onClick={() => void run(async () => {
+            await request(`/api/v1/timeclock/shifts/${encodeURIComponent(current.shift?.id ?? '')}/breaks/end`, json('POST'));
+          }, 'Break ended.')}>End break</button>}
+          <button type="button" disabled={busy || !canWrite} onClick={() => void run(async () => {
+            await request('/api/v1/timeclock/shifts/clock-out', json('POST', {}));
+          }, 'Clocked out.')}>Clock out</button>
+        </p>
+      </>}
+    </section>
+
+    <section>
+      <h2>Job timer</h2>
+      {currentTimer && <>
+        <p>Timer on {currentTimer.work_order_number ?? currentTimer.work_order_id} since {time(currentTimer.started_at)}.</p>
+        <label>Unit price (optional)<input inputMode="decimal" value={timerPrice} onChange={(e) => setTimerPrice(e.target.value)} /></label>
+        <button type="button" disabled={busy || !canWrite} onClick={() => void run(async () => {
+          await request(`/api/v1/timeclock/timers/${encodeURIComponent(currentTimer.id)}/stop`, json('POST', timerPrice.trim() ? { unit_price: timerPrice } : {}));
+          setTimerPrice('');
+        }, 'Timer stopped. Labor line added to the work order.')}>Stop timer</button>
+      </>}
+      {!currentTimer && <form onSubmit={(event) => { event.preventDefault(); if (!timerWorkOrderId.trim()) return; void run(async () => {
+        await request('/api/v1/timeclock/timers/start', json('POST', { work_order_id: timerWorkOrderId.trim(), ...(timerNote.trim() ? { note: timerNote } : {}) }));
+        setTimerNote('');
+      }, 'Timer started.'); }}>
+        {workOrders.length > 0
+          ? <label>Work order<select value={timerWorkOrderId} onChange={(e) => setTimerWorkOrderId(e.target.value)} required>
+            <option value="" disabled>Choose a work order</option>
+            {workOrders.map(order => <option key={order.id} value={order.id}>{order.number} - {order.customer_name} ({order.stage})</option>)}
+          </select></label>
+          : <label>Work order id<input value={timerWorkOrderId} onChange={(e) => setTimerWorkOrderId(e.target.value)} required /></label>}
+        <label>Note<input value={timerNote} onChange={(e) => setTimerNote(e.target.value)} /></label>
+        <button type="submit" disabled={busy || !canWrite || !timerWorkOrderId.trim()}>Start timer</button>
+      </form>}
+    </section>
+
+    <section>
+      <h2>Shifts</h2>
+      <label>From<input type="date" value={from} onChange={(e) => setFrom(e.target.value || today())} required /></label>
+      <label>To<input type="date" value={to} onChange={(e) => setTo(e.target.value || today())} required /></label>
+      <table><thead><tr><th>User</th><th>Clock in</th><th>Clock out</th><th>Break (min)</th><th>Worked (min)</th><th>Adjustment (min)</th></tr></thead><tbody>
+        {shifts.map(shift => <tr key={shift.id}>
+          <td>{shift.user_name}</td>
+          <td>{time(shift.clocked_in_at)}</td>
+          <td>{time(shift.clocked_out_at)}</td>
+          <td>{shift.break_minutes ?? '-'}</td>
+          <td>{shift.worked_minutes ?? '-'}</td>
+          <td>{shift.adjustment_minutes ?? '-'}</td>
+        </tr>)}
+      </tbody></table>
+    </section>
+
+    {canManage && <section>
+      <h2>Payroll and adjustments</h2>
+      <p><button type="button" disabled={busy || !locationId} onClick={() => void downloadCsv()}>Download payroll CSV</button></p>
+
+      <h3>Clock out another user</h3>
+      <form onSubmit={(event) => { event.preventDefault(); if (!closeUserId) return; void run(async () => {
+        await request('/api/v1/timeclock/shifts/clock-out', json('POST', { user_id: closeUserId, reason: closeReason }));
+        setCloseUserId(''); setCloseReason('');
+      }, 'Shift closed.'); }}>
+        <label>Open shift<select value={closeUserId} onChange={(e) => setCloseUserId(e.target.value)} required>
+          <option value="" disabled>Choose an open shift</option>
+          {openShifts.map(shift => <option key={shift.id} value={shift.user_id}>{shift.user_name} - since {time(shift.clocked_in_at)}</option>)}
+        </select></label>
+        <label>Reason<input value={closeReason} onChange={(e) => setCloseReason(e.target.value)} required /></label>
+        <button type="submit" disabled={busy || !closeUserId || !closeReason.trim()}>Clock out user</button>
+      </form>
+
+      <h3>Adjust a closed shift</h3>
+      <form onSubmit={(event) => { event.preventDefault(); if (!adjustShiftId) return; void run(async () => {
+        await request(`/api/v1/timeclock/shifts/${encodeURIComponent(adjustShiftId)}/adjustments`, json('POST', { minutes: Number(adjustMinutes), reason: adjustReason }));
+        setAdjustShiftId(''); setAdjustMinutes(''); setAdjustReason('');
+      }, 'Adjustment added.'); }}>
+        <label>Closed shift<select value={adjustShiftId} onChange={(e) => setAdjustShiftId(e.target.value)} required>
+          <option value="" disabled>Choose a closed shift</option>
+          {shifts.filter(shift => shift.clocked_out_at).map(shift => <option key={shift.id} value={shift.id}>{shift.user_name} - {time(shift.clocked_in_at)}</option>)}
+        </select></label>
+        <label>Minutes<input inputMode="numeric" value={adjustMinutes} onChange={(e) => setAdjustMinutes(e.target.value)} required /></label>
+        <label>Reason<input value={adjustReason} onChange={(e) => setAdjustReason(e.target.value)} required /></label>
+        <button type="submit" disabled={busy || !adjustShiftId || !adjustMinutes.trim() || !adjustReason.trim()}>Add adjustment</button>
+      </form>
+
+      <h3>Tech efficiency</h3>
+      <table><thead><tr><th>User</th><th>Timer hours</th><th>Timer minutes</th><th>Timers</th><th>Labor lines</th></tr></thead><tbody>
+        {efficiency.map(row => <tr key={row.user_id}>
+          <td>{row.user_name}</td>
+          <td>{row.timer_hours}</td>
+          <td>{row.timer_minutes}</td>
+          <td>{row.timer_count}</td>
+          <td>{row.labor_line_count}</td>
+        </tr>)}
+      </tbody></table>
+    </section>}
+  </main>;
+}

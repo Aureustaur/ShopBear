@@ -229,6 +229,21 @@ export async function addWorkOrderLine(db: Kysely<unknown>, p: Principal, id: st
   });
 }
 
+// Called by the time clock after a job timer stops, inside the caller's transaction.
+// The timer owner needs timeclock.write at the work order location, not work_orders.write.
+export async function addTimerLaborLine(trx: Transaction<unknown>, p: Principal, workOrderId: string, locationId: string, input: { description: string; quantity: string; unit_price: string }): Promise<Row> {
+  const current = await locateWorkOrder(trx, p, workOrderId, true);
+  if (current.location_id !== locationId) throw new PlatformError('Work order is at another location', 409);
+  await requirePermission(trx, p, 'timeclock.write', locationId);
+  const a = actor(p);
+  const row = (await sql<Row>`INSERT INTO work_order_lines(organization_id,location_id,work_order_id,product_id,reservation_id,description,quantity,unit_price,created_by)
+    VALUES (${p.orgId},${current.location_id},${workOrderId},NULL,NULL,${input.description},${input.quantity}::numeric,${input.unit_price}::numeric,${a.userId})
+    RETURNING id, organization_id, location_id, work_order_id, product_id, reservation_id, description, quantity::text, unit_price::text, created_by, created_at`.execute(trx)).rows[0];
+  if (!row || typeof row.id !== 'string') throw new Error('Work order line creation failed');
+  await audit(trx, p, 'work_order.line', 'work_order', workOrderId, current.location_id, row);
+  return row;
+}
+
 type QuoteRecord = { id: string; location_id: string; customer_id: string; status: string; work_order_id: string | null };
 async function locateQuote(db: DB, p: Principal, id: string, lock = false): Promise<QuoteRecord> {
   const row = (await sql<QuoteRecord>`SELECT id,location_id,customer_id,status,work_order_id FROM quotes

@@ -1,0 +1,119 @@
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { Kysely } from 'kysely';
+import { z } from 'zod';
+import { principal } from './auth-routes.js';
+import { PlatformError, uuid } from './platform.js';
+import {
+  clockInInput, clockOutInput, shiftAdjustmentInput, timerStartInput, timerStopInput, shiftListQuery, reportQuery,
+  clockIn, clockOut, startBreak, endBreak, currentShift, listShifts, addShiftAdjustment, payrollCsv, efficiencySummary,
+  startTimer, stopTimer, currentTimer, listTimers,
+} from './timeclock.js';
+
+const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
+const str = { type: 'string' };
+const id = { type: 'string', format: 'uuid' };
+const nullableId = { type: ['string', 'null'], format: 'uuid' };
+const nullableString = { type: ['string', 'null'] };
+const nullableTimestamp = { type: ['string', 'null'], format: 'date-time' };
+const timestamp = { type: 'string', format: 'date-time' };
+const nullableInteger = { type: ['integer', 'null'] };
+const numericString = { type: 'string', description: 'Decimal value returned as a string' };
+const nullableNote = { type: ['string', 'null'], maxLength: 4000 };
+const priceSchema = { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }], description: 'Unit price, up to two decimal places' };
+const dateString = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Date as YYYY-MM-DD' };
+const error = obj({ error: str }, ['error']);
+const errors = { 400: error, 401: error, 403: error, 404: error, 409: error, 503: error };
+const result = (schema: object, status = 200): Record<number, object> => ({ ...errors, [status]: schema });
+const arrayOf = (items: object) => ({ type: 'array', items });
+const params = obj({ id }, ['id']);
+const parsedId = (request: FastifyRequest) => z.object({ id: uuid }).parse(request.params).id;
+
+const shiftResponse = obj({
+  id, organization_id: id, location_id: id, user_id: id, clocked_in_at: timestamp, clocked_out_at: nullableTimestamp,
+  clocked_out_by: nullableId, clocked_out_reason: nullableString, note: nullableString, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'user_id', 'clocked_in_at', 'clocked_out_at', 'clocked_out_by', 'clocked_out_reason', 'note', 'created_at'], true);
+const shiftListResponse = obj({
+  id, organization_id: id, location_id: id, user_id: id, clocked_in_at: timestamp, clocked_out_at: nullableTimestamp,
+  clocked_out_by: nullableId, clocked_out_reason: nullableString, note: nullableString, created_at: timestamp,
+  user_name: str, break_minutes: { type: 'integer' }, adjustment_minutes: { type: 'integer' },
+  shift_minutes: nullableInteger, worked_minutes: nullableInteger,
+}, ['id', 'organization_id', 'location_id', 'user_id', 'clocked_in_at', 'clocked_out_at', 'clocked_out_by', 'clocked_out_reason', 'note', 'created_at',
+  'user_name', 'break_minutes', 'adjustment_minutes', 'shift_minutes', 'worked_minutes'], true);
+const breakResponse = obj({
+  id, organization_id: id, location_id: id, shift_entry_id: id, started_at: timestamp, ended_at: nullableTimestamp, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'shift_entry_id', 'started_at', 'ended_at', 'created_at'], true);
+const adjustmentResponse = obj({
+  id, organization_id: id, location_id: id, shift_entry_id: id, minutes: { type: 'integer' }, reason: str, created_by: nullableId, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'shift_entry_id', 'minutes', 'reason', 'created_by', 'created_at'], true);
+const timerResponse = obj({
+  id, organization_id: id, location_id: id, work_order_id: id, user_id: id, started_at: timestamp, stopped_at: nullableTimestamp,
+  elapsed_minutes: nullableInteger, rounded_minutes: nullableInteger, work_order_line_id: nullableId, note: nullableString, created_at: timestamp,
+  work_order_number: str, user_name: str,
+}, ['id', 'organization_id', 'location_id', 'work_order_id', 'user_id', 'started_at', 'stopped_at', 'elapsed_minutes', 'rounded_minutes',
+  'work_order_line_id', 'note', 'created_at'], true);
+const currentShiftResponse = obj({
+  shift: { anyOf: [shiftResponse, { type: 'null' }] }, open_break: { anyOf: [breakResponse, { type: 'null' }] },
+}, ['shift', 'open_break']);
+const currentTimerResponse = obj({ timer: { anyOf: [timerResponse, { type: 'null' }] } }, ['timer']);
+const efficiencyResponse = obj({
+  user_id: id, user_name: str, timer_minutes: { type: 'integer' }, timer_hours: numericString,
+  timer_count: { type: 'integer' }, labor_line_count: { type: 'integer' },
+}, ['user_id', 'user_name', 'timer_minutes', 'timer_hours', 'timer_count', 'labor_line_count'], true);
+
+const shiftListQuerySchema = obj({ location_id: id, from: dateString, to: dateString, user_id: id }, ['location_id']);
+const reportQuerySchema = obj({ location_id: id, from: dateString, to: dateString }, ['location_id']);
+const timerListQuerySchema = obj({ work_order_id: id }, ['work_order_id']);
+const clockInBody = obj({ location_id: id, note: nullableNote }, []);
+const clockOutBody = obj({ user_id: id, reason: nullableNote }, []);
+const adjustmentBody = obj({
+  minutes: { type: 'integer', minimum: -1440, maximum: 1440 },
+  reason: { type: 'string', minLength: 1, maxLength: 400 },
+}, ['minutes', 'reason']);
+const timerStartBody = obj({ work_order_id: id, note: nullableNote }, ['work_order_id']);
+const timerStopBody = obj({ unit_price: priceSchema }, []);
+
+export async function registerTimeclockRoutes(app: FastifyInstance, db: Kysely<unknown>): Promise<void> {
+  const actorOf = (request: FastifyRequest) => {
+    const p = principal(request);
+    if (!p) throw new PlatformError('Sign in required', 401);
+    return p;
+  };
+
+  app.post('/api/v1/timeclock/shifts/clock-in', { schema: { summary: 'Clock in at the active location', body: clockInBody, response: result(shiftResponse, 201) } }, async (request, reply) => {
+    return reply.code(201).send(await clockIn(db, actorOf(request), clockInInput.parse(request.body ?? {})));
+  });
+  app.post('/api/v1/timeclock/shifts/clock-out', { schema: { summary: 'Clock out your open shift; a manager may clock out another user with a reason', body: clockOutBody, response: result(shiftResponse) } }, async request =>
+    clockOut(db, actorOf(request), clockOutInput.parse(request.body ?? {})));
+  app.post('/api/v1/timeclock/shifts/:id/breaks/start', { schema: { summary: 'Start a break on your open shift', params, response: result(breakResponse, 201) } }, async (request, reply) => {
+    return reply.code(201).send(await startBreak(db, actorOf(request), parsedId(request)));
+  });
+  app.post('/api/v1/timeclock/shifts/:id/breaks/end', { schema: { summary: 'End the open break on your shift', params, response: result(breakResponse) } }, async request =>
+    endBreak(db, actorOf(request), parsedId(request)));
+  app.get('/api/v1/timeclock/shifts/current', { schema: { summary: 'Get your open shift and open break', response: result(currentShiftResponse) } }, async request =>
+    currentShift(db, actorOf(request)));
+  app.get('/api/v1/timeclock/shifts', { schema: { summary: 'List shifts for a location and date range; non-managers see only their own', querystring: shiftListQuerySchema, response: result(arrayOf(shiftListResponse)) } }, async request =>
+    listShifts(db, actorOf(request), shiftListQuery.parse(request.query)));
+  app.post('/api/v1/timeclock/shifts/:id/adjustments', { schema: { summary: 'Add an immutable minute adjustment to a closed shift', params, body: adjustmentBody, response: result(adjustmentResponse, 201) } }, async (request, reply) => {
+    return reply.code(201).send(await addShiftAdjustment(db, actorOf(request), parsedId(request), shiftAdjustmentInput.parse(request.body)));
+  });
+  app.get('/api/v1/timeclock/payroll.csv', {
+    schema: { summary: 'Download a payroll CSV of closed shifts for a date range', querystring: reportQuerySchema, response: { ...errors, 200: { type: 'string', description: 'Payroll CSV export with columns user, clocked_in, clocked_out, break_minutes, worked_minutes, adjustment_minutes, total_minutes' } } },
+  }, async (request, reply) => {
+    const csv = await payrollCsv(db, actorOf(request), reportQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="payroll.csv"').send(csv);
+  });
+  app.get('/api/v1/timeclock/efficiency', { schema: { summary: 'Tech efficiency summary from stopped job timers', querystring: reportQuerySchema, response: result(arrayOf(efficiencyResponse)) } }, async request =>
+    efficiencySummary(db, actorOf(request), reportQuery.parse(request.query)));
+
+  app.post('/api/v1/timeclock/timers/start', { schema: { summary: 'Start a job timer on a work order at your active location', body: timerStartBody, response: result(timerResponse, 201) } }, async (request, reply) => {
+    return reply.code(201).send(await startTimer(db, actorOf(request), timerStartInput.parse(request.body)));
+  });
+  app.post('/api/v1/timeclock/timers/:id/stop', { schema: { summary: 'Stop your timer and add a rounded labor line to the work order', params, body: timerStopBody, response: result(timerResponse) } }, async request =>
+    stopTimer(db, actorOf(request), parsedId(request), timerStopInput.parse(request.body ?? {})));
+  app.get('/api/v1/timeclock/timers/current', { schema: { summary: 'Get your running job timer', response: result(currentTimerResponse) } }, async request =>
+    currentTimer(db, actorOf(request)));
+  app.get('/api/v1/timeclock/timers', { schema: { summary: 'List job timers for a work order', querystring: timerListQuerySchema, response: result(arrayOf(timerResponse)) } }, async request => {
+    const q = z.object({ work_order_id: uuid }).strict().parse(request.query);
+    return listTimers(db, actorOf(request), q.work_order_id);
+  });
+}

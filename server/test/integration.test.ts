@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { for (let i = 0; i < 10; i++) await migrate(db, 'down'); }
+        if (migrated) { for (let i = 0; i < 11; i++) await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -609,7 +609,7 @@ describe('migration and health integration', () => {
       expect(archive.json().is_active).toBe(false);
       expect((await inject({ method: 'GET', url: `/api/v1/branding?location_id=${locationId}` })).statusCode).toBe(404);
       expect(openapi.json().paths).toHaveProperty('/api/v1/settings/branding');
-      for (const path of ['/api/v1/customers', '/api/v1/customers/{id}', '/api/v1/customers/{id}/assets', '/api/v1/assets/{id}', '/api/v1/customers/{id}/attachments', '/api/v1/assets/{id}/attachments', '/api/v1/attachments/{id}/content', '/api/v1/attachments/{id}', '/api/v1/procurement/vendors', '/api/v1/procurement/vendors/{id}/products', '/api/v1/procurement/vendor-products/{id}', '/api/v1/procurement/reorder', '/api/v1/procurement/reorder/purchase-orders', '/api/v1/procurement/purchase-orders', '/api/v1/procurement/purchase-orders/{id}', '/api/v1/procurement/purchase-orders/{id}/order', '/api/v1/procurement/purchase-orders/{id}/cancel', '/api/v1/procurement/purchase-orders/{id}/receive', '/api/v1/procurement/receiving/lookup', '/api/v1/tax/rules', '/api/v1/tax/taxability', '/api/v1/tax/customers/{id}/exempt', '/api/v1/invoices', '/api/v1/invoices/{id}', '/api/v1/invoices/{id}/payments', '/api/v1/invoices/{id}/void']) {
+      for (const path of ['/api/v1/customers', '/api/v1/customers/{id}', '/api/v1/customers/{id}/assets', '/api/v1/assets/{id}', '/api/v1/customers/{id}/attachments', '/api/v1/assets/{id}/attachments', '/api/v1/attachments/{id}/content', '/api/v1/attachments/{id}', '/api/v1/procurement/vendors', '/api/v1/procurement/vendors/{id}/products', '/api/v1/procurement/vendor-products/{id}', '/api/v1/procurement/reorder', '/api/v1/procurement/reorder/purchase-orders', '/api/v1/procurement/purchase-orders', '/api/v1/procurement/purchase-orders/{id}', '/api/v1/procurement/purchase-orders/{id}/order', '/api/v1/procurement/purchase-orders/{id}/cancel', '/api/v1/procurement/purchase-orders/{id}/receive', '/api/v1/procurement/receiving/lookup', '/api/v1/tax/rules', '/api/v1/tax/taxability', '/api/v1/tax/customers/{id}/exempt', '/api/v1/invoices', '/api/v1/invoices/{id}', '/api/v1/invoices/{id}/payments', '/api/v1/invoices/{id}/void', '/api/v1/timeclock/shifts', '/api/v1/timeclock/shifts/current', '/api/v1/timeclock/shifts/clock-in', '/api/v1/timeclock/shifts/clock-out', '/api/v1/timeclock/shifts/{id}/breaks/start', '/api/v1/timeclock/shifts/{id}/breaks/end', '/api/v1/timeclock/shifts/{id}/adjustments', '/api/v1/timeclock/payroll.csv', '/api/v1/timeclock/efficiency', '/api/v1/timeclock/timers', '/api/v1/timeclock/timers/current', '/api/v1/timeclock/timers/start', '/api/v1/timeclock/timers/{id}/stop']) {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       const schemas = openapi.json().paths;
@@ -622,6 +622,9 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
+    const timeclock = await sql<{ shifts: string | null; timers: string | null }>`SELECT to_regclass('shift_entries')::text AS shifts, to_regclass('job_timers')::text AS timers`.execute(db);
+    expect(timeclock.rows[0]).toEqual({ shifts: null, timers: null });
     await migrate(db, 'down');
     const tax = await sql<{ invoices: string | null; tax_rules: string | null; invoice_payments: string | null }>`SELECT to_regclass('invoices')::text AS invoices, to_regclass('tax_rules')::text AS tax_rules, to_regclass('invoice_payments')::text AS invoice_payments`.execute(db);
     expect(tax.rows[0]).toEqual({ invoices: null, tax_rules: null, invoice_payments: null });

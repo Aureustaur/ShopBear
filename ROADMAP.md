@@ -20,7 +20,9 @@ Baseline: **`v0.1.0`** (aligned with [SPEC.md](SPEC.md)).
 - [ ] Multi-jurisdiction tax engine and immutable financial invoice snapshots
   - Built: per-location state/county/city tax rules with effective dates, per-item-type taxability, customer tax-exempt override, tax engine (state + county + city stacking), and immutable invoices with frozen line, customer, jurisdiction, and tax snapshots, append-only payments, balance due, and append-only voids.
   - Not built yet: PDF generation, email delivery, print support, deposits, POS tax integration (`tax_amount` stays 0), and tax filing or liability reports.
-- [ ] Shift clock and billable work-order job timers
+- [x] Shift clock and billable work-order job timers
+  - Built: clock in/out with notes, breaks, manager clock-out of a forgotten shift with a reason, append-only minute adjustments, per-shift worked minutes, payroll CSV export per location and date range, job timers on work orders with 6-minute rounding that add labor lines, and a per-user tech efficiency summary.
+  - Not built yet: live timer sync, schedules, overtime rules, billable rate tables, payroll processing, and timer controls inside the work-order screen.
 
 ## Phase 3 — Reporting, Online Sync & Operations
 

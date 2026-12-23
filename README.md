@@ -101,8 +101,8 @@ flowchart TD
 | Path | Responsibility |
 | :--- | :--- |
 | `assets/` | Bear Built logo, icon, raster derivatives, and dark/light footer badges |
-| `db/migrations/` | Versioned, reversible Kysely PostgreSQL migrations (`0001`–`0010`) |
-| `server/src/` | Fastify app, auth/RBAC, platform/branding, CRM, inventory, work order, procurement, POS, tax, and invoicing modules |
+| `db/migrations/` | Versioned, reversible Kysely PostgreSQL migrations (`0001`–`0011`) |
+| `server/src/` | Fastify app, auth/RBAC, platform/branding, CRM, inventory, work order, procurement, POS, tax, invoicing, and time clock modules |
 | `server/test/` | Vitest integration and unit test suites |
 | `web/src/` | React 19 UI, CSS custom-property theme engine, and views |
 | `web/public/` | Static default ShopBear SVG icon and logo served by Vite |
@@ -122,9 +122,11 @@ flowchart TD
 * `server/src/pos.ts` & `pos-routes.ts` — OTC POS registers, sessions, sales, tenders, returns, and Z-reports.
 * `server/src/tax.ts` & `tax-routes.ts` — Multi-jurisdiction tax engine, per-location rules, item taxability, and customer exemption.
 * `server/src/invoices.ts` & `invoices-routes.ts` — Immutable invoices with frozen line and tax snapshots, payments, voids, and balance due.
+* `server/src/timeclock.ts` & `timeclock-routes.ts` — Shift clock with breaks and adjustments, payroll CSV export, job timers that add work-order labor lines, and tech efficiency summary.
 * `web/src/procurement.tsx` — Vendors, reorder queue, purchase order, and receiving workspace.
 * `web/src/pos.tsx` — POS register, sale, return, and Z-report screen.
 * `web/src/invoices.tsx` — Invoice list, detail, payment, void, and tax settings workspace.
+* `web/src/timeclock.tsx` — Shift clock, job timer, payroll, and efficiency screen.
 * `server/src/seed.ts` — Idempotent first-install seed loading `assets/shopbear-icon.svg` and the default **Bear Dark** palette.
 * `web/src/themes.ts` — Theme presets (`Bear Dark`, `Midnight Shop`, `Bear Light`, `High Contrast`), contrast helpers, and `localStorage` preference persistence.
 
@@ -235,7 +237,7 @@ See [ROADMAP.md](ROADMAP.md) for the full phased plan derived from [SPEC.md](SPE
 | :--- | :--- | :--- |
 | **Phase 1 Core** | Multi-location platform, branding/themes, auth/RBAC/PINs, CRM & assets, inventory & barcodes | In progress (`v0.1.0`) |
 | **Phase 1 Finish** | Work orders, job lifecycle, quotes, and estimates | Work orders, quotes, and sales tasks complete |
-| **Phase 2** | Procurement & receiving complete; OTC POS core complete (store credit, drawer kick, and thermal printing pending); tax engine and immutable invoice snapshots complete (PDF/email delivery and POS tax pending); time clock | In progress |
+| **Phase 2** | Procurement & receiving complete; OTC POS core complete (store credit, drawer kick, and thermal printing pending); tax engine and immutable invoice snapshots complete (PDF/email delivery and POS tax pending); time clock and job timers complete (live sync, scheduling, and payroll processing pending) | In progress |
 | **Phase 3** | Expense ledger & P&L, sales tasks, e-commerce sync & fulfillment, automated backups & admin console | Planned |
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>

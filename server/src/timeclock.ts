@@ -1,0 +1,296 @@
+import { sql, type Kysely, type Transaction } from 'kysely';
+import { z } from 'zod';
+import { auditAuth, can, requirePermission, type Principal } from './auth.js';
+import { PlatformError, uuid } from './platform.js';
+import { addTimerLaborLine } from './work-orders.js';
+
+type DB = Kysely<unknown> | Transaction<unknown>;
+type Row = Record<string, unknown>;
+
+const text = z.string().trim().max(4000);
+const optionalText = text.nullable().optional();
+const decimal = (scale: number) => z.union([z.string(), z.number().finite()]).transform(String)
+  .refine(value => new RegExp(`^\\d{1,10}(?:\\.\\d{1,${scale}})?$`).test(value), `Use a decimal with at most ${scale} places`);
+const isoDate = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date as YYYY-MM-DD')
+  .refine(value => {
+    const parsed = new Date(`${value}T00:00:00Z`);
+    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+  }, 'Use a valid date');
+
+export const clockInInput = z.object({ location_id: uuid.optional(), note: optionalText }).strict();
+export const clockOutInput = z.object({ user_id: uuid.optional(), reason: optionalText }).strict();
+export const shiftAdjustmentInput = z.object({
+  minutes: z.number().int().min(-1440).max(1440).refine(value => value !== 0, 'Adjustment minutes must not be zero'),
+  reason: z.string().trim().min(1).max(400),
+}).strict();
+export const timerStartInput = z.object({ work_order_id: uuid, note: optionalText }).strict();
+export const timerStopInput = z.object({ unit_price: decimal(2).optional() }).strict();
+export const shiftListQuery = z.object({ location_id: uuid, from: isoDate.optional(), to: isoDate.optional(), user_id: uuid.optional() }).strict();
+export const reportQuery = z.object({ location_id: uuid, from: isoDate.optional(), to: isoDate.optional() }).strict();
+
+// Job timer rounding: elapsed minutes round to the nearest 6 minutes (0.1 hour), half-up.
+// A timer that ran records at least 6 minutes. The result is always a positive multiple of 6.
+export function roundTimerMinutes(elapsedMinutes: number): number {
+  if (!Number.isFinite(elapsedMinutes)) throw new Error('Elapsed minutes must be a finite number');
+  const whole = Math.max(0, Math.floor(elapsedMinutes));
+  return Math.max(6, Math.round(whole / 6) * 6);
+}
+// Hours with 3 decimals for a work_order_lines quantity. Multiples of 6 minutes are exact tenths of an hour.
+export function timerHours(roundedMinutes: number): string {
+  return (roundedMinutes / 60).toFixed(3);
+}
+
+const csvCell = (value: string | number): string => {
+  const cell = String(value);
+  return /[",\r\n]/.test(cell) ? `"${cell.replaceAll('"', '""')}"` : cell;
+};
+const iso = (value: Date | string): string => (value instanceof Date ? value : new Date(value)).toISOString();
+
+async function access(db: DB, p: Principal | null, permission: string, location: string | null): Promise<string> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  if (!location) throw new PlatformError('Choose an active location', 403);
+  await requirePermission(db, p, permission, location);
+  const found = (await sql<{ ok: boolean }>`SELECT EXISTS(SELECT 1 FROM locations WHERE organization_id=${p.orgId} AND id=${location} AND is_active AND archived_at IS NULL) AS ok`.execute(db)).rows[0]?.ok;
+  if (!found) throw new PlatformError('Location not found', 404);
+  return location;
+}
+async function audit(db: DB, p: Principal, action: string, entity: string, id: string, location: string, after: unknown): Promise<void> {
+  await auditAuth(db, p, action, entity, id, location, after);
+}
+// Lock the user row so one user cannot open two shifts or two timers at once.
+async function lockUser(trx: Transaction<unknown>, p: Principal, userId: string): Promise<void> {
+  const row = (await sql<{ id: string }>`SELECT id FROM users WHERE organization_id=${p.orgId} AND id=${userId} AND is_active FOR UPDATE`.execute(trx)).rows[0];
+  if (!row) throw new PlatformError('User not found', 404);
+}
+const actorId = (p: Principal): string | null => (p.kind === 'session' ? p.userId : null);
+
+// Shift clock
+type ShiftRecord = { id: string; organization_id: string; location_id: string; user_id: string; clocked_in_at: Date; clocked_out_at: Date | null };
+async function loadShift(db: DB, p: Principal, id: string, lock = false): Promise<ShiftRecord> {
+  const row = (await sql<ShiftRecord>`SELECT id,organization_id,location_id,user_id,clocked_in_at,clocked_out_at
+    FROM shift_entries WHERE organization_id=${p.orgId} AND id=${id} ${lock ? sql`FOR UPDATE` : sql``}`.execute(db)).rows[0];
+  if (!row) throw new PlatformError('Shift not found', 404);
+  return row;
+}
+
+export async function clockIn(db: Kysely<unknown>, p: Principal, input: z.infer<typeof clockInInput>): Promise<Row> {
+  return db.transaction().execute(async trx => {
+    const location = await access(trx, p, 'timeclock.write', input.location_id ?? p.locationId);
+    await lockUser(trx, p, p.userId);
+    const open = (await sql<{ id: string }>`SELECT id FROM shift_entries
+      WHERE organization_id=${p.orgId} AND user_id=${p.userId} AND clocked_out_at IS NULL`.execute(trx)).rows[0];
+    if (open) throw new PlatformError('You already have an open shift', 409);
+    const row = (await sql<Row>`INSERT INTO shift_entries(organization_id,location_id,user_id,note)
+      VALUES (${p.orgId},${location},${p.userId},${input.note ?? null}) RETURNING *`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Shift creation failed');
+    await audit(trx, p, 'timeclock.shift.clock_in', 'shift_entry', row.id, location, row);
+    return row;
+  });
+}
+
+export async function clockOut(db: Kysely<unknown>, p: Principal, input: z.infer<typeof clockOutInput>): Promise<Row> {
+  const target = input.user_id ?? p.userId;
+  const other = target !== p.userId;
+  const reason = input.reason?.trim() || null;
+  if (other && !reason) throw new PlatformError('Give a reason to clock out another user');
+  return db.transaction().execute(async trx => {
+    const shift = (await sql<ShiftRecord>`SELECT id,organization_id,location_id,user_id,clocked_in_at,clocked_out_at
+      FROM shift_entries WHERE organization_id=${p.orgId} AND user_id=${target} AND clocked_out_at IS NULL FOR UPDATE`.execute(trx)).rows[0];
+    if (!shift) throw new PlatformError('No open shift found', 404);
+    await access(trx, p, other ? 'timeclock.manage' : 'timeclock.write', shift.location_id);
+    const openBreak = (await sql<{ id: string }>`SELECT id FROM shift_breaks
+      WHERE organization_id=${p.orgId} AND shift_entry_id=${shift.id} AND ended_at IS NULL FOR UPDATE`.execute(trx)).rows[0];
+    if (openBreak) throw new PlatformError('End the open break before clocking out', 409);
+    const row = (await sql<Row>`UPDATE shift_entries SET clocked_out_at=now(), clocked_out_by=${actorId(p)}, clocked_out_reason=${other ? reason : null}
+      WHERE organization_id=${p.orgId} AND id=${shift.id} RETURNING *`.execute(trx)).rows[0];
+    if (!row) throw new Error('Shift clock-out failed');
+    await audit(trx, p, other ? 'timeclock.shift.clock_out_other' : 'timeclock.shift.clock_out', 'shift_entry', shift.id, shift.location_id, row);
+    return row;
+  });
+}
+
+export async function startBreak(db: Kysely<unknown>, p: Principal, shiftId: string): Promise<Row> {
+  return db.transaction().execute(async trx => {
+    const shift = await loadShift(trx, p, shiftId, true);
+    if (shift.user_id !== p.userId) throw new PlatformError('You can only change your own shift', 403);
+    const location = await access(trx, p, 'timeclock.write', shift.location_id);
+    if (shift.clocked_out_at) throw new PlatformError('Shift is closed', 409);
+    const open = (await sql<{ id: string }>`SELECT id FROM shift_breaks
+      WHERE organization_id=${p.orgId} AND shift_entry_id=${shift.id} AND ended_at IS NULL`.execute(trx)).rows[0];
+    if (open) throw new PlatformError('A break is already open', 409);
+    const row = (await sql<Row>`INSERT INTO shift_breaks(organization_id,location_id,shift_entry_id)
+      VALUES (${p.orgId},${location},${shift.id}) RETURNING *`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Break creation failed');
+    await audit(trx, p, 'timeclock.break.start', 'shift_break', row.id, location, row);
+    return row;
+  });
+}
+
+export async function endBreak(db: Kysely<unknown>, p: Principal, shiftId: string): Promise<Row> {
+  return db.transaction().execute(async trx => {
+    const shift = await loadShift(trx, p, shiftId, true);
+    if (shift.user_id !== p.userId) throw new PlatformError('You can only change your own shift', 403);
+    const location = await access(trx, p, 'timeclock.write', shift.location_id);
+    const open = (await sql<{ id: string }>`SELECT id FROM shift_breaks
+      WHERE organization_id=${p.orgId} AND shift_entry_id=${shift.id} AND ended_at IS NULL FOR UPDATE`.execute(trx)).rows[0];
+    if (!open) throw new PlatformError('No open break', 409);
+    const row = (await sql<Row>`UPDATE shift_breaks SET ended_at=now()
+      WHERE organization_id=${p.orgId} AND id=${open.id} RETURNING *`.execute(trx)).rows[0];
+    if (!row) throw new Error('Break end failed');
+    await audit(trx, p, 'timeclock.break.end', 'shift_break', open.id, location, row);
+    return row;
+  });
+}
+
+export async function currentShift(db: DB, p: Principal): Promise<Row> {
+  const shift = (await sql<Row>`SELECT s.*, l.name AS location_name FROM shift_entries s JOIN locations l ON l.id=s.location_id
+    WHERE s.organization_id=${p.orgId} AND s.user_id=${p.userId} AND s.clocked_out_at IS NULL`.execute(db)).rows[0] ?? null;
+  if (!shift || typeof shift.id !== 'string') return { shift: null, open_break: null };
+  const openBreak = (await sql<Row>`SELECT * FROM shift_breaks
+    WHERE organization_id=${p.orgId} AND shift_entry_id=${shift.id} AND ended_at IS NULL`.execute(db)).rows[0] ?? null;
+  return { shift, open_break: openBreak };
+}
+
+export async function listShifts(db: DB, p: Principal, q: z.infer<typeof shiftListQuery>): Promise<Row[]> {
+  const location = await access(db, p, 'timeclock.read', q.location_id);
+  const manage = await can(db, p, 'timeclock.manage', location);
+  const userId = manage ? (q.user_id ?? null) : p.userId;
+  return (await sql<Row>`SELECT s.*, u.display_name AS user_name,
+      COALESCE((SELECT sum(FLOOR(EXTRACT(EPOCH FROM (b.ended_at - b.started_at)) / 60)) FROM shift_breaks b
+        WHERE b.shift_entry_id=s.id AND b.ended_at IS NOT NULL), 0)::int AS break_minutes,
+      COALESCE((SELECT sum(a.minutes) FROM shift_adjustments a WHERE a.shift_entry_id=s.id), 0)::int AS adjustment_minutes,
+      FLOOR(EXTRACT(EPOCH FROM (s.clocked_out_at - s.clocked_in_at)) / 60)::int AS shift_minutes,
+      (FLOOR(EXTRACT(EPOCH FROM (s.clocked_out_at - s.clocked_in_at)) / 60)
+        - COALESCE((SELECT sum(FLOOR(EXTRACT(EPOCH FROM (b.ended_at - b.started_at)) / 60)) FROM shift_breaks b
+          WHERE b.shift_entry_id=s.id AND b.ended_at IS NOT NULL), 0))::int AS worked_minutes
+    FROM shift_entries s JOIN users u ON u.id=s.user_id
+    WHERE s.organization_id=${p.orgId} AND s.location_id=${location}
+      AND (${userId ?? null}::uuid IS NULL OR s.user_id=${userId ?? null}::uuid)
+      AND (${q.from ?? null}::date IS NULL OR s.clocked_in_at >= ${q.from ?? null}::date)
+      AND (${q.to ?? null}::date IS NULL OR s.clocked_in_at < (${q.to ?? null}::date + interval '1 day'))
+    ORDER BY s.clocked_in_at DESC, s.id LIMIT 200`.execute(db)).rows;
+}
+
+export async function addShiftAdjustment(db: Kysely<unknown>, p: Principal, shiftId: string, input: z.infer<typeof shiftAdjustmentInput>): Promise<Row> {
+  return db.transaction().execute(async trx => {
+    const shift = await loadShift(trx, p, shiftId, true);
+    const location = await access(trx, p, 'timeclock.manage', shift.location_id);
+    if (!shift.clocked_out_at) throw new PlatformError('Only closed shifts can take adjustments', 409);
+    const row = (await sql<Row>`INSERT INTO shift_adjustments(organization_id,location_id,shift_entry_id,minutes,reason,created_by)
+      VALUES (${p.orgId},${location},${shift.id},${input.minutes},${input.reason},${actorId(p)}) RETURNING *`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Adjustment creation failed');
+    await audit(trx, p, 'timeclock.shift.adjust', 'shift_entry', shift.id, location, row);
+    return row;
+  });
+}
+
+// Payroll export: one row per closed shift. Worked minutes are shift minutes minus break minutes.
+// Total minutes add the shift adjustments. A negative total becomes zero.
+export async function payrollCsv(db: DB, p: Principal, q: z.infer<typeof reportQuery>): Promise<string> {
+  const location = await access(db, p, 'timeclock.manage', q.location_id);
+  const rows = (await sql<{ user_name: string; clocked_in_at: Date; clocked_out_at: Date; shift_minutes: number; break_minutes: number; adjustment_minutes: number }>`SELECT
+      u.display_name AS user_name, s.clocked_in_at, s.clocked_out_at,
+      FLOOR(EXTRACT(EPOCH FROM (s.clocked_out_at - s.clocked_in_at)) / 60)::int AS shift_minutes,
+      COALESCE((SELECT sum(FLOOR(EXTRACT(EPOCH FROM (b.ended_at - b.started_at)) / 60)) FROM shift_breaks b
+        WHERE b.shift_entry_id=s.id AND b.ended_at IS NOT NULL), 0)::int AS break_minutes,
+      COALESCE((SELECT sum(a.minutes) FROM shift_adjustments a WHERE a.shift_entry_id=s.id), 0)::int AS adjustment_minutes
+    FROM shift_entries s JOIN users u ON u.id=s.user_id
+    WHERE s.organization_id=${p.orgId} AND s.location_id=${location} AND s.clocked_out_at IS NOT NULL
+      AND (${q.from ?? null}::date IS NULL OR s.clocked_in_at >= ${q.from ?? null}::date)
+      AND (${q.to ?? null}::date IS NULL OR s.clocked_in_at < (${q.to ?? null}::date + interval '1 day'))
+    ORDER BY u.display_name, s.clocked_in_at, s.id`.execute(db)).rows;
+  const lines = ['user,clocked_in,clocked_out,break_minutes,worked_minutes,adjustment_minutes,total_minutes'];
+  for (const row of rows) {
+    const worked = Math.max(0, row.shift_minutes - row.break_minutes);
+    const total = Math.max(0, worked + row.adjustment_minutes);
+    lines.push([row.user_name, iso(row.clocked_in_at), iso(row.clocked_out_at), row.break_minutes, worked, row.adjustment_minutes, total].map(csvCell).join(','));
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+// Tech efficiency: per user, rounded timer minutes and the labor lines those timers created.
+export async function efficiencySummary(db: DB, p: Principal, q: z.infer<typeof reportQuery>): Promise<Row[]> {
+  const location = await access(db, p, 'timeclock.manage', q.location_id);
+  return (await sql<Row>`SELECT u.id AS user_id, u.display_name AS user_name,
+      COALESCE(sum(t.rounded_minutes), 0)::int AS timer_minutes,
+      round(COALESCE(sum(t.rounded_minutes), 0)::numeric / 60, 2)::numeric(12,2)::text AS timer_hours,
+      count(t.id)::int AS timer_count,
+      count(DISTINCT t.work_order_line_id)::int AS labor_line_count
+    FROM job_timers t JOIN users u ON u.id=t.user_id
+    WHERE t.organization_id=${p.orgId} AND t.location_id=${location} AND t.stopped_at IS NOT NULL
+      AND (${q.from ?? null}::date IS NULL OR t.started_at >= ${q.from ?? null}::date)
+      AND (${q.to ?? null}::date IS NULL OR t.started_at < (${q.to ?? null}::date + interval '1 day'))
+    GROUP BY u.id, u.display_name ORDER BY u.display_name`.execute(db)).rows;
+}
+
+// Job timers
+type TimerRecord = {
+  id: string; organization_id: string; location_id: string; work_order_id: string; user_id: string;
+  started_at: Date; stopped_at: Date | null; note: string | null; elapsed_minutes: number | null;
+  rounded_minutes: number | null; work_order_line_id: string | null; elapsed_now: number;
+};
+
+export async function startTimer(db: Kysely<unknown>, p: Principal, input: z.infer<typeof timerStartInput>): Promise<Row> {
+  return db.transaction().execute(async trx => {
+    const order = (await sql<{ id: string; location_id: string }>`SELECT id, location_id FROM work_orders
+      WHERE organization_id=${p.orgId} AND id=${input.work_order_id} FOR SHARE`.execute(trx)).rows[0];
+    if (!order) throw new PlatformError('Work order not found', 404);
+    if (!p.locationId) throw new PlatformError('Choose an active location', 403);
+    if (order.location_id !== p.locationId) throw new PlatformError('Work order is at another location', 409);
+    const location = await access(trx, p, 'timeclock.write', order.location_id);
+    await lockUser(trx, p, p.userId);
+    const running = (await sql<{ id: string }>`SELECT id FROM job_timers
+      WHERE organization_id=${p.orgId} AND user_id=${p.userId} AND stopped_at IS NULL`.execute(trx)).rows[0];
+    if (running) throw new PlatformError('You already have a running timer', 409);
+    const row = (await sql<Row>`INSERT INTO job_timers(organization_id,location_id,work_order_id,user_id,note)
+      VALUES (${p.orgId},${location},${order.id},${p.userId},${input.note ?? null}) RETURNING *`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Timer start failed');
+    await audit(trx, p, 'timeclock.timer.start', 'job_timer', row.id, location, row);
+    return row;
+  });
+}
+
+export async function stopTimer(db: Kysely<unknown>, p: Principal, timerId: string, input: z.infer<typeof timerStopInput>): Promise<Row> {
+  return db.transaction().execute(async trx => {
+    const timer = (await sql<TimerRecord>`SELECT id,organization_id,location_id,work_order_id,user_id,started_at,stopped_at,note,
+        elapsed_minutes,rounded_minutes,work_order_line_id,
+        GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (now() - started_at)) / 60))::int AS elapsed_now
+      FROM job_timers WHERE organization_id=${p.orgId} AND id=${timerId} FOR UPDATE`.execute(trx)).rows[0];
+    if (!timer) throw new PlatformError('Timer not found', 404);
+    if (timer.user_id !== p.userId) throw new PlatformError('You can only stop your own timer', 403);
+    const location = await access(trx, p, 'timeclock.write', timer.location_id);
+    if (timer.stopped_at) throw new PlatformError('Timer is already stopped', 409);
+    // Compute elapsed minutes from the locked row using database time, then round and convert to hours.
+    const elapsed = Math.max(0, timer.elapsed_now);
+    const rounded = roundTimerMinutes(elapsed);
+    const user = (await sql<{ display_name: string }>`SELECT display_name FROM users WHERE organization_id=${p.orgId} AND id=${p.userId}`.execute(trx)).rows[0];
+    const description = `Labor - ${user?.display_name ?? 'Technician'}${timer.note ? ` (${timer.note})` : ''}`.slice(0, 200);
+    const line = await addTimerLaborLine(trx, p, timer.work_order_id, location, {
+      description, quantity: timerHours(rounded), unit_price: input.unit_price ?? '0',
+    });
+    if (typeof line.id !== 'string') throw new Error('Labor line creation failed');
+    const row = (await sql<Row>`UPDATE job_timers SET stopped_at=now(), elapsed_minutes=${elapsed}, rounded_minutes=${rounded}, work_order_line_id=${line.id}
+      WHERE organization_id=${p.orgId} AND id=${timer.id} RETURNING *`.execute(trx)).rows[0];
+    if (!row) throw new Error('Timer stop failed');
+    await audit(trx, p, 'timeclock.timer.stop', 'job_timer', timer.id, location, { timer: row, work_order_line_id: line.id });
+    return row;
+  });
+}
+
+export async function currentTimer(db: DB, p: Principal): Promise<Row> {
+  const timer = (await sql<Row>`SELECT t.*, 'WO-' || lpad(w.number::text, 6, '0') AS work_order_number
+    FROM job_timers t JOIN work_orders w ON w.organization_id=t.organization_id AND w.id=t.work_order_id
+    WHERE t.organization_id=${p.orgId} AND t.user_id=${p.userId} AND t.stopped_at IS NULL`.execute(db)).rows[0] ?? null;
+  return { timer };
+}
+
+export async function listTimers(db: DB, p: Principal, workOrderId: string): Promise<Row[]> {
+  const order = (await sql<{ id: string; location_id: string }>`SELECT id, location_id FROM work_orders
+    WHERE organization_id=${p.orgId} AND id=${workOrderId}`.execute(db)).rows[0];
+  if (!order) throw new PlatformError('Work order not found', 404);
+  await access(db, p, 'timeclock.read', order.location_id);
+  return (await sql<Row>`SELECT t.*, u.display_name AS user_name, 'WO-' || lpad(w.number::text, 6, '0') AS work_order_number
+    FROM job_timers t JOIN users u ON u.id=t.user_id
+    JOIN work_orders w ON w.organization_id=t.organization_id AND w.id=t.work_order_id
+    WHERE t.organization_id=${p.orgId} AND t.work_order_id=${order.id} ORDER BY t.started_at, t.id`.execute(db)).rows;
+}

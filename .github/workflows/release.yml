@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify metadata, lint, build & tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: shopbear
+          POSTGRES_DB: shopbear_test
+          POSTGRES_PASSWORD: shopbear_ci_test_pw
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check tag, version, README, SECURITY, ROADMAP and CHANGELOG agree
+        run: bash scripts/check-release-metadata.sh
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run lint, build, and tests
+        env:
+          TEST_DATABASE_URL: postgresql://shopbear:shopbear_ci_test_pw@127.0.0.1:5432/shopbear_test
+        run: npm run check
+
+  package:
+    name: Package release archive
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies and build web bundle
+        run: |
+          npm ci
+          npm run build
+
+      - name: Resolve release tag
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            version="$(node -e "console.log(require('./package.json').version)")"
+            tag="v${version}"
+          fi
+          echo "TAG=${tag}" >> "${GITHUB_ENV}"
+
+      - name: Build release tarball and checksums
+        run: |
+          mkdir -p dist "release-stage/shopbear-${TAG}"
+          cp -r \
+            package.json package-lock.json compose.yaml .env.example \
+            LICENSE README.md SECURITY.md CHANGELOG.md ROADMAP.md SPEC.md \
+            assets db docs scripts \
+            "release-stage/shopbear-${TAG}/"
+          mkdir -p "release-stage/shopbear-${TAG}/server" "release-stage/shopbear-${TAG}/web"
+          cp -r server/package.json server/tsconfig.json server/src "release-stage/shopbear-${TAG}/server/"
+          cp -r web/package.json web/dist "release-stage/shopbear-${TAG}/web/"
+          tar -czf "dist/shopbear-${TAG}-linux.tar.gz" -C release-stage "shopbear-${TAG}"
+          cd dist
+          sha256sum "shopbear-${TAG}-linux.tar.gz" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          awk -v heading="^## ${TAG}([[:space:]]|$)" '
+            $0 ~ heading { inside = 1; next }
+            inside && /^## / { exit }
+            inside { print }
+          ' CHANGELOG.md > release-notes.md
+          printf '\n---\n\nVerify download integrity with:\n\n```sh\nsha256sum -c SHA256SUMS.txt\n```\n' >> release-notes.md
+          cat release-notes.md
+
+      - name: Assemble release bundle
+        run: |
+          mkdir -p release/dist
+          cp dist/* release/dist/
+          cp release-notes.md release/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd release
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+            gh release edit "${GITHUB_REF_NAME}" \
+              --title "ShopBear ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "ShopBear ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md \
+              dist/*
+          fi

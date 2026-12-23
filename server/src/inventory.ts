@@ -1,0 +1,257 @@
+import { sql, type Kysely, type Transaction } from 'kysely';
+import { z } from 'zod';
+import { auditAuth, requirePermission, type Principal } from './auth.js';
+import { PlatformError, uuid } from './platform.js';
+
+type DB = Kysely<unknown> | Transaction<unknown>;
+type Row = Record<string, unknown>;
+const short = z.string().trim().min(1).max(200);
+const decimal = (scale: number, signed = false) => z.union([z.string(), z.number().finite()]).transform(String)
+  .refine(value => new RegExp(`^${signed ? '-?' : ''}\\d{1,10}(?:\\.\\d{1,${scale}})?$`).test(value), `Use a decimal with at most ${scale} places`);
+export const quantity = decimal(3, true).refine(value => Number(value) !== 0, 'Quantity must not be zero');
+const positiveQuantity = decimal(3).refine(value => Number(value) > 0, 'Quantity must be positive');
+const money = decimal(4);
+const optionalText = z.string().trim().max(2000).nullable().optional();
+export const productCreate = z.object({sku:short,name:short,product_type:z.enum(['part_bulk','part_serialized','service','non_inventory']),description:optionalText,
+  unit_of_measure:short.optional(),default_sale_price:decimal(2).optional(),default_cost:money.optional()}).strict();
+export const productUpdate = productCreate.omit({product_type:true}).partial().strict();
+export const barcodeInput = z.object({barcode:short}).strict();
+export const binCreate = z.object({location_id:uuid,code:short,name:short}).strict();
+export const binUpdate = z.object({code:short.optional(),name:short.optional()}).strict();
+export const stockInput = z.object({location_id:uuid,product_id:uuid,bin_id:uuid.nullable().optional(),quantity,unit_cost:money.optional(),reason:optionalText}).strict();
+export const unitInput = z.object({location_id:uuid,product_id:uuid,bin_id:uuid.nullable().optional(),serial_number:short,unit_cost:money,reason:optionalText}).strict();
+export const unitStatusInput = z.object({status:z.enum(['in_stock','sold','defective','quarantine','in_transit','returned']),reason:optionalText}).strict();
+export const reservationInput = z.object({location_id:uuid,product_id:uuid,bin_id:uuid.nullable().optional(),inventory_unit_id:uuid.nullable().optional(),quantity:positiveQuantity,reference_type:short,reference_id:short}).strict();
+export type StockInput = z.infer<typeof stockInput>;
+type ProductInput = z.infer<typeof productCreate>;
+type UnitInput = z.infer<typeof unitInput>;
+type ReservationInput = z.infer<typeof reservationInput>;
+
+export async function inventoryAccess(db:DB,p:Principal|null,permission:string,location:string|null):Promise<Principal> {
+  if (!p) throw new PlatformError('Sign in required',401);
+  if (!location) throw new PlatformError('Choose an active location',403);
+  await requirePermission(db,p,permission,location);
+  const found=(await sql<{ok:boolean}>`SELECT EXISTS(SELECT 1 FROM locations WHERE organization_id=${p.orgId} AND id=${location} AND is_active AND archived_at IS NULL) AS ok`.execute(db)).rows[0]?.ok;
+  if(!found) throw new PlatformError('Location not found',404);
+  return p;
+}
+// The catalog is shared by every location. Only a global session may change it.
+async function catalogAccess(db:DB,p:Principal,location:string):Promise<void> {
+  await inventoryAccess(db,p,'inventory.write',location);
+  await requirePermission(db,p,'view_all_locations',null);
+}
+async function product(db:DB,p:Principal,id:string,lock=false):Promise<{id:string;product_type:string;default_cost:string}> {
+  const row=(await sql<{id:string;product_type:string;default_cost:string}>`SELECT id,product_type,default_cost FROM products WHERE id=${id} AND organization_id=${p.orgId} AND archived_at IS NULL ${lock?sql`FOR SHARE`:sql``}`.execute(db)).rows[0];
+  if(!row) throw new PlatformError('Product not found',404); return row;
+}
+async function bin(db:DB,p:Principal,location:string,id:string|null):Promise<void> {
+  if(!id) return;
+  const found=(await sql`SELECT id FROM bins WHERE id=${id} AND organization_id=${p.orgId} AND location_id=${location} AND archived_at IS NULL FOR SHARE`.execute(db)).rows[0];
+  if(!found) throw new PlatformError('Bin not found',404);
+}
+// All changes to one product at a location take the same transaction lock, including the first receipt.
+async function stockLock(trx:Transaction<unknown>,p:Principal,location:string,productId:string):Promise<void> {
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`inventory:${p.orgId}:${location}:${productId}`},0))`.execute(trx);
+}
+async function audit(db:DB,p:Principal,action:string,entity:string,id:string,location:string,after:unknown):Promise<void> {
+  await auditAuth(db,p,action,entity,id,location,after);
+}
+export async function listProducts(db:DB,p:Principal,search:string):Promise<Row[]> {
+  const term=`%${search.replace(/[\\%_]/g,'\\$&')}%`;
+  return (await sql<Row>`SELECT * FROM products WHERE organization_id=${p.orgId} AND archived_at IS NULL AND (name ILIKE ${term} OR sku::text ILIKE ${term}) ORDER BY name,id`.execute(db)).rows;
+}
+export async function getProduct(db:DB,p:Principal,id:string):Promise<Row> {
+  const row=(await sql<Row>`SELECT * FROM products WHERE organization_id=${p.orgId} AND id=${id} AND archived_at IS NULL`.execute(db)).rows[0];
+  if(!row) throw new PlatformError('Product not found',404);
+  const barcodes=(await sql`SELECT id,barcode FROM product_barcodes WHERE organization_id=${p.orgId} AND product_id=${id} ORDER BY barcode`.execute(db)).rows;
+  return {...row,barcodes};
+}
+export async function createProduct(db:Kysely<unknown>,p:Principal,location:string,input:ProductInput):Promise<Row> {
+  return db.transaction().execute(async trx=>{
+    await catalogAccess(trx,p,location);
+    const row=(await sql<Row>`INSERT INTO products(organization_id,sku,name,product_type,description,unit_of_measure,default_sale_price,default_cost)
+      VALUES (${p.orgId},${input.sku},${input.name},${input.product_type},${input.description ?? null},${input.unit_of_measure ?? 'each'},${input.default_sale_price ?? '0'}::numeric,${input.default_cost ?? '0'}::numeric) RETURNING *`.execute(trx)).rows[0];
+    if(!row || typeof row.id!=='string') throw new Error('Product creation failed'); await audit(trx,p,'inventory.product.create','product',row.id,location,row); return row;
+  });
+}
+export async function updateProduct(db:Kysely<unknown>,p:Principal,location:string,id:string,input:z.infer<typeof productUpdate>,archive=false):Promise<Row> {
+  return db.transaction().execute(async trx=>{
+    await catalogAccess(trx,p,location);
+    const locked=(await sql`SELECT id FROM products WHERE id=${id} AND organization_id=${p.orgId} AND archived_at IS NULL FOR UPDATE`.execute(trx)).rows[0];
+    if(!locked) throw new PlatformError('Product not found',404);
+    if(archive) {
+      const used=(await sql<{used:boolean}>`SELECT EXISTS(SELECT 1 FROM stock_levels WHERE product_id=${id} AND quantity_on_hand>0) OR EXISTS(SELECT 1 FROM inventory_units WHERE product_id=${id}) OR EXISTS(SELECT 1 FROM stock_reservations WHERE product_id=${id} AND status='active') AS used`.execute(trx)).rows[0]?.used;
+      if(used) throw new PlatformError('Product has stock, serialized units, or active reservations',409);
+    }
+    const changes=Object.entries(input).map(([key,value])=>sql`${sql.ref(key)}=${value}`);
+    if(archive) changes.push(sql`archived_at=now()`);
+    const row=(await sql<Row>`UPDATE products SET ${sql.join([...changes,sql`updated_at=now()`])} WHERE id=${id} AND organization_id=${p.orgId} RETURNING *`.execute(trx)).rows[0];
+    if(!row) throw new Error('Product update failed'); await audit(trx,p,archive?'inventory.product.archive':'inventory.product.update','product',id,location,row); return row;
+  });
+}
+export async function addBarcode(db:Kysely<unknown>,p:Principal,location:string,id:string,code:string):Promise<Row> {
+  return db.transaction().execute(async trx=>{ await catalogAccess(trx,p,location); await product(trx,p,id,true); const row=(await sql<Row>`INSERT INTO product_barcodes(organization_id,product_id,barcode) VALUES (${p.orgId},${id},${code}) RETURNING *`.execute(trx)).rows[0];
+    if(!row || typeof row.id!=='string') throw new Error('Barcode creation failed'); await audit(trx,p,'inventory.barcode.create','product_barcode',row.id,location,row); return row; });
+}
+export async function updateBarcode(db:Kysely<unknown>,p:Principal,location:string,id:string,code:string):Promise<Row> {
+  return db.transaction().execute(async trx=>{
+    await catalogAccess(trx,p,location);
+    const current=(await sql<{product_id:string}>`SELECT product_id FROM product_barcodes WHERE id=${id} AND organization_id=${p.orgId}`.execute(trx)).rows[0];
+    if(!current) throw new PlatformError('Barcode not found',404); await product(trx,p,current.product_id,true);
+    const row=(await sql<Row>`UPDATE product_barcodes SET barcode=${code} WHERE id=${id} AND organization_id=${p.orgId} RETURNING *`.execute(trx)).rows[0];
+    if(!row) throw new PlatformError('Barcode not found',404); await audit(trx,p,'inventory.barcode.update','product_barcode',id,location,row); return row;
+  });
+}
+export async function deleteBarcode(db:Kysely<unknown>,p:Principal,location:string,id:string):Promise<{ok:boolean}> {
+  return db.transaction().execute(async trx=>{await catalogAccess(trx,p,location); const row=(await sql<Row>`DELETE FROM product_barcodes WHERE id=${id} AND organization_id=${p.orgId} RETURNING *`.execute(trx)).rows[0];
+    if(!row) throw new PlatformError('Barcode not found',404); await audit(trx,p,'inventory.barcode.delete','product_barcode',id,location,row); return {ok:true};});
+}
+export async function resolveBarcode(db:DB,p:Principal,barcode:string):Promise<Row> {
+  const row=(await sql<Row>`SELECT p.* FROM product_barcodes b JOIN products p ON p.id=b.product_id AND p.organization_id=b.organization_id WHERE b.organization_id=${p.orgId} AND b.barcode=${barcode} AND p.archived_at IS NULL`.execute(db)).rows[0];
+  if(!row) throw new PlatformError('Barcode not found',404); return row;
+}
+export async function listBins(db:DB,p:Principal,location:string):Promise<Row[]> { return (await sql<Row>`SELECT * FROM bins WHERE organization_id=${p.orgId} AND location_id=${location} AND archived_at IS NULL ORDER BY code`.execute(db)).rows; }
+export async function createBin(db:Kysely<unknown>,p:Principal,input:z.infer<typeof binCreate>):Promise<Row> {
+  return db.transaction().execute(async trx=>{await inventoryAccess(trx,p,'inventory.write',input.location_id); const row=(await sql<Row>`INSERT INTO bins(organization_id,location_id,code,name) VALUES (${p.orgId},${input.location_id},${input.code},${input.name}) RETURNING *`.execute(trx)).rows[0];
+    if(!row || typeof row.id!=='string') throw new Error('Bin creation failed'); await audit(trx,p,'inventory.bin.create','bin',row.id,input.location_id,row); return row;});
+}
+export async function updateBin(db:Kysely<unknown>,p:Principal,id:string,input:z.infer<typeof binUpdate>,archive=false):Promise<Row> {
+  return db.transaction().execute(async trx=>{
+    const b=(await sql<{location_id:string}>`SELECT location_id FROM bins WHERE id=${id} AND organization_id=${p.orgId} AND archived_at IS NULL FOR UPDATE`.execute(trx)).rows[0];
+    if(!b) throw new PlatformError('Bin not found',404); await inventoryAccess(trx,p,'inventory.write',b.location_id);
+    if(archive) {const used=(await sql<{used:boolean}>`SELECT EXISTS(SELECT 1 FROM stock_levels WHERE bin_id=${id} AND quantity_on_hand>0) OR EXISTS(SELECT 1 FROM inventory_units WHERE bin_id=${id}) OR EXISTS(SELECT 1 FROM stock_reservations WHERE bin_id=${id} AND status='active') AS used`.execute(trx)).rows[0]?.used; if(used) throw new PlatformError('Bin has stock, serialized units, or active reservations',409);}
+    const changes=Object.entries(input).map(([key,value])=>sql`${sql.ref(key)}=${value}`); if(archive) changes.push(sql`archived_at=now()`);
+    if(!changes.length) throw new PlatformError('No changes provided');
+    const row=(await sql<Row>`UPDATE bins SET ${sql.join(changes)} WHERE id=${id} RETURNING *`.execute(trx)).rows[0]; if(!row) throw new Error('Bin update failed');
+    await audit(trx,p,archive?'inventory.bin.archive':'inventory.bin.update','bin',id,b.location_id,row); return row;
+  });
+}
+export async function stockList(db:DB,p:Principal,location:string,productId:string|undefined):Promise<Row[]> {
+  return (await sql<Row>`SELECT s.product_id,s.location_id,s.bin_id,s.quantity_on_hand::text,
+    COALESCE((SELECT sum(r.quantity) FROM stock_reservations r WHERE r.location_id=s.location_id AND r.product_id=s.product_id AND r.bin_id IS NOT DISTINCT FROM s.bin_id AND r.status='active' AND r.inventory_unit_id IS NULL),0)::text AS reserved,
+    (s.quantity_on_hand-COALESCE((SELECT sum(r.quantity) FROM stock_reservations r WHERE r.location_id=s.location_id AND r.product_id=s.product_id AND r.bin_id IS NOT DISTINCT FROM s.bin_id AND r.status='active' AND r.inventory_unit_id IS NULL),0))::text AS available
+    FROM stock_levels s WHERE s.organization_id=${p.orgId} AND s.location_id=${location} AND (${productId ?? null}::uuid IS NULL OR s.product_id=${productId ?? null}::uuid)
+    UNION ALL SELECT u.product_id,u.location_id,u.bin_id,count(*)::numeric::text,
+      count(*) FILTER (WHERE u.status='reserved')::numeric::text,count(*) FILTER (WHERE u.status='in_stock')::numeric::text
+      FROM inventory_units u WHERE u.organization_id=${p.orgId} AND u.location_id=${location} AND u.status IN ('in_stock','reserved') AND (${productId ?? null}::uuid IS NULL OR u.product_id=${productId ?? null}::uuid)
+      GROUP BY u.product_id,u.location_id,u.bin_id`.execute(db)).rows;
+}
+export async function movements(db:DB,p:Principal,location:string,productId:string|undefined):Promise<Row[]> {
+  return (await sql<Row>`SELECT * FROM inventory_movements WHERE organization_id=${p.orgId} AND location_id=${location} AND (${productId ?? null}::uuid IS NULL OR product_id=${productId ?? null}::uuid) ORDER BY created_at DESC,id DESC`.execute(db)).rows;
+}
+async function cost(trx:Transaction<unknown>,p:Principal,location:string,productId:string):Promise<string> {
+  const row=(await sql<{average_cost:string}>`INSERT INTO inventory_costs(organization_id,location_id,product_id) VALUES (${p.orgId},${location},${productId}) ON CONFLICT(location_id,product_id) DO UPDATE SET product_id=EXCLUDED.product_id RETURNING average_cost`.execute(trx)).rows[0];
+  if(!row) throw new Error('Cost unavailable'); return row.average_cost;
+}
+async function receiveCost(trx:Transaction<unknown>,p:Principal,location:string,productId:string,quantity:string,unitCost:string):Promise<string> {
+  await cost(trx,p,location,productId);
+  const row=(await sql<{average_cost:string}>`UPDATE inventory_costs SET average_cost=round((average_cost * (
+    SELECT COALESCE((SELECT sum(quantity_on_hand) FROM stock_levels WHERE location_id=${location} AND product_id=${productId}),0)+
+    (SELECT count(*) FROM inventory_units WHERE location_id=${location} AND product_id=${productId} AND status IN ('in_stock','reserved'))
+  ) + ${quantity}::numeric * ${unitCost}::numeric) / ((SELECT COALESCE((SELECT sum(quantity_on_hand) FROM stock_levels WHERE location_id=${location} AND product_id=${productId}),0)+
+    (SELECT count(*) FROM inventory_units WHERE location_id=${location} AND product_id=${productId} AND status IN ('in_stock','reserved'))) + ${quantity}::numeric),6)
+    WHERE location_id=${location} AND product_id=${productId} RETURNING average_cost`.execute(trx)).rows[0];
+  if(!row) throw new Error('Cost update failed'); return row.average_cost;
+}
+async function movement(trx:Transaction<unknown>,p:Principal,location:string,productId:string,binId:string|null,unitId:string|null,type:string,delta:string,unitCost:string,reason:string|null,referenceType:string|null=null,referenceId:string|null=null,sourceCost:string|null=null):Promise<Row> {
+  const row=(await sql<Row>`INSERT INTO inventory_movements(organization_id,location_id,product_id,bin_id,inventory_unit_id,movement_type,quantity_delta,unit_cost,source_unit_cost,reason,reference_type,reference_id,created_by)
+    VALUES (${p.orgId},${location},${productId},${binId},${unitId},${type},${delta}::numeric,${unitCost}::numeric,${sourceCost}::numeric,${reason},${referenceType},${referenceId},${p.kind==='session'?p.userId:null}) RETURNING *`.execute(trx)).rows[0];
+  if(!row) throw new Error('Movement creation failed'); return row;
+}
+export async function adjustStock(db:Kysely<unknown>,p:Principal,input:StockInput,receipt:boolean):Promise<Row> {
+  if(receipt && Number(input.quantity)<=0) throw new PlatformError('Receipt quantity must be positive');
+  if(Number(input.quantity)<0 && input.unit_cost !== undefined) throw new PlatformError('Unit cost is not accepted when removing stock');
+  return db.transaction().execute(async trx=>{
+    await inventoryAccess(trx,p,'inventory.adjust',input.location_id); const prod=await product(trx,p,input.product_id,true);
+    if(prod.product_type!=='part_bulk') throw new PlatformError('Bulk stock requires a bulk product');
+    await bin(trx,p,input.location_id,input.bin_id ?? null); await stockLock(trx,p,input.location_id,input.product_id);
+    const sourceCost=Number(input.quantity)>0 ? input.unit_cost ?? prod.default_cost : null;
+    const average=sourceCost !== null ? await receiveCost(trx,p,input.location_id,input.product_id,input.quantity,sourceCost) : await cost(trx,p,input.location_id,input.product_id);
+    await sql`INSERT INTO stock_levels(organization_id,location_id,product_id,bin_id) VALUES (${p.orgId},${input.location_id},${input.product_id},${input.bin_id ?? null}) ON CONFLICT(location_id,product_id,bin_id) DO NOTHING`.execute(trx);
+    const row=(await sql<Row>`UPDATE stock_levels SET quantity_on_hand=quantity_on_hand+${input.quantity}::numeric,updated_at=now()
+      WHERE location_id=${input.location_id} AND product_id=${input.product_id} AND bin_id IS NOT DISTINCT FROM ${input.bin_id ?? null}::uuid
+      AND quantity_on_hand+${input.quantity}::numeric >= COALESCE((SELECT sum(quantity) FROM stock_reservations WHERE location_id=${input.location_id} AND product_id=${input.product_id} AND bin_id IS NOT DISTINCT FROM ${input.bin_id ?? null}::uuid AND inventory_unit_id IS NULL AND status='active'),0) RETURNING *`.execute(trx)).rows[0];
+    if(!row) throw new PlatformError('Insufficient available stock',409);
+    const m=await movement(trx,p,input.location_id,input.product_id,input.bin_id ?? null,null,receipt?'receipt':'adjustment',input.quantity,average,input.reason ?? null,null,null,sourceCost);
+    await audit(trx,p,receipt?'inventory.receipt':'inventory.adjustment','inventory_movement',String(m.id),input.location_id,m); return {...row,movement:m};
+  });
+}
+export async function receiveUnit(db:Kysely<unknown>,p:Principal,input:UnitInput):Promise<Row> {
+  return db.transaction().execute(async trx=>{
+    await inventoryAccess(trx,p,'inventory.adjust',input.location_id); const prod=await product(trx,p,input.product_id,true); if(prod.product_type!=='part_serialized') throw new PlatformError('Serial numbers require a serialized product');
+    await bin(trx,p,input.location_id,input.bin_id ?? null); await stockLock(trx,p,input.location_id,input.product_id);
+    const average=await receiveCost(trx,p,input.location_id,input.product_id,'1',input.unit_cost);
+    const row=(await sql<Row>`INSERT INTO inventory_units(organization_id,location_id,product_id,bin_id,serial_number,status,unit_cost,received_by) VALUES (${p.orgId},${input.location_id},${input.product_id},${input.bin_id ?? null},${input.serial_number},'in_stock',${input.unit_cost}::numeric,${p.kind==='session'?p.userId:null}) RETURNING *`.execute(trx)).rows[0];
+    if(!row || typeof row.id!=='string') throw new Error('Unit creation failed'); const m=await movement(trx,p,input.location_id,input.product_id,input.bin_id ?? null,row.id,'receipt','1',average,input.reason ?? null,null,null,input.unit_cost);
+    await audit(trx,p,'inventory.unit.receive','inventory_unit',row.id,input.location_id,{unit:row,movement:m}); return row;
+  });
+}
+export async function listUnits(db:DB,p:Principal,location:string,productId:string|undefined):Promise<Row[]> {
+  return (await sql<Row>`SELECT * FROM inventory_units WHERE organization_id=${p.orgId} AND location_id=${location} AND (${productId ?? null}::uuid IS NULL OR product_id=${productId ?? null}::uuid) ORDER BY received_at,id`.execute(db)).rows;
+}
+type Unit = {id:string;location_id:string;product_id:string;bin_id:string|null;status:string;unit_cost:string};
+async function locateUnit(db:DB,p:Principal,id:string):Promise<Unit> {
+  const row=(await sql<Unit>`SELECT id,location_id,product_id,bin_id,status,unit_cost FROM inventory_units WHERE organization_id=${p.orgId} AND id=${id}`.execute(db)).rows[0];
+  if(!row) throw new PlatformError('Unit not found',404); return row;
+}
+export async function setUnitStatus(db:Kysely<unknown>,p:Principal,id:string,input:z.infer<typeof unitStatusInput>):Promise<Row> {
+  return db.transaction().execute(async trx=>{
+    const initial=await locateUnit(trx,p,id); await inventoryAccess(trx,p,'inventory.adjust',initial.location_id);
+    await product(trx,p,initial.product_id,true); await bin(trx,p,initial.location_id,initial.bin_id); await stockLock(trx,p,initial.location_id,initial.product_id);
+    const unit=await locateUnit(trx,p,id); if(unit.status==='reserved') throw new PlatformError('Release the reservation first',409);
+    const was=unit.status==='in_stock', becomes=input.status==='in_stock'; let m:Row|null=null;
+    if(was!==becomes) {
+      // Reverse the cost of the last removal, not the original purchase cost.
+      const sourceCost=becomes ? (await sql<{unit_cost:string}>`SELECT unit_cost FROM inventory_movements
+        WHERE organization_id=${p.orgId} AND inventory_unit_id=${id} AND quantity_delta<0 ORDER BY sequence DESC LIMIT 1`.execute(trx)).rows[0]?.unit_cost : null;
+      if(becomes && sourceCost === undefined) throw new Error('Missing unit removal cost');
+      const avg=sourceCost != null ? await receiveCost(trx,p,unit.location_id,unit.product_id,'1',sourceCost) : await cost(trx,p,unit.location_id,unit.product_id);
+      m=await movement(trx,p,unit.location_id,unit.product_id,unit.bin_id,id,'unit_status',becomes?'1':'-1',avg,input.reason ?? null,null,null,sourceCost ?? null);
+    }
+    const row=(await sql<Row>`UPDATE inventory_units SET status=${input.status} WHERE id=${id} AND organization_id=${p.orgId} RETURNING *`.execute(trx)).rows[0];
+    if(!row) throw new Error('Unit update failed'); await audit(trx,p,'inventory.unit.status','inventory_unit',id,unit.location_id,{unit:row,movement:m}); return row;
+  });
+}
+export async function createReservation(db:Kysely<unknown>,p:Principal,input:ReservationInput):Promise<Row> {
+  return db.transaction().execute(async trx=>{
+    await inventoryAccess(trx,p,'inventory.adjust',input.location_id); const prod=await product(trx,p,input.product_id,true);
+    await bin(trx,p,input.location_id,input.bin_id ?? null); await stockLock(trx,p,input.location_id,input.product_id);
+    if(prod.product_type==='part_bulk') {
+      if(input.inventory_unit_id) throw new PlatformError('Bulk reservations cannot specify a unit');
+      const available=(await sql<{ok:boolean}>`SELECT COALESCE((SELECT quantity_on_hand FROM stock_levels WHERE location_id=${input.location_id} AND product_id=${input.product_id} AND bin_id IS NOT DISTINCT FROM ${input.bin_id ?? null}::uuid),0)
+       - COALESCE((SELECT sum(quantity) FROM stock_reservations WHERE location_id=${input.location_id} AND product_id=${input.product_id} AND bin_id IS NOT DISTINCT FROM ${input.bin_id ?? null}::uuid AND inventory_unit_id IS NULL AND status='active'),0) >= ${input.quantity}::numeric AS ok`.execute(trx)).rows[0]?.ok;
+      if(!available) throw new PlatformError('Insufficient available stock',409);
+    } else if(prod.product_type==='part_serialized') {
+      if(!input.inventory_unit_id || Number(input.quantity)!==1) throw new PlatformError('Select one serialized unit');
+      const updated=await sql`UPDATE inventory_units SET status='reserved' WHERE id=${input.inventory_unit_id} AND organization_id=${p.orgId} AND location_id=${input.location_id} AND product_id=${input.product_id} AND bin_id IS NOT DISTINCT FROM ${input.bin_id ?? null}::uuid AND status='in_stock' RETURNING id`.execute(trx);
+      if(!updated.rows.length) throw new PlatformError('Unit not available',409);
+    } else throw new PlatformError('Product does not track stock');
+    const row=(await sql<Row>`INSERT INTO stock_reservations(organization_id,location_id,product_id,bin_id,inventory_unit_id,quantity,reference_type,reference_id,created_by)
+      VALUES (${p.orgId},${input.location_id},${input.product_id},${input.bin_id ?? null},${input.inventory_unit_id ?? null},${input.quantity}::numeric,${input.reference_type},${input.reference_id},${p.kind==='session'?p.userId:null}) RETURNING *`.execute(trx)).rows[0];
+    if(!row || typeof row.id!=='string') throw new Error('Reservation creation failed'); await audit(trx,p,'inventory.reservation.create','stock_reservation',row.id,input.location_id,row); return row;
+  });
+}
+type Reservation = {id:string;location_id:string;product_id:string;bin_id:string|null;inventory_unit_id:string|null;quantity:string;status:string;reference_type:string;reference_id:string};
+export async function listReservations(db:DB,p:Principal,location:string,productId:string|undefined):Promise<Row[]> {
+  return (await sql<Row>`SELECT * FROM stock_reservations WHERE organization_id=${p.orgId} AND location_id=${location} AND (${productId ?? null}::uuid IS NULL OR product_id=${productId ?? null}::uuid) ORDER BY created_at DESC,id`.execute(db)).rows;
+}
+export async function finishReservation(db:Kysely<unknown>,p:Principal,id:string,consume:boolean):Promise<Row> {
+  return db.transaction().execute(async trx=>{
+    const initial=(await sql<Reservation>`SELECT * FROM stock_reservations WHERE id=${id} AND organization_id=${p.orgId}`.execute(trx)).rows[0];
+    if(!initial) throw new PlatformError('Reservation not found',404); await inventoryAccess(trx,p,'inventory.adjust',initial.location_id);
+    await product(trx,p,initial.product_id,true); await bin(trx,p,initial.location_id,initial.bin_id); await stockLock(trx,p,initial.location_id,initial.product_id);
+    const r=(await sql<Reservation>`SELECT * FROM stock_reservations WHERE id=${id} AND organization_id=${p.orgId} FOR UPDATE`.execute(trx)).rows[0];
+    if(!r || r.status!=='active') throw new PlatformError('Reservation is not active',409);
+    let m:Row|null=null;
+    if(r.inventory_unit_id) {
+      const unit=(await sql`UPDATE inventory_units SET status=${consume?'sold':'in_stock'} WHERE id=${r.inventory_unit_id} AND status='reserved' AND location_id=${r.location_id} AND product_id=${r.product_id} RETURNING id`.execute(trx)).rows[0];
+      if(!unit) throw new PlatformError('Reserved unit unavailable',409);
+    } else if(consume) {
+      const updated=await sql`UPDATE stock_levels SET quantity_on_hand=quantity_on_hand-${r.quantity}::numeric,updated_at=now() WHERE location_id=${r.location_id} AND product_id=${r.product_id} AND bin_id IS NOT DISTINCT FROM ${r.bin_id}::uuid AND quantity_on_hand>=${r.quantity}::numeric RETURNING id`.execute(trx);
+      if(!updated.rows.length) throw new PlatformError('Reserved stock unavailable',409);
+    }
+    if(consume) {const avg=await cost(trx,p,r.location_id,r.product_id); m=await movement(trx,p,r.location_id,r.product_id,r.bin_id,r.inventory_unit_id,'reservation_consume',`-${r.quantity}`,avg,null,r.reference_type,r.reference_id);}
+    const row=(await sql<Row>`UPDATE stock_reservations SET status=${consume?'consumed':'released'},updated_at=now() WHERE id=${id} RETURNING *`.execute(trx)).rows[0];
+    if(!row) throw new Error('Reservation update failed'); await audit(trx,p,consume?'inventory.reservation.consume':'inventory.reservation.release','stock_reservation',id,r.location_id,{reservation:row,movement:m}); return row;
+  });
+}

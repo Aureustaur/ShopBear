@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title description">
+  <title id="title">ShopBear Icon</title>
+  <desc id="description">ShopBear rounded-square geometric amber-gold bear head app icon with barcode and scanner beam.</desc>
+  <defs>
+    <clipPath id="badge-clip">
+      <rect x="0" y="0" width="1024" height="1024" rx="185" ry="185"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#badge-clip)">
+    <rect x="0" y="0" width="1024" height="1024" fill="#212A33"/>
+
+    <!-- Ears (rendered behind head silhouette) -->
+    <g stroke="#212A33" stroke-width="10" stroke-linejoin="round">
+      <!-- Left Ear -->
+      <polygon points="154,358 122,256 170,148 282,118 364,196 312,244 266,196 216,210 194,264 218,322" fill="#D97706"/>
+      <polygon points="170,148 282,118 266,196 216,210" fill="#F59E0B"/>
+      <polygon points="282,118 364,196 312,244 266,196" fill="#B45309"/>
+      <polygon points="154,358 122,256 194,264 218,322" fill="#B45309"/>
+      <!-- Right Ear -->
+      <polygon points="870,358 902,256 854,148 742,118 660,196 712,244 758,196 808,210 830,264 806,322" fill="#D97706"/>
+      <polygon points="854,148 742,118 758,196 808,210" fill="#FBBF24"/>
+      <polygon points="742,118 660,196 712,244 758,196" fill="#D97706"/>
+      <polygon points="870,358 902,256 830,264 806,322" fill="#D97706"/>
+    </g>
+
+    <!-- Faceted Geometric Bear Head (clean interior seams, subtle BenchBear geometry) -->
+    <g stroke="#212A33" stroke-width="11" stroke-linejoin="round">
+      <!-- Crown Left & Right -->
+      <polygon points="512,172 368,190 364,344 512,388" fill="#D97706"/>
+      <polygon points="512,172 656,190 660,344 512,388" fill="#F59E0B"/>
+      <!-- Upper Crown Highlight Facets -->
+      <polygon points="512,172 440,182 512,268" fill="#F59E0B" stroke="none"/>
+      <polygon points="512,172 584,182 512,268" fill="#FBBF24" stroke="none"/>
+      <line x1="512" y1="172" x2="512" y2="388" stroke="#212A33" stroke-width="11"/>
+
+      <!-- Upper Temples -->
+      <polygon points="368,190 218,322 364,344" fill="#F59E0B"/>
+      <polygon points="656,190 806,322 660,344" fill="#D97706"/>
+
+      <!-- Cheekbones -->
+      <polygon points="218,322 138,522 276,414 364,344" fill="#D97706"/>
+      <polygon points="806,322 886,522 748,414 660,344" fill="#F59E0B"/>
+
+      <!-- Mid Cheeks -->
+      <polygon points="138,522 252,692 384,616 420,472 276,414" fill="#F59E0B"/>
+      <polygon points="886,522 772,692 640,616 604,472 748,414" fill="#D97706"/>
+
+      <!-- Lower Cheek / Jaw Facets -->
+      <polygon points="138,522 252,692 308,596" fill="#B45309"/>
+      <polygon points="886,522 772,692 716,596" fill="#B45309"/>
+      <polygon points="252,692 356,766 408,722 384,616" fill="#D97706"/>
+      <polygon points="772,692 668,766 616,722 640,616" fill="#F59E0B"/>
+
+      <!-- Jaw Base Corners Under Muzzle -->
+      <polygon points="408,722 512,762 356,766" fill="#B45309"/>
+      <polygon points="616,722 512,762 668,766" fill="#B45309"/>
+    </g>
+
+    <!-- Sharp Alert Bear Eyes & White Brow Highlights -->
+    <polygon points="354,342 438,378 408,416 296,404" fill="#FFFFFF" stroke="#212A33" stroke-width="10" stroke-linejoin="round"/>
+    <polygon points="670,342 586,378 616,416 728,404" fill="#EEF2F6" stroke="#212A33" stroke-width="10" stroke-linejoin="round"/>
+    <polygon points="274,408 408,414 434,452 388,478 308,464" fill="#212A33"/>
+    <polygon points="750,408 616,414 590,452 636,478 716,464" fill="#212A33"/>
+
+    <!-- Unified Crisp White Muzzle (two-tone facet shading, NO center seam) -->
+    <polygon points="512,388 420,472 384,616 408,722 512,762" fill="#FFFFFF"/>
+    <polygon points="512,388 604,472 640,616 616,722 512,762" fill="#EEF2F6"/>
+    <polygon points="512,388 420,472 384,616 408,722 512,762 616,722 640,616 604,472" fill="none" stroke="#212A33" stroke-width="12" stroke-linejoin="round"/>
+
+    <!-- Nose & Mouth -->
+    <polygon points="452,562 512,546 572,562 562,616 526,646 498,646 462,616" fill="#212A33"/>
+    <path d="M512 642 L512 692 M512 692 L418 726 M512 692 L606 726" fill="none" stroke="#212A33" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Clean Cheek Rivet Dots (inside mid-cheek facet, zero seam collisions) -->
+    <g>
+      <circle cx="294" cy="526" r="17" fill="#212A33"/>
+      <circle cx="294" cy="526" r="8" fill="#FBBF24"/>
+      <circle cx="332" cy="576" r="17" fill="#212A33"/>
+      <circle cx="332" cy="576" r="8" fill="#FBBF24"/>
+      <circle cx="730" cy="526" r="17" fill="#212A33"/>
+      <circle cx="730" cy="526" r="8" fill="#FBBF24"/>
+      <circle cx="692" cy="576" r="17" fill="#212A33"/>
+      <circle cx="692" cy="576" r="8" fill="#FBBF24"/>
+    </g>
+
+    <!-- POS / Inventory Barcode Bars under Chin -->
+    <g fill="#FFFFFF">
+      <rect x="332" y="808" width="34" height="98" rx="5"/>
+      <rect x="390" y="808" width="20" height="98" rx="5"/>
+      <rect x="434" y="808" width="42" height="98" rx="5"/>
+      <rect x="500" y="808" width="24" height="98" rx="5"/>
+      <rect x="548" y="808" width="40" height="98" rx="5"/>
+      <rect x="612" y="808" width="20" height="98" rx="5"/>
+      <rect x="656" y="808" width="36" height="98" rx="5"/>
+    </g>
+
+    <!-- Scanner Laser Beam across Barcode -->
+    <rect x="272" y="841" width="480" height="32" rx="16" fill="#EF4444" opacity="0.28"/>
+    <rect x="286" y="850" width="452" height="14" rx="7" fill="#EF4444"/>
+    <rect x="306" y="854.5" width="412" height="5" rx="2.5" fill="#FCA5A5"/>
+  </g>
+
+  <!-- Signature Amber-Gold Badge Border -->
+  <rect x="14" y="14" width="996" height="996" rx="172" ry="172" fill="none" stroke="#F59E0B" stroke-width="28"/>
+</svg>

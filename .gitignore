@@ -1,0 +1,11 @@
+node_modules/
+dist/
+release/
+SHA256SUMS*.txt
+*.tar.gz
+.env
+.env.*
+!.env.example
+.freebuff/
+coverage/
+!AGENTS.md

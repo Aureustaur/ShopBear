@@ -1,0 +1,290 @@
+<div align="center">
+  <a id="readme-top"></a>
+  <h1>
+    <img src="assets/shopbear-logo.svg" alt="ShopBear" width="440" />
+  </h1>
+
+  **Local-first, self-hosted repair and retail shop management system. No account, no AI, no nonsense.**
+
+  [![Version: v0.1.0](https://img.shields.io/badge/Version-v0.1.0-success.svg)](https://github.com/Aureustaur/ShopBear/releases)
+  [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+  [![Platform: Linux | Docker](https://img.shields.io/badge/Platform-Linux_%7C_Docker-orange.svg)](#quick-start)
+  [![Stack: TypeScript | Fastify | React | PostgreSQL](https://img.shields.io/badge/Stack-TypeScript_%7C_Fastify_%7C_React_%7C_PostgreSQL-red.svg)](#architecture)
+  [![Local: No AI | No Telemetry](https://img.shields.io/badge/Local-No_AI_%7C_No_Telemetry-success.svg)](#why-shopbear)
+
+  [**Releases**](https://github.com/Aureustaur/ShopBear/releases) · [**Report Bug**](https://github.com/Aureustaur/ShopBear/issues) · [**Request Feature**](https://github.com/Aureustaur/ShopBear/issues) · [**Security**](SECURITY.md)
+
+  ---
+
+  [Highlights](#highlights) · [Why ShopBear](#why-shopbear) · [Ecosystem](#bear-built-ecosystem) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Testing](#development--testing) · [Roadmap](#roadmap) · [FAQ](#faq) · [License](#license--acknowledgements)
+</div>
+
+---
+
+ShopBear (`v0.1.0`) is a self-hosted, multi-location shop management platform built for repair benches, parts counters, and retail shops. It runs on a local Linux server with PostgreSQL, a versioned Fastify REST API (`/api/v1/...` with live OpenAPI docs), and a responsive React web client.
+
+Everything stays on your LAN with zero mandatory cloud accounts, zero shipped AI/ML runtimes, and zero telemetry. See [CHANGELOG.md](CHANGELOG.md) for slice history, [ROADMAP.md](ROADMAP.md) for upcoming modules, and [docs/BRANDING.md](docs/BRANDING.md) for logos, icons, and theme specifications.
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
+## Highlights
+
+* **Multi-Location & White-Label Branding**
+  * Location-scoped operational records with organization defaults and per-location branding overrides.
+  * Configurable shop name, logo, favicon, contact metadata, receipt/invoice headers and footers, and live SSE branding updates.
+  * Four built-in Bear Built themes (**Bear Dark**, **Midnight Shop**, **Bear Light**, **High Contrast**) plus `Shop default` and `System` modes with live contrast checking.
+* **Authentication, RBAC & Shared Terminals**
+  * Role-based access control (`SuperAdmin`, `Manager`, `Tech`, `Counter`) with location-scoped assignments and hashed API keys.
+  * Password sign-in for sensitive settings and user management, plus fast 4-digit PIN and badge-barcode sign-in for shared shop counters.
+  * Per-address lockouts plus a rolling organization-wide PIN lockout window to protect shared-terminal logins.
+* **Customers & Equipment Assets (CRM)**
+  * Company-wide customer lookup with home-location write scoping, resale certificates, tax-exempt flags, credit limits, and payment terms.
+  * Linked customer assets (make, model, serial number, VIN, purchase date, notes) and image attachments capped at 2 MiB.
+* **Inventory, Bins, Barcodes & Serialized Units**
+  * Shared organization catalog (`part_bulk`, `part_serialized`, `service`, `non_inventory`) with barcode resolution and SuperAdmin catalog protection.
+  * Location-scoped bins, stock receipts, weighted-average costing, serialized unit cost tracking, stock reservations, and append-only movement ledgers.
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
+## Bear Built Ecosystem
+
+ShopBear sits alongside the Bear Built suite of local-first desktop and workshop tools, each maintained as an independent repository:
+
+| Application | Focus | Repository |
+| :--- | :--- | :--- |
+| **ShopBear** | Local-first multi-location repair and retail shop system with CRM, inventory, barcodes, and white-label theming | **This repository** |
+| **[SliceBear](https://github.com/Aureustaur/SliceBear)** | Deterministic Rust 3D slicer: TOML machine profiles, Klipper/Marlin G-code, delta, Cartesian, and CoreXY envelopes | `Aureustaur/SliceBear` |
+| **[BenchBear](https://github.com/Aureustaur/BenchBear)** | Hardware project wiki, parts inventory, BOMs, driverless thermal barcode labels, and the **3D Printing Bench** with spool sync | `Aureustaur/BenchBear` |
+| **[ImageBear](https://github.com/Aureustaur/ImageBear)** | Raster and vector image editing, text, layer styles, and animation (`editor-core`) | `Aureustaur/ImageBear` |
+| **[InkBear](https://github.com/Aureustaur/InkBear)** | Layer-based painting and illustration studio built on `editor-core` | `Aureustaur/InkBear` |
+| **[CutBear](https://github.com/Aureustaur/CutBear)** | Sign-vinyl cutting, nesting, preflight, and HP-GL / GP-GL / DMPL plotter output | `Aureustaur/CutBear` |
+| **[Kodiak](https://github.com/Aureustaur/Kodiak)** | Local-first desktop coding orchestrator with grant matrix and hard deny-list | `Aureustaur/Kodiak` |
+| **[SyncBear](https://github.com/Aureustaur/SyncBear)** | Strictly RAM-capped multi-provider and local/NAS file sync engine | `Aureustaur/SyncBear` |
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
+## Why ShopBear?
+
+> **Core Philosophy:** Local-first PostgreSQL integrity + white-label customization + API-first hardware compatibility.
+
+* **LAN-first resilience:** Your counter, benches, and barcode scanners keep running even when the internet drops.
+* **Strict financial & audit safety:** Append-only audit logs, transactional row-level locking for stock moves, and reversible versioned migrations.
+* **100% white-label ready:** Every logo, color token, document header, and footer lives in PostgreSQL `branding_config` and injects through CSS custom properties.
+* **Scanner & API native:** Versioned REST endpoints with OpenAPI/Swagger documentation keep USB scanners and custom ESP32 hardware integrations decoupled from the UI.
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
+## Architecture
+
+ShopBear splits cleanly into a versioned Node/Fastify service, a PostgreSQL schema managed with Kysely migrations, and a thin React/Vite frontend:
+
+```mermaid
+flowchart TD
+    UI["Web UI (React + Vite :5173)<br/>Themes &amp; Branding · CRM · Inventory"] --> API["Fastify REST API (:3000)<br/>/api/v1/* · OpenAPI / Swagger"]
+    HW["USB / Wi-Fi Barcode Scanners<br/>API Key Clients"] --> API
+    API --> AUTH["Auth &amp; RBAC<br/>Sessions · PIN · Badge · API Keys"]
+    API --> PLAT["Platform &amp; Branding<br/>Locations · SSE · Media · Sequences"]
+    API --> CRM["CRM &amp; Assets<br/>Customers · Equipment · Attachments"]
+    API --> INV["Inventory<br/>Products · Bins · Stock · Serials"]
+    AUTH --> DB[("PostgreSQL<br/>citext · pg_trgm · Audit Logs")]
+    PLAT --> DB
+    CRM --> DB
+    INV --> DB
+```
+
+| Path | Responsibility |
+| :--- | :--- |
+| `assets/` | Bear Built logo, icon, raster derivatives, and dark/light footer badges |
+| `db/migrations/` | Versioned, reversible Kysely PostgreSQL migrations (`0001`–`0006`) |
+| `server/src/` | Fastify app, auth/RBAC, platform/branding, CRM, and inventory modules |
+| `server/test/` | Vitest integration and unit test suites |
+| `web/src/` | React 19 UI, CSS custom-property theme engine, and views |
+| `web/public/` | Static default ShopBear SVG icon and logo served by Vite |
+| `docs/` | Branding, theme palette, and artwork regeneration guide |
+| `scripts/` | Release metadata parity checker |
+| `.github/workflows/` | CI test pipeline and tag-triggered GitHub Release workflow |
+
+<details>
+<summary><strong>Module Map</strong></summary>
+
+* `server/src/platform.ts` & `platform-routes.ts` — Locations, branding config, contrast warnings, SSE stream, media uploads, document sequences.
+* `server/src/auth.ts` & `auth-routes.ts` — Password/PIN/badge login, rolling PIN lockout, sessions, RBAC checks, scoped API keys.
+* `server/src/crm.ts` & `crm-routes.ts` — Customers, equipment assets, calendar date handling, and attachment lifecycle.
+* `server/src/inventory.ts` & `inventory-routes.ts` — Products, barcodes, bins, receipts, adjustments, reservations, serialized units, weighted-average costing.
+* `server/src/seed.ts` — Idempotent first-install seed loading `assets/shopbear-icon.svg` and the default **Bear Dark** palette.
+* `web/src/themes.ts` — Theme presets (`Bear Dark`, `Midnight Shop`, `Bear Light`, `High Contrast`), contrast helpers, and `localStorage` preference persistence.
+
+</details>
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
+## Quick Start
+
+### Requirements
+
+* Linux and **Fish shell** (all commands below are Fish-compatible).
+* Node.js 22.12+ (in the 22, 24, or 26+ release lines) and npm.
+* Docker Engine and Docker Compose running with access to the Docker socket.
+* Free local ports `3000`, `5173`, `55432`, and `55433`.
+
+Run all commands from the project root. Each terminal needs its own environment variables.
+
+### 1. Install and start PostgreSQL
+
+```fish
+npm ci
+read --silent --prompt-str 'PostgreSQL password: ' postgres_password
+set -gx POSTGRES_PASSWORD $postgres_password
+set -gx DATABASE_URL "postgresql://shopbear:$postgres_password@127.0.0.1:55432/shopbear"
+docker compose up -d --wait postgres
+npm run migrate:up --workspace server
+npm run seed --workspace server
+```
+
+The seed command creates the default `ShopBear` organization, Bear Dark branding, default icon, and `MAIN` location on a new install. It never overwrites existing database choices.
+
+### 2. Create the first administrator
+
+Generate and store a random secret outside the project. Reuse the same value every time the server starts; changing it invalidates existing PINs and badges.
+
+```fish
+openssl rand -hex 32
+```
+
+In the terminal with `DATABASE_URL` set:
+
+```fish
+read --silent --prompt-str 'Saved authentication secret: ' auth_secret
+set -gx AUTH_SECRET $auth_secret
+set -e auth_secret
+read --prompt-str 'Administrator name: ' admin_name
+read --prompt-str 'Administrator email: ' admin_email
+read --silent --prompt-str 'Administrator password: ' admin_password
+printf '%s' "$admin_password" | npm run first-admin --workspace server -- "$admin_name" "$admin_email"
+set -e admin_password
+```
+
+Passwords require at least 12 characters. `first-admin` runs only when no users exist. Password sign-in is required to edit settings or manage users.
+
+### 3. Start the dev servers
+
+In the terminal with `DATABASE_URL` and `AUTH_SECRET` set:
+
+```fish
+set -gx HOST 127.0.0.1
+set -gx PORT 3000
+npm run dev:server
+```
+
+In a second terminal:
+
+```fish
+npm run dev:web
+```
+
+* Web app: http://127.0.0.1:5173
+* OpenAPI docs: http://127.0.0.1:3000/api/v1/docs/
+
+PostgreSQL data persists in the `shopbear_pgdata` Docker volume. Stop the main database without removing data using `docker compose stop postgres`.
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
+## Development & Testing
+
+Use a dedicated temporary test database whose name ends in `_test` and contains no applied migrations or `citext`/`pg_trgm` extensions. Never point `TEST_DATABASE_URL` at a real shop database.
+
+```fish
+read --silent --prompt-str 'Test PostgreSQL password: ' test_password
+set -gx POSTGRES_PASSWORD $test_password
+set -gx TEST_DATABASE_URL "postgresql://shopbear:$test_password@127.0.0.1:55433/shopbear_test"
+docker compose --profile test up -d --wait postgres-test
+npm run check
+```
+
+`npm run check` runs ESLint, server type checking, the Vite web build, and the Vitest suite (inventory, auth, RBAC, location scoping, PIN lockout, API keys, branding, themes, audit logs, and document sequences).
+
+```fish
+# Stop only the temporary test database
+docker compose --profile test stop postgres-test
+
+# Reverse the latest migration (review before running on shop data)
+npm run migrate:down --workspace server
+```
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for the full phased plan derived from [SPEC.md](SPEC.md) and [CHANGELOG.md](CHANGELOG.md) for completed slices.
+
+| Milestone | Scope | Status |
+| :--- | :--- | :--- |
+| **Phase 1 Core** | Multi-location platform, branding/themes, auth/RBAC/PINs, CRM & assets, inventory & barcodes | In progress (`v0.1.0`) |
+| **Phase 1 Finish** | Work orders, job lifecycle, quotes, and estimates | Planned |
+| **Phase 2** | Procurement & receiving, OTC POS, multi-jurisdiction tax engine, immutable invoicing, time clock | Planned |
+| **Phase 3** | Expense ledger & P&L, sales tasks, e-commerce sync & fulfillment, automated backups & admin console | Planned |
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
+## FAQ
+
+<details>
+<summary><strong>Does ShopBear require an internet connection or cloud account?</strong></summary>
+
+No. ShopBear runs entirely on your local Linux server and PostgreSQL instance with zero mandatory accounts, zero telemetry, and zero shipped AI runtimes.
+</details>
+
+<details>
+<summary><strong>Can I replace the ShopBear logo and colors with my own shop brand?</strong></summary>
+
+Yes. Everything in the UI reads from `branding_config` via CSS custom properties (`--brand-*`). SuperAdmins can configure organization defaults and Managers can override branding per location under **Settings**.
+</details>
+
+<details>
+<summary><strong>How do the built-in themes interact with custom shop colors?</strong></summary>
+
+Choosing **Shop default** renders the exact colors saved in `branding_config`. Switching to **Bear Dark**, **Midnight Shop**, **Bear Light**, or **High Contrast** applies that preset's surfaces and text while preserving custom primary/accent colors whenever they remain WCAG-readable.
+</details>
+
+<details>
+<summary><strong>How many tools are in the Bear Built ecosystem?</strong></summary>
+
+There are 8 repositories listed in the [Bear Built Ecosystem](#bear-built-ecosystem) table above: ShopBear, SliceBear, BenchBear, ImageBear, InkBear, CutBear, Kodiak, and SyncBear.
+</details>
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
+## Contributing
+
+Keep changes atomic (migration → service → API → tests → UI), enforce strict TypeScript typing with zero `any`, scope operational tables by `location_id`, and run `npm run lint && npm run build` (plus `npm run check` with a test database for backend changes) before opening a pull request.
+
+## Security and Privacy
+
+The development servers bind to `127.0.0.1` over HTTP for local development only. Terminate **HTTPS** before allowing access from other computers on your network. Sign-in locks for 15 minutes after five failed attempts per client address and method; PIN sign-in also locks organization-wide for 15 minutes after five failed PIN attempts within a rolling 15-minute window. See [SECURITY.md](SECURITY.md) for reporting vulnerabilities and supported versions.
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
+## License & Acknowledgements
+
+Copyright © 2026 Morgan Lowe & Aureus K'Tharr. Licensed under the [Apache License 2.0](LICENSE).
+
+<details>
+<summary><strong>Acknowledgements</strong></summary>
+
+* **Primary Authors:** **Morgan Lowe** & **Aureus K'Tharr**
+* **AI Model Collaborators:** Used during engineering, design, and documentation review. Shipped ShopBear software runs offline with zero AI/ML runtimes or cloud inference.
+* **Core Stack:** TypeScript, Node.js, Fastify, Kysely, PostgreSQL, React 19, Vite, Zod, and Vitest.
+* **Reference Dev Machine:** **"Frank"**
+
+</details>
+
+<div align="center">
+  <br />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bear-built-logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/bear-built-logo-light.png" />
+    <img src="assets/bear-built-logo-dark.png" alt="Bear Built" width="180" />
+  </picture>
+  <p><strong>Created and Engineered by Aureus K'Tharr</strong></p>
+  <p><a href="#readme-top">↑ Back to top</a></p>
+</div>

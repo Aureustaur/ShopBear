@@ -1,0 +1,27 @@
+import type { Kysely } from 'kysely';
+import { Migrator, type MigrationProvider } from 'kysely/migration';
+import * as extensions from '../../db/migrations/0001_extensions.js';
+import * as platformBranding from '../../db/migrations/0002_platform_branding.js';
+import * as authRbac from '../../db/migrations/0003_auth_rbac.js';
+import * as pinFailureWindow from '../../db/migrations/0004_pin_failure_window.js';
+import * as crm from '../../db/migrations/0005_crm.js';
+import * as inventory from '../../db/migrations/0006_inventory.js';
+
+const provider: MigrationProvider = {
+  async getMigrations() {
+    return { '0001_extensions': extensions, '0002_platform_branding': platformBranding, '0003_auth_rbac': authRbac, '0004_pin_failure_window': pinFailureWindow, '0005_crm': crm, '0006_inventory': inventory };
+  },
+};
+
+export function createMigrator(db: Kysely<unknown>): Migrator {
+  return new Migrator({ db, provider });
+}
+
+export async function migrate(db: Kysely<unknown>, direction: 'up' | 'down'): Promise<void> {
+  const migrator = createMigrator(db);
+  const result = direction === 'up' ? await migrator.migrateToLatest() : await migrator.migrateDown();
+  for (const migration of result.results ?? []) {
+    console.log(`${migration.migrationName}: ${migration.status}`);
+  }
+  if (result.error) throw result.error;
+}

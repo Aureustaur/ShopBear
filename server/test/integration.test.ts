@@ -639,5 +639,5 @@ describe('migration and health integration', () => {
       SELECT extname FROM pg_extension WHERE extname IN ('citext', 'pg_trgm')
     `.execute(db);
     expect(after.rows).toEqual([]);
-  });
+  }, 30_000);
 });

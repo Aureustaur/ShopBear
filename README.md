@@ -95,8 +95,8 @@ flowchart TD
 | Path | Responsibility |
 | :--- | :--- |
 | `assets/` | Bear Built logo, icon, raster derivatives, and dark/light footer badges |
-| `db/migrations/` | Versioned, reversible Kysely PostgreSQL migrations (`0001`–`0006`) |
-| `server/src/` | Fastify app, auth/RBAC, platform/branding, CRM, and inventory modules |
+| `db/migrations/` | Versioned, reversible Kysely PostgreSQL migrations (`0001`–`0007`) |
+| `server/src/` | Fastify app, auth/RBAC, platform/branding, CRM, inventory, and work order modules |
 | `server/test/` | Vitest integration and unit test suites |
 | `web/src/` | React 19 UI, CSS custom-property theme engine, and views |
 | `web/public/` | Static default ShopBear SVG icon and logo served by Vite |
@@ -111,6 +111,7 @@ flowchart TD
 * `server/src/auth.ts` & `auth-routes.ts` — Password/PIN/badge login, rolling PIN lockout, sessions, RBAC checks, scoped API keys.
 * `server/src/crm.ts` & `crm-routes.ts` — Customers, equipment assets, calendar date handling, and attachment lifecycle.
 * `server/src/inventory.ts` & `inventory-routes.ts` — Products, barcodes, bins, receipts, adjustments, reservations, serialized units, weighted-average costing.
+* `server/src/work-orders.ts` & `work-orders-routes.ts` — Work order lifecycle stages, stage history, notes, part lines with stock reservations, quotes, and sales tasks.
 * `server/src/seed.ts` — Idempotent first-install seed loading `assets/shopbear-icon.svg` and the default **Bear Dark** palette.
 * `web/src/themes.ts` — Theme presets (`Bear Dark`, `Midnight Shop`, `Bear Light`, `High Contrast`), contrast helpers, and `localStorage` preference persistence.
 
@@ -220,7 +221,7 @@ See [ROADMAP.md](ROADMAP.md) for the full phased plan derived from [SPEC.md](SPE
 | Milestone | Scope | Status |
 | :--- | :--- | :--- |
 | **Phase 1 Core** | Multi-location platform, branding/themes, auth/RBAC/PINs, CRM & assets, inventory & barcodes | In progress (`v0.1.0`) |
-| **Phase 1 Finish** | Work orders, job lifecycle, quotes, and estimates | Planned |
+| **Phase 1 Finish** | Work orders, job lifecycle, quotes, and estimates | Work orders, quotes, and sales tasks complete |
 | **Phase 2** | Procurement & receiving, OTC POS, multi-jurisdiction tax engine, immutable invoicing, time clock | Planned |
 | **Phase 3** | Expense ledger & P&L, sales tasks, e-commerce sync & fulfillment, automated backups & admin console | Planned |
 

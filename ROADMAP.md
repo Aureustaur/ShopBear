@@ -9,7 +9,7 @@ Baseline: **`v0.1.0`** (aligned with [SPEC.md](SPEC.md)).
 - [x] Auth/RBAC (`SuperAdmin`, `Manager`, `Tech`, `Counter`), password/PIN/badge sign-in, and scoped API keys
 - [x] CRM customers, equipment assets, and image attachments
 - [x] Inventory catalog, barcodes, bins, stock receipts, weighted-average costing, reservations, and serialized units
-- [ ] Work orders lifecycle pipeline, estimates/quotes, and sales tasks
+- [x] Work orders lifecycle pipeline, estimates/quotes, and sales tasks
 
 ## Phase 2 — Commerce & Financials
 

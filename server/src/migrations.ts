@@ -6,10 +6,11 @@ import * as authRbac from '../../db/migrations/0003_auth_rbac.js';
 import * as pinFailureWindow from '../../db/migrations/0004_pin_failure_window.js';
 import * as crm from '../../db/migrations/0005_crm.js';
 import * as inventory from '../../db/migrations/0006_inventory.js';
+import * as workOrders from '../../db/migrations/0007_work_orders.js';
 
 const provider: MigrationProvider = {
   async getMigrations() {
-    return { '0001_extensions': extensions, '0002_platform_branding': platformBranding, '0003_auth_rbac': authRbac, '0004_pin_failure_window': pinFailureWindow, '0005_crm': crm, '0006_inventory': inventory };
+    return { '0001_extensions': extensions, '0002_platform_branding': platformBranding, '0003_auth_rbac': authRbac, '0004_pin_failure_window': pinFailureWindow, '0005_crm': crm, '0006_inventory': inventory, '0007_work_orders': workOrders };
   },
 };
 

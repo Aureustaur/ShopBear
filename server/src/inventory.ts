@@ -212,24 +212,25 @@ export async function setUnitStatus(db:Kysely<unknown>,p:Principal,id:string,inp
     if(!row) throw new Error('Unit update failed'); await audit(trx,p,'inventory.unit.status','inventory_unit',id,unit.location_id,{unit:row,movement:m}); return row;
   });
 }
+export async function reserveStock(trx:Transaction<unknown>,p:Principal,input:ReservationInput):Promise<Row> {
+  await inventoryAccess(trx,p,'inventory.adjust',input.location_id); const prod=await product(trx,p,input.product_id,true);
+  await bin(trx,p,input.location_id,input.bin_id ?? null); await stockLock(trx,p,input.location_id,input.product_id);
+  if(prod.product_type==='part_bulk') {
+    if(input.inventory_unit_id) throw new PlatformError('Bulk reservations cannot specify a unit');
+    const available=(await sql<{ok:boolean}>`SELECT COALESCE((SELECT quantity_on_hand FROM stock_levels WHERE location_id=${input.location_id} AND product_id=${input.product_id} AND bin_id IS NOT DISTINCT FROM ${input.bin_id ?? null}::uuid),0)
+     - COALESCE((SELECT sum(quantity) FROM stock_reservations WHERE location_id=${input.location_id} AND product_id=${input.product_id} AND bin_id IS NOT DISTINCT FROM ${input.bin_id ?? null}::uuid AND inventory_unit_id IS NULL AND status='active'),0) >= ${input.quantity}::numeric AS ok`.execute(trx)).rows[0]?.ok;
+    if(!available) throw new PlatformError('Insufficient available stock',409);
+  } else if(prod.product_type==='part_serialized') {
+    if(!input.inventory_unit_id || Number(input.quantity)!==1) throw new PlatformError('Select one serialized unit');
+    const updated=await sql`UPDATE inventory_units SET status='reserved' WHERE id=${input.inventory_unit_id} AND organization_id=${p.orgId} AND location_id=${input.location_id} AND product_id=${input.product_id} AND bin_id IS NOT DISTINCT FROM ${input.bin_id ?? null}::uuid AND status='in_stock' RETURNING id`.execute(trx);
+    if(!updated.rows.length) throw new PlatformError('Unit not available',409);
+  } else throw new PlatformError('Product does not track stock');
+  const row=(await sql<Row>`INSERT INTO stock_reservations(organization_id,location_id,product_id,bin_id,inventory_unit_id,quantity,reference_type,reference_id,created_by)
+    VALUES (${p.orgId},${input.location_id},${input.product_id},${input.bin_id ?? null},${input.inventory_unit_id ?? null},${input.quantity}::numeric,${input.reference_type},${input.reference_id},${p.kind==='session'?p.userId:null}) RETURNING *`.execute(trx)).rows[0];
+  if(!row || typeof row.id!=='string') throw new Error('Reservation creation failed'); await audit(trx,p,'inventory.reservation.create','stock_reservation',row.id,input.location_id,row); return row;
+}
 export async function createReservation(db:Kysely<unknown>,p:Principal,input:ReservationInput):Promise<Row> {
-  return db.transaction().execute(async trx=>{
-    await inventoryAccess(trx,p,'inventory.adjust',input.location_id); const prod=await product(trx,p,input.product_id,true);
-    await bin(trx,p,input.location_id,input.bin_id ?? null); await stockLock(trx,p,input.location_id,input.product_id);
-    if(prod.product_type==='part_bulk') {
-      if(input.inventory_unit_id) throw new PlatformError('Bulk reservations cannot specify a unit');
-      const available=(await sql<{ok:boolean}>`SELECT COALESCE((SELECT quantity_on_hand FROM stock_levels WHERE location_id=${input.location_id} AND product_id=${input.product_id} AND bin_id IS NOT DISTINCT FROM ${input.bin_id ?? null}::uuid),0)
-       - COALESCE((SELECT sum(quantity) FROM stock_reservations WHERE location_id=${input.location_id} AND product_id=${input.product_id} AND bin_id IS NOT DISTINCT FROM ${input.bin_id ?? null}::uuid AND inventory_unit_id IS NULL AND status='active'),0) >= ${input.quantity}::numeric AS ok`.execute(trx)).rows[0]?.ok;
-      if(!available) throw new PlatformError('Insufficient available stock',409);
-    } else if(prod.product_type==='part_serialized') {
-      if(!input.inventory_unit_id || Number(input.quantity)!==1) throw new PlatformError('Select one serialized unit');
-      const updated=await sql`UPDATE inventory_units SET status='reserved' WHERE id=${input.inventory_unit_id} AND organization_id=${p.orgId} AND location_id=${input.location_id} AND product_id=${input.product_id} AND bin_id IS NOT DISTINCT FROM ${input.bin_id ?? null}::uuid AND status='in_stock' RETURNING id`.execute(trx);
-      if(!updated.rows.length) throw new PlatformError('Unit not available',409);
-    } else throw new PlatformError('Product does not track stock');
-    const row=(await sql<Row>`INSERT INTO stock_reservations(organization_id,location_id,product_id,bin_id,inventory_unit_id,quantity,reference_type,reference_id,created_by)
-      VALUES (${p.orgId},${input.location_id},${input.product_id},${input.bin_id ?? null},${input.inventory_unit_id ?? null},${input.quantity}::numeric,${input.reference_type},${input.reference_id},${p.kind==='session'?p.userId:null}) RETURNING *`.execute(trx)).rows[0];
-    if(!row || typeof row.id!=='string') throw new Error('Reservation creation failed'); await audit(trx,p,'inventory.reservation.create','stock_reservation',row.id,input.location_id,row); return row;
-  });
+  return db.transaction().execute(trx=>reserveStock(trx,p,input));
 }
 type Reservation = {id:string;location_id:string;product_id:string;bin_id:string|null;inventory_unit_id:string|null;quantity:string;status:string;reference_type:string;reference_id:string};
 export async function listReservations(db:DB,p:Principal,location:string,productId:string|undefined):Promise<Row[]> {

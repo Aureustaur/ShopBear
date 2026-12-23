@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); }
+        if (migrated) { await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -622,6 +622,9 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
+    const workOrders = await sql<{ table: string | null }>`SELECT to_regclass('work_orders')::text AS table`.execute(db);
+    expect(workOrders.rows[0]?.table).toBeNull();
     await migrate(db, 'down');
     const inventory = await sql<{ table: string | null }>`SELECT to_regclass('products')::text AS table`.execute(db);
     expect(inventory.rows[0]?.table).toBeNull();

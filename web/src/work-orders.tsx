@@ -23,6 +23,7 @@ type Customer = { id: string; display_name: string };
 type Asset = { id: string; asset_type: string; make: string | null; model: string | null; serial_number: string | null };
 type Product = { id: string; name: string; sku: string; product_type: string };
 type Bin = { id: string; code: string; name: string | null };
+type Unit = { id: string; serial_number: string; status: string; bin_id: string | null };
 
 const json = (method: string, body?: unknown): RequestInit => ({ method, ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
 const msg = (error: unknown) => error instanceof Error ? error.message : 'Request failed.';
@@ -47,6 +48,8 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
   const [noteBody, setNoteBody] = useState('');
   const [lineFormOpen, setLineFormOpen] = useState(false);
   const [lineDraft, setLineDraft] = useState({ product_id: '', description: '', quantity: '1', unit_price: '', bin_id: '' });
+  const [lineUnits, setLineUnits] = useState<Unit[]>([]);
+  const [lineUnitId, setLineUnitId] = useState('');
   const [quotes, setQuotes] = useState<Quote[]>([]);
   const [selectedQuote, setSelectedQuote] = useState<Quote | null>(null);
   const [quoteDraft, setQuoteDraft] = useState<{ customer_id: string; notes: string; lines: QuoteLine[] } | null>(null);
@@ -103,7 +106,19 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
     return () => controller.abort();
   }, [orderCustomerId, request]);
 
+  useEffect(() => {
+    const product = products.find(item => item.id === lineDraft.product_id);
+    if (!lineFormOpen || !locationId || product?.product_type !== 'part_serialized') { setLineUnits([]); setLineUnitId(''); return; }
+    const controller = new AbortController();
+    void request<Unit[]>(`/api/v1/inventory/units?${locationQuery}&product_id=${encodeURIComponent(product.id)}`, { signal: controller.signal })
+      .then(items => { if (!controller.signal.aborted) setLineUnits(items.filter(unit => unit.status === 'in_stock')); })
+      .catch((e: unknown) => { if (!controller.signal.aborted) { setLineUnits([]); setError(msg(e)); } });
+    return () => controller.abort();
+  }, [lineFormOpen, lineDraft.product_id, locationId, locationQuery, products, request]);
+
   const labelFor = (code: string) => stages.find(stage => stage.code === code)?.label ?? code;
+  const resetLineDraft = () => { setLineDraft({ product_id: '', description: '', quantity: '1', unit_price: '', bin_id: '' }); setLineUnitId(''); setLineUnits([]); };
+  const binLabel = (binId: string | null) => { const bin = bins.find(item => item.id === binId); return bin ? `${bin.code}${bin.name ? ` ${bin.name}` : ''}` : 'No bin'; };
   const discard = () => !hasDraft || window.confirm('Discard unsaved changes?');
   async function act(action: () => Promise<void>, success: string) {
     setBusy(true); setError(''); setNotice('');
@@ -111,7 +126,7 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
   }
   function selectOrder(id: string) {
     if (busy || !discard()) return;
-    setSelectedId(id); setNewOrderOpen(false); setLineFormOpen(false); setError(''); setNotice('');
+    setSelectedId(id); setNewOrderOpen(false); setLineFormOpen(false); resetLineDraft(); setNoteBody(''); setError(''); setNotice('');
   }
   function selectQuote(id: string) {
     if (busy || !discard()) return;
@@ -125,6 +140,7 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
         location_id: locationId, customer_id: orderCustomerId, ...(equipmentId ? { equipment_id: equipmentId } : {}),
       }));
       setNewOrderOpen(false); setOrderCustomerId(''); setEquipmentId(''); setTab('orders');
+      setLineFormOpen(false); resetLineDraft(); setNoteBody('');
       setSelectedId(order.id); setSelected(order);
     }, 'Work order created.');
   }
@@ -143,15 +159,17 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
     event.preventDefault(); if (!selected) return;
     const product = products.find(item => item.id === lineDraft.product_id);
     const stocked = product?.product_type === 'part_bulk' || product?.product_type === 'part_serialized';
+    const serialized = product?.product_type === 'part_serialized';
+    if (serialized && !lineUnitId) return;
     await act(async () => {
       await request(`/api/v1/work-orders/${encodeURIComponent(selected.id)}/lines`, json('POST', {
         ...(lineDraft.product_id ? { product_id: lineDraft.product_id } : {}),
         ...(lineDraft.description.trim() ? { description: lineDraft.description.trim() } : {}),
-        ...(lineDraft.quantity.trim() ? { quantity: lineDraft.quantity.trim() } : {}),
+        ...(serialized ? { quantity: '1', inventory_unit_id: lineUnitId } : (lineDraft.quantity.trim() ? { quantity: lineDraft.quantity.trim() } : {})),
         ...(lineDraft.unit_price.trim() ? { unit_price: lineDraft.unit_price.trim() } : {}),
         ...(stocked && lineDraft.bin_id ? { bin_id: lineDraft.bin_id } : {}),
       }));
-      setLineFormOpen(false); setLineDraft({ product_id: '', description: '', quantity: '1', unit_price: '', bin_id: '' });
+      setLineFormOpen(false); resetLineDraft();
     }, 'Line added.');
   }
   function addQuoteLine() {
@@ -194,6 +212,7 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
   }
   const selectedProduct = products.find(item => item.id === lineDraft.product_id);
   const needsBin = selectedProduct?.product_type === 'part_bulk';
+  const isSerialized = selectedProduct?.product_type === 'part_serialized';
 
   if (!locationId) return <main className="page"><h1>Work orders</h1><p>Choose an active location to view work orders.</p></main>;
   return <main className="page"><div className="page-heading"><p className="eyebrow">Service desk</p><h1>Work orders</h1><p>Track repairs, quotes, and follow-up tasks at this location.</p></div>
@@ -236,14 +255,24 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
         {selected.lines.length ? <div className="table-wrap"><table><thead><tr><th>Description</th><th>Qty</th><th>Unit price</th><th>Stock</th></tr></thead><tbody>{selected.lines.map(line => <tr key={line.id}><td>{line.description}</td><td>{line.quantity}</td><td>{line.unit_price}</td><td>{line.reservation_status ?? '—'}</td></tr>)}</tbody></table></div> : <p>No lines yet.</p>}
         {canWrite && (lineFormOpen ? <form className="location-form" onSubmit={event => void addLine(event)}><h3>Add line</h3>
           <fieldset disabled={busy} style={{ display: 'contents' }}>
-            <label className="field">Product<select value={lineDraft.product_id} onChange={event => setLineDraft({ ...lineDraft, product_id: event.target.value })}><option value="">No product (labor or service)</option>{products.map(product => <option key={product.id} value={product.id}>{product.name} ({product.sku})</option>)}</select></label>
+            <label className="field">Product<select value={lineDraft.product_id} onChange={event => {
+              const product = products.find(item => item.id === event.target.value);
+              const serialized = product?.product_type === 'part_serialized';
+              setLineUnitId('');
+              setLineDraft({ ...lineDraft, product_id: event.target.value, bin_id: '', ...(serialized ? { quantity: '1' } : {}) });
+            }}><option value="">No product (labor or service)</option>{products.map(product => <option key={product.id} value={product.id}>{product.name} ({product.sku})</option>)}</select></label>
             <label className="field">Description<input value={lineDraft.description} placeholder={selectedProduct?.name ?? 'Labor or service'} onChange={event => setLineDraft({ ...lineDraft, description: event.target.value })} /></label>
-            <label className="field">Quantity<input type="number" min="0.001" step="0.001" required value={lineDraft.quantity} onChange={event => setLineDraft({ ...lineDraft, quantity: event.target.value })} /></label>
+            {isSerialized ? <label className="field">Serialized unit<select required value={lineUnitId} onChange={event => {
+              const unit = lineUnits.find(item => item.id === event.target.value);
+              setLineUnitId(event.target.value);
+              setLineDraft({ ...lineDraft, bin_id: unit?.bin_id ?? '', quantity: '1' });
+            }}><option value="">{lineUnits.length ? 'Choose a unit' : 'No in-stock units'}</option>{lineUnits.map(unit => <option key={unit.id} value={unit.id}>{unit.serial_number} · {binLabel(unit.bin_id)}</option>)}</select></label>
+              : <label className="field">Quantity<input type="number" min="0.001" step="0.001" required value={lineDraft.quantity} onChange={event => setLineDraft({ ...lineDraft, quantity: event.target.value })} /></label>}
             <label className="field">Unit price<input type="number" min="0" step="0.01" value={lineDraft.unit_price} placeholder={selectedProduct ? 'Product price' : '0.00'} onChange={event => setLineDraft({ ...lineDraft, unit_price: event.target.value })} /></label>
             {needsBin && <label className="field">Bin<select value={lineDraft.bin_id} onChange={event => setLineDraft({ ...lineDraft, bin_id: event.target.value })}><option value="">No bin</option>{bins.map(bin => <option key={bin.id} value={bin.id}>{bin.code} {bin.name}</option>)}</select></label>}
           </fieldset>
-          <div className="row-actions"><button disabled={busy || (!lineDraft.product_id && !lineDraft.description.trim())}>Save line</button><button type="button" className="secondary" disabled={busy} onClick={() => setLineFormOpen(false)}>Cancel</button></div>
-        </form> : <button type="button" className="secondary" disabled={busy} onClick={() => setLineFormOpen(true)}>Add line</button>)}
+          <div className="row-actions"><button disabled={busy || (!lineDraft.product_id && !lineDraft.description.trim()) || (isSerialized && !lineUnitId)}>Save line</button><button type="button" className="secondary" disabled={busy} onClick={() => { setLineFormOpen(false); resetLineDraft(); }}>Cancel</button></div>
+        </form> : <button type="button" className="secondary" disabled={busy} onClick={() => { resetLineDraft(); setLineFormOpen(true); }}>Add line</button>)}
         <h3>Notes</h3>
         {selected.notes.length ? <ul className="location-list">{selected.notes.map(note => <li key={note.id}><div><p>{note.body}</p><p>{note.author_name || 'System'} · {new Date(note.created_at).toLocaleString()}</p></div></li>)}</ul> : <p>No notes yet.</p>}
         {canStage && <form className="location-form" onSubmit={event => void addNote(event)}><label className="field">Add note<textarea required maxLength={4000} rows={2} value={noteBody} onChange={event => setNoteBody(event.target.value)} /></label><button disabled={busy || !noteBody.trim()}>Add note</button></form>}

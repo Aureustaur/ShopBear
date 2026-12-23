@@ -186,6 +186,45 @@ export async function receiveUnit(db:Kysely<unknown>,p:Principal,input:UnitInput
     await audit(trx,p,'inventory.unit.receive','inventory_unit',row.id,input.location_id,{unit:row,movement:m}); return row;
   });
 }
+export type PurchaseReceiptStockInput = {
+  locationId: string; productId: string; binId: string | null; disposition: 'good' | 'damaged' | 'quarantine';
+  quantity: string; unitCost: string; serialNumber: string | null; receiptId: string;
+};
+// Called inside the procurement receipt transaction after permission and PO checks.
+export async function receivePurchaseStock(trx:Transaction<unknown>,p:Principal,input:PurchaseReceiptStockInput):Promise<{movement:Row|null;unit:Row|null;averageCost:string|null}> {
+  const prod=await product(trx,p,input.productId,true);
+  await bin(trx,p,input.locationId,input.binId); await stockLock(trx,p,input.locationId,input.productId);
+  const receivedBy=p.kind==='session'?p.userId:null;
+  if(prod.product_type==='part_bulk') {
+    if(input.serialNumber) throw new PlatformError('Serial numbers require a serialized product');
+    if(input.disposition!=='good') return {movement:null,unit:null,averageCost:null};
+    const average=await receiveCost(trx,p,input.locationId,input.productId,input.quantity,input.unitCost);
+    await sql`INSERT INTO stock_levels(organization_id,location_id,product_id,bin_id) VALUES (${p.orgId},${input.locationId},${input.productId},${input.binId}) ON CONFLICT(location_id,product_id,bin_id) DO NOTHING`.execute(trx);
+    const level=(await sql<Row>`UPDATE stock_levels SET quantity_on_hand=quantity_on_hand+${input.quantity}::numeric,updated_at=now()
+      WHERE location_id=${input.locationId} AND product_id=${input.productId} AND bin_id IS NOT DISTINCT FROM ${input.binId}::uuid RETURNING id`.execute(trx)).rows[0];
+    if(!level) throw new Error('Stock receipt update failed');
+    const m=await movement(trx,p,input.locationId,input.productId,input.binId,null,'receipt',input.quantity,average,null,'goods_receipt',input.receiptId,input.unitCost);
+    return {movement:m,unit:null,averageCost:average};
+  }
+  if(prod.product_type==='part_serialized') {
+    if(!input.serialNumber || Number(input.quantity)!==1) throw new PlatformError('Serialized receipts need one serial number per unit');
+    const duplicate=(await sql`SELECT id FROM inventory_units WHERE organization_id=${p.orgId} AND product_id=${input.productId} AND serial_number=${input.serialNumber}`.execute(trx)).rows[0];
+    if(duplicate) throw new PlatformError('Serial number already exists for this product',409);
+    if(input.disposition!=='good') {
+      const row=(await sql<Row>`INSERT INTO inventory_units(organization_id,location_id,product_id,bin_id,serial_number,status,unit_cost,received_by)
+        VALUES (${p.orgId},${input.locationId},${input.productId},${input.binId},${input.serialNumber},${input.disposition==='damaged'?'defective':'quarantine'},${input.unitCost}::numeric,${receivedBy}) RETURNING *`.execute(trx)).rows[0];
+      if(!row || typeof row.id!=='string') throw new Error('Unit creation failed');
+      return {movement:null,unit:row,averageCost:null};
+    }
+    const average=await receiveCost(trx,p,input.locationId,input.productId,'1',input.unitCost);
+    const row=(await sql<Row>`INSERT INTO inventory_units(organization_id,location_id,product_id,bin_id,serial_number,status,unit_cost,received_by)
+      VALUES (${p.orgId},${input.locationId},${input.productId},${input.binId},${input.serialNumber},'in_stock',${input.unitCost}::numeric,${receivedBy}) RETURNING *`.execute(trx)).rows[0];
+    if(!row || typeof row.id!=='string') throw new Error('Unit creation failed');
+    const m=await movement(trx,p,input.locationId,input.productId,input.binId,row.id,'receipt','1',average,null,'goods_receipt',input.receiptId,input.unitCost);
+    return {movement:m,unit:row,averageCost:average};
+  }
+  throw new PlatformError('Product does not track stock');
+}
 export async function listUnits(db:DB,p:Principal,location:string,productId:string|undefined):Promise<Row[]> {
   return (await sql<Row>`SELECT * FROM inventory_units WHERE organization_id=${p.orgId} AND location_id=${location} AND (${productId ?? null}::uuid IS NULL OR product_id=${productId ?? null}::uuid) ORDER BY received_at,id`.execute(db)).rows;
 }

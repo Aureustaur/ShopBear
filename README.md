@@ -43,6 +43,10 @@ Everything stays on your LAN with zero mandatory cloud accounts, zero shipped AI
 * **Inventory, Bins, Barcodes & Serialized Units**
   * Shared organization catalog (`part_bulk`, `part_serialized`, `service`, `non_inventory`) with barcode resolution and SuperAdmin catalog protection.
   * Location-scoped bins, stock receipts, weighted-average costing, serialized unit cost tracking, stock reservations, and append-only movement ledgers.
+* **Procurement & Receiving**
+  * Organization-wide vendors with product links, preferred suppliers, costs, lead times, and reorder thresholds.
+  * Location-scoped reorder queue, draft purchase orders grouped by vendor, PO lifecycle actions, and immutable goods receipts.
+  * Barcode receiving lookup, bin placement, serialized units, and damaged or quarantine dispositions.
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>
 
@@ -80,23 +84,25 @@ ShopBear splits cleanly into a versioned Node/Fastify service, a PostgreSQL sche
 
 ```mermaid
 flowchart TD
-    UI["Web UI (React + Vite :5173)<br/>Themes &amp; Branding · CRM · Inventory"] --> API["Fastify REST API (:3000)<br/>/api/v1/* · OpenAPI / Swagger"]
+    UI["Web UI (React + Vite :5173)<br/>Themes &amp; Branding · CRM · Inventory · Procurement"] --> API["Fastify REST API (:3000)<br/>/api/v1/* · OpenAPI / Swagger"]
     HW["USB / Wi-Fi Barcode Scanners<br/>API Key Clients"] --> API
     API --> AUTH["Auth &amp; RBAC<br/>Sessions · PIN · Badge · API Keys"]
     API --> PLAT["Platform &amp; Branding<br/>Locations · SSE · Media · Sequences"]
     API --> CRM["CRM &amp; Assets<br/>Customers · Equipment · Attachments"]
     API --> INV["Inventory<br/>Products · Bins · Stock · Serials"]
+    API --> PROC["Procurement<br/>Vendors · Reorder · POs · Receiving"]
     AUTH --> DB[("PostgreSQL<br/>citext · pg_trgm · Audit Logs")]
     PLAT --> DB
     CRM --> DB
     INV --> DB
+    PROC --> DB
 ```
 
 | Path | Responsibility |
 | :--- | :--- |
 | `assets/` | Bear Built logo, icon, raster derivatives, and dark/light footer badges |
-| `db/migrations/` | Versioned, reversible Kysely PostgreSQL migrations (`0001`–`0007`) |
-| `server/src/` | Fastify app, auth/RBAC, platform/branding, CRM, inventory, and work order modules |
+| `db/migrations/` | Versioned, reversible Kysely PostgreSQL migrations (`0001`–`0008`) |
+| `server/src/` | Fastify app, auth/RBAC, platform/branding, CRM, inventory, work order, and procurement modules |
 | `server/test/` | Vitest integration and unit test suites |
 | `web/src/` | React 19 UI, CSS custom-property theme engine, and views |
 | `web/public/` | Static default ShopBear SVG icon and logo served by Vite |
@@ -112,6 +118,8 @@ flowchart TD
 * `server/src/crm.ts` & `crm-routes.ts` — Customers, equipment assets, calendar date handling, and attachment lifecycle.
 * `server/src/inventory.ts` & `inventory-routes.ts` — Products, barcodes, bins, receipts, adjustments, reservations, serialized units, weighted-average costing.
 * `server/src/work-orders.ts` & `work-orders-routes.ts` — Work order lifecycle stages, stage history, notes, part lines with stock reservations, quotes, and sales tasks.
+* `server/src/procurement.ts` & `procurement-routes.ts` — Vendors, vendor products, reorder queue, purchase orders, goods receipts, and barcode receiving lookup.
+* `web/src/procurement.tsx` — Vendors, reorder queue, purchase order, and receiving workspace.
 * `server/src/seed.ts` — Idempotent first-install seed loading `assets/shopbear-icon.svg` and the default **Bear Dark** palette.
 * `web/src/themes.ts` — Theme presets (`Bear Dark`, `Midnight Shop`, `Bear Light`, `High Contrast`), contrast helpers, and `localStorage` preference persistence.
 
@@ -202,7 +210,7 @@ docker compose --profile test up -d --wait postgres-test
 npm run check
 ```
 
-`npm run check` runs ESLint, server type checking, the Vite web build, and the Vitest suite (inventory, auth, RBAC, location scoping, PIN lockout, API keys, branding, themes, audit logs, and document sequences).
+`npm run check` runs ESLint, server type checking, the Vite web build, and the Vitest suite (inventory, procurement, auth, RBAC, location scoping, PIN lockout, API keys, branding, themes, audit logs, and document sequences).
 
 ```fish
 # Stop only the temporary test database
@@ -222,7 +230,7 @@ See [ROADMAP.md](ROADMAP.md) for the full phased plan derived from [SPEC.md](SPE
 | :--- | :--- | :--- |
 | **Phase 1 Core** | Multi-location platform, branding/themes, auth/RBAC/PINs, CRM & assets, inventory & barcodes | In progress (`v0.1.0`) |
 | **Phase 1 Finish** | Work orders, job lifecycle, quotes, and estimates | Work orders, quotes, and sales tasks complete |
-| **Phase 2** | Procurement & receiving, OTC POS, multi-jurisdiction tax engine, immutable invoicing, time clock | Planned |
+| **Phase 2** | Procurement & receiving complete; OTC POS, multi-jurisdiction tax engine, immutable invoicing, time clock | In progress |
 | **Phase 3** | Expense ledger & P&L, sales tasks, e-commerce sync & fulfillment, automated backups & admin console | Planned |
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>

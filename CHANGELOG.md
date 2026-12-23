@@ -2,6 +2,11 @@
 
 All notable changes to ShopBear are documented in this file.
 
+## Unreleased
+
+### Added
+* **Procurement & receiving (Slice 6):** Organization-wide vendors and vendor-product links (`0008_procurement.ts`), location-scoped reorder queue with preferred-vendor selection, draft purchase orders grouped by vendor, PO lifecycle (`draft` → `ordered` → `partial`/`received`, or cancelled), and immutable goods receipts. Receiving supports barcode lookup, bin placement, serialized units, and damaged/quarantine dispositions without moving stock. New permissions: `procurement.read`, `procurement.write`, and `procurement.receive`.
+
 ## v0.1.0 — 2026-12-23
 
 Initial public release of ShopBear under the Apache License 2.0.

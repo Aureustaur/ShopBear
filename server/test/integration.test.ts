@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); }
+        if (migrated) { await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -609,7 +609,7 @@ describe('migration and health integration', () => {
       expect(archive.json().is_active).toBe(false);
       expect((await inject({ method: 'GET', url: `/api/v1/branding?location_id=${locationId}` })).statusCode).toBe(404);
       expect(openapi.json().paths).toHaveProperty('/api/v1/settings/branding');
-      for (const path of ['/api/v1/customers', '/api/v1/customers/{id}', '/api/v1/customers/{id}/assets', '/api/v1/assets/{id}', '/api/v1/customers/{id}/attachments', '/api/v1/assets/{id}/attachments', '/api/v1/attachments/{id}/content', '/api/v1/attachments/{id}']) {
+      for (const path of ['/api/v1/customers', '/api/v1/customers/{id}', '/api/v1/customers/{id}/assets', '/api/v1/assets/{id}', '/api/v1/customers/{id}/attachments', '/api/v1/assets/{id}/attachments', '/api/v1/attachments/{id}/content', '/api/v1/attachments/{id}', '/api/v1/procurement/vendors', '/api/v1/procurement/vendors/{id}/products', '/api/v1/procurement/vendor-products/{id}', '/api/v1/procurement/reorder', '/api/v1/procurement/reorder/purchase-orders', '/api/v1/procurement/purchase-orders', '/api/v1/procurement/purchase-orders/{id}', '/api/v1/procurement/purchase-orders/{id}/order', '/api/v1/procurement/purchase-orders/{id}/cancel', '/api/v1/procurement/purchase-orders/{id}/receive', '/api/v1/procurement/receiving/lookup']) {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       const schemas = openapi.json().paths;
@@ -622,6 +622,9 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
+    const procurement = await sql<{ table: string | null; vendors: string | null; receipts: string | null }>`SELECT to_regclass('purchase_orders')::text AS table, to_regclass('vendors')::text AS vendors, to_regclass('goods_receipts')::text AS receipts`.execute(db);
+    expect(procurement.rows[0]).toEqual({ table: null, vendors: null, receipts: null });
     await migrate(db, 'down');
     const workOrders = await sql<{ table: string | null }>`SELECT to_regclass('work_orders')::text AS table`.execute(db);
     expect(workOrders.rows[0]?.table).toBeNull();

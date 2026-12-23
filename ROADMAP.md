@@ -13,7 +13,7 @@ Baseline: **`v0.1.0`** (aligned with [SPEC.md](SPEC.md)).
 
 ## Phase 2 — Commerce & Financials
 
-- [ ] Procurement, vendors, reorder queue, Purchase Orders, and receiving workflow
+- [x] Procurement, vendors, reorder queue, Purchase Orders, and receiving workflow
 - [ ] Over-the-Counter (OTC) POS, cash registers, split tenders, returns, and Z-reports
 - [ ] Multi-jurisdiction tax engine and immutable financial invoice snapshots
 - [ ] Shift clock and billable work-order job timers

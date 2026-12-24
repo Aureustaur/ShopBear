@@ -5,10 +5,10 @@ import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import {
   clockInInput, clockOutInput, shiftAdjustmentInput, timerStartInput, timerStopInput, shiftListQuery, reportQuery,
-  overtimeRuleQuery, overtimeRuleInput, scheduleInput,
+  overtimeRuleQuery, overtimeRuleInput, scheduleInput, laborRateInput,
   clockIn, clockOut, startBreak, endBreak, currentShift, listShifts, addShiftAdjustment, payrollCsv, efficiencySummary,
   startTimer, stopTimer, currentTimer, listTimers, getOvertimeRule, updateOvertimeRule,
-  listSchedules, createSchedule, deleteSchedule,
+  listSchedules, createSchedule, deleteSchedule, listLaborRates, setLaborRate, deleteLaborRate,
 } from './timeclock.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -81,6 +81,14 @@ const scheduleBody = obj({
   start_time: { type: 'string', pattern: timePattern }, end_time: { type: 'string', pattern: timePattern }, note: nullableNote,
 }, ['location_id', 'user_id', 'day_of_week', 'start_time', 'end_time']);
 const okResponse = obj({ ok: { type: 'boolean' } }, ['ok']);
+const laborRateResponse = obj({
+  id, organization_id: id, location_id: id, user_id: nullableId, user_name: nullableString, hourly_rate: numericString,
+  updated_by: nullableId, created_at: timestamp, updated_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'user_id', 'user_name', 'hourly_rate', 'updated_by', 'created_at', 'updated_at'], true);
+const laborRateQuerySchema = obj({ location_id: id }, ['location_id']);
+const laborRateBody = obj({
+  location_id: id, user_id: { type: ['string', 'null'], format: 'uuid' }, hourly_rate: priceSchema,
+}, ['location_id', 'hourly_rate']);
 const shiftListQuerySchema = obj({ location_id: id, from: dateString, to: dateString, user_id: id }, ['location_id']);
 const reportQuerySchema = obj({ location_id: id, from: dateString, to: dateString }, ['location_id']);
 const timerListQuerySchema = obj({ work_order_id: id }, ['work_order_id']);
@@ -124,6 +132,12 @@ export async function registerTimeclockRoutes(app: FastifyInstance, db: Kysely<u
   });
   app.delete('/api/v1/timeclock/schedules/:id', { schema: { summary: 'Delete a weekly shift schedule without changing shifts', params, response: result(okResponse) } }, async request =>
     deleteSchedule(db, actorOf(request), parsedId(request)));
+  app.get('/api/v1/timeclock/labor-rates', { schema: { summary: 'List billable labor rates for a location; the default rate has a null user_id', querystring: laborRateQuerySchema, response: result(arrayOf(laborRateResponse)) } }, async request =>
+    listLaborRates(db, actorOf(request), z.object({ location_id: uuid }).strict().parse(request.query).location_id));
+  app.put('/api/v1/timeclock/labor-rates', { schema: { summary: 'Set a location default or per-user hourly billable rate; an existing rate is updated', body: laborRateBody, response: result(laborRateResponse) } }, async request =>
+    setLaborRate(db, actorOf(request), laborRateInput.parse(request.body)));
+  app.delete('/api/v1/timeclock/labor-rates/:id', { schema: { summary: 'Delete a billable labor rate', params, response: result(okResponse) } }, async request =>
+    deleteLaborRate(db, actorOf(request), parsedId(request)));
   app.get('/api/v1/timeclock/overtime-rule', {
     schema: { summary: 'Get the weekly overtime threshold for a location in minutes; defaults to 2400', querystring: overtimeRuleQuerySchema, response: result(overtimeRuleResponse) },
   }, async request => getOvertimeRule(db, actorOf(request), overtimeRuleQuery.parse(request.query).location_id));

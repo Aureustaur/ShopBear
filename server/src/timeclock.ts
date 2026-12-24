@@ -32,6 +32,11 @@ export const overtimeRuleInput = z.object({
   location_id: uuid,
   weekly_threshold_minutes: z.number().int().min(0).max(10080),
 }).strict();
+export const laborRateInput = z.object({
+  location_id: uuid,
+  user_id: uuid.nullable().optional(),
+  hourly_rate: decimal(2),
+}).strict();
 const timeOfDay = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use a 24-hour time as HH:MM');
 export const scheduleInput = z.object({
   location_id: uuid, user_id: uuid,
@@ -232,6 +237,59 @@ export async function updateOvertimeRule(db: Kysely<unknown>, p: Principal, inpu
     return row;
   });
 }
+// A user can get a schedule or a labor rate only at a location where they hold a role (SuperAdmin counts everywhere).
+async function ensureAssignedUser(trx: Transaction<unknown>, p: Principal, userId: string, location: string): Promise<void> {
+  const user = (await sql<{ id: string }>`SELECT id FROM users WHERE organization_id=${p.orgId} AND id=${userId} AND is_active FOR UPDATE`.execute(trx)).rows[0];
+  if (!user) throw new PlatformError('User not found', 404);
+  const assigned = (await sql`SELECT 1 FROM user_roles WHERE user_id=${userId}
+    AND (location_id=${location} OR role_code='SuperAdmin') LIMIT 1`.execute(trx)).rows[0];
+  if (!assigned) throw new PlatformError('User is not assigned to this location', 400);
+}
+
+// Billable labor rates: a location default (user_id null) and optional per-user hourly rates.
+// Timer stop uses the user rate first, then the location default, when no unit price is typed.
+export async function listLaborRates(db: DB, p: Principal, location: string): Promise<Row[]> {
+  const loc = await access(db, p, 'timeclock.manage', location);
+  return (await sql<Row>`SELECT r.id, r.organization_id, r.location_id, r.user_id, u.display_name AS user_name, r.hourly_rate::text AS hourly_rate,
+      r.updated_by, r.created_at, r.updated_at
+    FROM labor_rates r LEFT JOIN users u ON u.id=r.user_id
+    WHERE r.organization_id=${p.orgId} AND r.location_id=${loc}
+    ORDER BY (r.user_id IS NOT NULL), u.display_name, r.id`.execute(db)).rows;
+}
+
+export async function setLaborRate(db: Kysely<unknown>, p: Principal, input: z.infer<typeof laborRateInput>): Promise<Row> {
+  return db.transaction().execute(async trx => {
+    const location = await access(trx, p, 'timeclock.manage', input.location_id);
+    const userId = input.user_id ?? null;
+    if (userId) await ensureAssignedUser(trx, p, userId, location);
+    const saved = (await sql<{ id: string }>`INSERT INTO labor_rates(organization_id, location_id, user_id, hourly_rate, updated_by)
+      VALUES (${p.orgId}, ${location}, ${userId}, ${input.hourly_rate}::numeric, ${actorId(p)})
+      ON CONFLICT (location_id, user_id) DO UPDATE SET hourly_rate=EXCLUDED.hourly_rate, updated_by=EXCLUDED.updated_by, updated_at=now()
+      RETURNING id`.execute(trx)).rows[0];
+    if (!saved?.id) throw new Error('Labor rate save failed');
+    const row = (await sql<Row>`SELECT r.id, r.organization_id, r.location_id, r.user_id, u.display_name AS user_name, r.hourly_rate::text AS hourly_rate,
+        r.updated_by, r.created_at, r.updated_at
+      FROM labor_rates r LEFT JOIN users u ON u.id=r.user_id WHERE r.organization_id=${p.orgId} AND r.id=${saved.id}`.execute(trx)).rows[0];
+    if (!row) throw new Error('Labor rate load failed');
+    await audit(trx, p, 'timeclock.labor_rate.update', 'labor_rate', saved.id, location, row);
+    return row;
+  });
+}
+
+export async function deleteLaborRate(db: Kysely<unknown>, p: Principal, id: string): Promise<{ ok: boolean }> {
+  return db.transaction().execute(async trx => {
+    const current = (await sql<{ id: string; location_id: string }>`SELECT id, location_id FROM labor_rates
+      WHERE organization_id=${p.orgId} AND id=${id} FOR UPDATE`.execute(trx)).rows[0];
+    if (!current) throw new PlatformError('Labor rate not found', 404);
+    await access(trx, p, 'timeclock.manage', current.location_id);
+    const row = (await sql<Row>`DELETE FROM labor_rates WHERE organization_id=${p.orgId} AND id=${id}
+      RETURNING id, location_id, user_id, hourly_rate::text AS hourly_rate`.execute(trx)).rows[0];
+    if (!row) throw new PlatformError('Labor rate not found', 404);
+    await audit(trx, p, 'timeclock.labor_rate.delete', 'labor_rate', id, current.location_id, row);
+    return { ok: true };
+  });
+}
+
 // Weekly shift schedules: a plan only. Schedules do not create shifts or affect payroll until a user clocks in.
 export async function listSchedules(db: DB, p: Principal, location: string): Promise<Row[]> {
   await access(db, p, 'timeclock.read', location);
@@ -245,11 +303,7 @@ export async function listSchedules(db: DB, p: Principal, location: string): Pro
 export async function createSchedule(db: Kysely<unknown>, p: Principal, input: z.infer<typeof scheduleInput>): Promise<Row> {
   return db.transaction().execute(async trx => {
     const location = await access(trx, p, 'timeclock.manage', input.location_id);
-    const user = (await sql<{ id: string }>`SELECT id FROM users WHERE organization_id=${p.orgId} AND id=${input.user_id} AND is_active FOR UPDATE`.execute(trx)).rows[0];
-    if (!user) throw new PlatformError('User not found', 404);
-    const assigned = (await sql`SELECT 1 FROM user_roles WHERE user_id=${input.user_id}
-      AND (location_id=${location} OR role_code='SuperAdmin') LIMIT 1`.execute(trx)).rows[0];
-    if (!assigned) throw new PlatformError('User is not assigned to this location', 400);
+    await ensureAssignedUser(trx, p, input.user_id, location);
     const overlap = (await sql<{ ok: boolean }>`SELECT EXISTS(SELECT 1 FROM shift_schedules
       WHERE organization_id=${p.orgId} AND location_id=${location} AND user_id=${input.user_id} AND day_of_week=${input.day_of_week}
         AND start_time < ${input.end_time}::time AND end_time > ${input.start_time}::time) AS ok`.execute(trx)).rows[0]?.ok;
@@ -374,8 +428,12 @@ export async function stopTimer(db: Kysely<unknown>, p: Principal, timerId: stri
     const rounded = roundTimerMinutes(elapsed);
     const user = (await sql<{ display_name: string }>`SELECT display_name FROM users WHERE organization_id=${p.orgId} AND id=${p.userId}`.execute(trx)).rows[0];
     const description = `Labor - ${user?.display_name ?? 'Technician'}${timer.note ? ` (${timer.note})` : ''}`.slice(0, 200);
+    // No typed unit price: use the user's hourly rate, then the location default, then zero.
+    const rate = (await sql<{ hourly_rate: string }>`SELECT hourly_rate::text AS hourly_rate FROM labor_rates
+      WHERE organization_id=${p.orgId} AND location_id=${location} AND (user_id=${p.userId} OR user_id IS NULL)
+      ORDER BY (user_id IS NULL) LIMIT 1`.execute(trx)).rows[0]?.hourly_rate;
     const line = await addTimerLaborLine(trx, p, timer.work_order_id, location, {
-      description, quantity: timerHours(rounded), unit_price: input.unit_price ?? '0',
+      description, quantity: timerHours(rounded), unit_price: input.unit_price ?? rate ?? '0',
     });
     if (typeof line.id !== 'string') throw new Error('Labor line creation failed');
     const row = (await sql<Row>`UPDATE job_timers SET stopped_at=now(), elapsed_minutes=${elapsed}, rounded_minutes=${rounded}, work_order_line_id=${line.id}

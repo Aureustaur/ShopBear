@@ -13,6 +13,7 @@ type WorkOrder = { id: string; number: string; stage: string; customer_name: str
 type Efficiency = { user_id: string; user_name: string; timer_minutes: number; timer_hours: string; timer_count: number; labor_line_count: number };
 type OvertimeRule = { location_id: string; weekly_threshold_minutes: number; updated_by: string | null; updated_at: string | null };
 type Schedule = { id: string; user_id: string; user_name: string; day_of_week: number; start_time: string; end_time: string; note: string | null };
+type LaborRate = { id: string; user_id: string | null; user_name: string | null; hourly_rate: string };
 type User = { id: string; display_name: string; is_active?: boolean };
 const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
@@ -48,6 +49,9 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
   const [scheduleStart, setScheduleStart] = useState('08:00');
   const [scheduleEnd, setScheduleEnd] = useState('17:00');
   const [scheduleNote, setScheduleNote] = useState('');
+  const [rates, setRates] = useState<LaborRate[]>([]);
+  const [rateUserId, setRateUserId] = useState('');
+  const [rateAmount, setRateAmount] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -75,15 +79,18 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
       if (!signal?.aborted) setWorkOrders([]);
     }
     if (canManage) {
-      const [summary, userRows] = await Promise.all([
+      const [summary, userRows, rateRows] = await Promise.all([
         request<Efficiency[]>(`/api/v1/timeclock/efficiency?${range}`, { signal }),
         request<User[]>('/api/v1/users', { signal }),
+        request<LaborRate[]>(`/api/v1/timeclock/labor-rates?${location}`, { signal }),
       ]);
       setEfficiency(summary);
       setUsers(userRows);
+      setRates(rateRows);
     } else {
       setEfficiency([]);
       setUsers([]);
+      setRates([]);
     }
   }
 
@@ -176,7 +183,7 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
       <h2>Job timer</h2>
       {currentTimer && <>
         <p>Timer on {currentTimer.work_order_number ?? currentTimer.work_order_id} since {time(currentTimer.started_at)}.</p>
-        <label>Unit price (optional)<input inputMode="decimal" value={timerPrice} onChange={(e) => setTimerPrice(e.target.value)} /></label>
+        <label>Unit price (optional; empty uses your labor rate)<input inputMode="decimal" value={timerPrice} onChange={(e) => setTimerPrice(e.target.value)} /></label>
         <button type="button" disabled={busy || !canWrite} onClick={() => void run(async () => {
           await request(`/api/v1/timeclock/timers/${encodeURIComponent(currentTimer.id)}/stop`, json('POST', timerPrice.trim() ? { unit_price: timerPrice } : {}));
           setTimerPrice('');
@@ -254,6 +261,32 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
       <h2>Payroll and adjustments</h2>
       <p><button type="button" disabled={busy || !locationId} onClick={() => void downloadCsv()}>Download payroll CSV</button></p>
       <p>The payroll CSV splits each user's minutes by Monday-to-Sunday week in the location timezone. Minutes above the weekly overtime threshold are overtime.</p>
+
+      <h3>Labor rates</h3>
+      <p>Timer stop uses your hourly rate, or the location default rate, for the labor line price when no unit price is typed. Hourly rate x timer hours = labor line total.</p>
+      <form onSubmit={(event) => { event.preventDefault(); void run(async () => {
+        await request('/api/v1/timeclock/labor-rates', json('PUT', {
+          location_id: locationId, user_id: rateUserId || null, hourly_rate: rateAmount,
+        }));
+        setRateAmount('');
+      }, 'Labor rate saved.'); }}>
+        <label>User<select value={rateUserId} onChange={(e) => setRateUserId(e.target.value)}>
+          <option value="">Location default</option>
+          {users.map(user => <option key={user.id} value={user.id}>{user.display_name}</option>)}
+        </select></label>
+        <label>Hourly rate<input inputMode="decimal" value={rateAmount} onChange={(e) => setRateAmount(e.target.value)} required /></label>
+        <button type="submit" disabled={busy || !locationId || !rateAmount.trim()}>Save rate</button>
+      </form>
+      {!rates.length && <p>No labor rates set for this location.</p>}
+      {!!rates.length && <table><thead><tr><th>User</th><th>Hourly rate</th><th>Actions</th></tr></thead><tbody>
+        {rates.map(rate => <tr key={rate.id}>
+          <td>{rate.user_name ?? 'Location default'}</td>
+          <td>{rate.hourly_rate}</td>
+          <td><button type="button" className="secondary" disabled={busy} aria-label={`Remove labor rate: ${rate.user_name ?? 'Location default'}`} onClick={() => void run(async () => {
+            await request(`/api/v1/timeclock/labor-rates/${encodeURIComponent(rate.id)}`, json('DELETE'));
+          }, 'Labor rate removed.')}>Remove</button></td>
+        </tr>)}
+      </tbody></table>}
 
       <h3>Weekly overtime</h3>
       <form onSubmit={(event) => { event.preventDefault(); const minutes = Math.round(Number(overtimeHours) * 60); if (!Number.isFinite(minutes)) return; void run(async () => {

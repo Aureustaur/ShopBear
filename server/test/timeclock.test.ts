@@ -322,6 +322,55 @@ describe('time clock and job timers integration', () => {
     expect(efficiency.statusCode).toBe(200);
     expect(efficiency.json()).toEqual([expect.objectContaining({ user_id: techUserId, user_name: 'Time Tech', timer_minutes: 24, timer_hours: '0.40', timer_count: 2, labor_line_count: 2 })]);
 
+    // Billable labor rates: manager-only; PUT upserts the location default and per-user rates.
+    expect((await techInject({ method: 'GET', url: `/api/v1/timeclock/labor-rates?location_id=${location}` })).statusCode).toBe(403);
+    expect((await techInject({ method: 'PUT', url: '/api/v1/timeclock/labor-rates', payload: { location_id: location, hourly_rate: '60.00' } })).statusCode).toBe(403);
+    for (const bad of ['-1', '60.123', 'abc']) {
+      expect((await managerInject({ method: 'PUT', url: '/api/v1/timeclock/labor-rates', payload: { location_id: location, hourly_rate: bad } })).statusCode).toBe(400);
+    }
+    expect((await managerInject({ method: 'PUT', url: '/api/v1/timeclock/labor-rates', payload: { location_id: location, user_id: String(elsewhere?.id), hourly_rate: '90.00' } })).statusCode).toBe(400);
+    const defaultRate = await managerInject({ method: 'PUT', url: '/api/v1/timeclock/labor-rates', payload: { location_id: location, hourly_rate: '60.00' } });
+    expect(defaultRate.statusCode).toBe(200);
+    expect(defaultRate.json()).toMatchObject({ location_id: location, user_id: null, user_name: null, hourly_rate: '60.00', updated_by: managerUserId });
+    const defaultRateId: string = defaultRate.json().id;
+    // A second save updates the same default row instead of adding another.
+    const raisedDefault = await managerInject({ method: 'PUT', url: '/api/v1/timeclock/labor-rates', payload: { location_id: location, hourly_rate: 65.5 } });
+    expect(raisedDefault.statusCode).toBe(200);
+    expect(raisedDefault.json()).toMatchObject({ id: defaultRateId, hourly_rate: '65.50' });
+    const techRate = await managerInject({ method: 'PUT', url: '/api/v1/timeclock/labor-rates', payload: { location_id: location, user_id: techUserId, hourly_rate: '95.50' } });
+    expect(techRate.statusCode).toBe(200);
+    expect(techRate.json()).toMatchObject({ location_id: location, user_id: techUserId, user_name: 'Time Tech', hourly_rate: '95.50' });
+    const techRateId: string = techRate.json().id;
+    const rateList = await managerInject({ method: 'GET', url: `/api/v1/timeclock/labor-rates?location_id=${location}` });
+    expect(rateList.statusCode).toBe(200);
+    expect(rateList.json().map((row: { user_id: string | null; user_name: string | null; hourly_rate: string }) => [row.user_id, row.user_name, row.hourly_rate])).toEqual([
+      [null, null, '65.50'], [techUserId, 'Time Tech', '95.50'],
+    ]);
+    // Timer stop with no unit price uses the user's rate; after removal it uses the location default.
+    const timer3 = (await sql<{ id: string }>`INSERT INTO job_timers(organization_id, location_id, work_order_id, user_id, started_at, note)
+      VALUES (${orgId}, ${location}, ${workOrderId}, ${techUserId}, now() - interval '20 minutes', 'Rate test') RETURNING id`.execute(db)).rows[0];
+    expect(timer3?.id).toBeTruthy();
+    expect((await techInject({ method: 'POST', url: `/api/v1/timeclock/timers/${String(timer3?.id)}/stop`, payload: {} })).statusCode).toBe(200);
+    expect((await techInject({ method: 'DELETE', url: `/api/v1/timeclock/labor-rates/${techRateId}` })).statusCode).toBe(403);
+    const removedTechRate = await managerInject({ method: 'DELETE', url: `/api/v1/timeclock/labor-rates/${techRateId}` });
+    expect(removedTechRate.statusCode).toBe(200);
+    expect(removedTechRate.json()).toEqual({ ok: true });
+    expect((await managerInject({ method: 'DELETE', url: `/api/v1/timeclock/labor-rates/${techRateId}` })).statusCode).toBe(404);
+    const timer4 = (await sql<{ id: string }>`INSERT INTO job_timers(organization_id, location_id, work_order_id, user_id, started_at, note)
+      VALUES (${orgId}, ${location}, ${workOrderId}, ${techUserId}, now() - interval '20 minutes', 'Default rate test') RETURNING id`.execute(db)).rows[0];
+    expect(timer4?.id).toBeTruthy();
+    expect((await techInject({ method: 'POST', url: `/api/v1/timeclock/timers/${String(timer4?.id)}/stop`, payload: {} })).statusCode).toBe(200);
+    // A typed unit price still overrides any rate.
+    const timer5 = (await sql<{ id: string }>`INSERT INTO job_timers(organization_id, location_id, work_order_id, user_id, started_at, note)
+      VALUES (${orgId}, ${location}, ${workOrderId}, ${techUserId}, now() - interval '20 minutes', 'Override test') RETURNING id`.execute(db)).rows[0];
+    expect(timer5?.id).toBeTruthy();
+    expect((await techInject({ method: 'POST', url: `/api/v1/timeclock/timers/${String(timer5?.id)}/stop`, payload: { unit_price: '12.00' } })).statusCode).toBe(200);
+    const ratedOrder = await techInject({ method: 'GET', url: `/api/v1/work-orders/${workOrderId}` });
+    const ratedLines = ratedOrder.json().lines as { description: string; quantity: string; unit_price: string }[];
+    expect(ratedLines.find(line => line.description === 'Labor - Time Tech (Rate test)')).toMatchObject({ quantity: '0.300', unit_price: '95.50' });
+    expect(ratedLines.find(line => line.description === 'Labor - Time Tech (Default rate test)')).toMatchObject({ quantity: '0.300', unit_price: '65.50' });
+    expect(ratedLines.find(line => line.description === 'Labor - Time Tech (Override test)')).toMatchObject({ quantity: '0.300', unit_price: '12.00' });
+
     // An API key without timeclock scopes cannot clock in.
     const key = await inject({ method: 'POST', url: '/api/v1/api-keys', payload: { name: 'Time reader', location_id: location, scopes: ['locations.read'], expires_at: new Date(Date.now() + 3600000).toISOString() } });
     expect(key.statusCode).toBe(201);
@@ -330,7 +379,7 @@ describe('time clock and job timers integration', () => {
 
     // Audit rows exist for time clock writes.
     const actions = (await sql<{ action: string }>`SELECT action FROM audit_logs`.execute(db)).rows.map(row => row.action);
-    for (const action of ['timeclock.shift.clock_in', 'timeclock.break.start', 'timeclock.break.end', 'timeclock.shift.clock_out', 'timeclock.shift.clock_out_other', 'timeclock.shift.adjust', 'timeclock.timer.start', 'timeclock.timer.stop', 'timeclock.overtime_rule.update', 'timeclock.schedule.create', 'timeclock.schedule.delete']) {
+    for (const action of ['timeclock.shift.clock_in', 'timeclock.break.start', 'timeclock.break.end', 'timeclock.shift.clock_out', 'timeclock.shift.clock_out_other', 'timeclock.shift.adjust', 'timeclock.timer.start', 'timeclock.timer.stop', 'timeclock.overtime_rule.update', 'timeclock.schedule.create', 'timeclock.schedule.delete', 'timeclock.labor_rate.update', 'timeclock.labor_rate.delete']) {
       expect(actions).toContain(action);
     }
   }, 30_000);

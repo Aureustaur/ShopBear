@@ -24,13 +24,18 @@ type Asset = { id: string; asset_type: string; make: string | null; model: strin
 type Product = { id: string; name: string; sku: string; product_type: string };
 type Bin = { id: string; code: string; name: string | null };
 type Unit = { id: string; serial_number: string; status: string; bin_id: string | null };
+type Timer = {
+  id: string; work_order_id: string; work_order_number?: string; user_name?: string;
+  started_at: string; stopped_at: string | null; rounded_minutes: number | null; note: string | null;
+};
 
 const json = (method: string, body?: unknown): RequestInit => ({ method, ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
 const msg = (error: unknown) => error instanceof Error ? error.message : 'Request failed.';
 const emptyQuoteLine = { description: '', quantity: '1', unit_price: '0', product_id: '' };
 
-export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, request, onDraftChange, onBusyChange }: {
+export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, canTimerRead, canTimerWrite, request, onDraftChange, onBusyChange }: {
   locationId: string | null; canWrite: boolean; canStage: boolean; canQuote: boolean; canTask: boolean;
+  canTimerRead: boolean; canTimerWrite: boolean;
   request: Request; onDraftChange: (draft: boolean) => void; onBusyChange: (busy: boolean) => void;
 }) {
   const [tab, setTab] = useState<'orders' | 'quotes' | 'tasks'>('orders');
@@ -46,6 +51,10 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
   const [assets, setAssets] = useState<Asset[]>([]);
   const [equipmentId, setEquipmentId] = useState('');
   const [noteBody, setNoteBody] = useState('');
+  const [timers, setTimers] = useState<Timer[]>([]);
+  const [runningTimer, setRunningTimer] = useState<Timer | null>(null);
+  const [timerNote, setTimerNote] = useState('');
+  const [timerPrice, setTimerPrice] = useState('');
   const [lineFormOpen, setLineFormOpen] = useState(false);
   const [lineDraft, setLineDraft] = useState({ product_id: '', description: '', quantity: '1', unit_price: '', bin_id: '' });
   const [lineUnits, setLineUnits] = useState<Unit[]>([]);
@@ -98,6 +107,20 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
     return () => controller.abort();
   }, [selectedId, revision, request]);
   useEffect(() => {
+    if (!selectedId || !canTimerRead) { setTimers([]); setRunningTimer(null); return; }
+    const controller = new AbortController();
+    void Promise.all([
+      request<Timer[]>(`/api/v1/timeclock/timers?work_order_id=${encodeURIComponent(selectedId)}`, { signal: controller.signal }),
+      request<{ timer: Timer | null }>('/api/v1/timeclock/timers/current', { signal: controller.signal }),
+    ]).then(([orderTimers, current]) => {
+      if (controller.signal.aborted) return;
+      setTimers(orderTimers); setRunningTimer(current.timer);
+    }).catch((e: unknown) => {
+      if (!controller.signal.aborted) { setTimers([]); setRunningTimer(null); setError(msg(e)); }
+    });
+    return () => controller.abort();
+  }, [selectedId, revision, canTimerRead, request]);
+  useEffect(() => {
     if (!orderCustomerId) { setAssets([]); setEquipmentId(''); return; }
     const controller = new AbortController();
     void request<Asset[]>(`/api/v1/customers/${encodeURIComponent(orderCustomerId)}/assets`, { signal: controller.signal })
@@ -126,7 +149,7 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
   }
   function selectOrder(id: string) {
     if (busy || !discard()) return;
-    setSelectedId(id); setNewOrderOpen(false); setLineFormOpen(false); resetLineDraft(); setNoteBody(''); setError(''); setNotice('');
+    setSelectedId(id); setNewOrderOpen(false); setLineFormOpen(false); resetLineDraft(); setNoteBody(''); setTimerNote(''); setTimerPrice(''); setError(''); setNotice('');
   }
   function selectQuote(id: string) {
     if (busy || !discard()) return;
@@ -171,6 +194,20 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
       }));
       setLineFormOpen(false); resetLineDraft();
     }, 'Line added.');
+  }
+  async function startTimer(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); if (!selected) return;
+    await act(async () => {
+      await request('/api/v1/timeclock/timers/start', json('POST', { work_order_id: selected.id, ...(timerNote.trim() ? { note: timerNote.trim() } : {}) }));
+      setTimerNote('');
+    }, 'Timer started.');
+  }
+  async function stopTimer() {
+    if (!runningTimer) return;
+    await act(async () => {
+      await request(`/api/v1/timeclock/timers/${encodeURIComponent(runningTimer.id)}/stop`, json('POST', timerPrice.trim() ? { unit_price: timerPrice.trim() } : {}));
+      setTimerPrice('');
+    }, 'Timer stopped. Labor line added to the work order.');
   }
   function addQuoteLine() {
     if (!quoteDraft || !quoteLineDraft.description.trim()) return;
@@ -273,6 +310,30 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
           </fieldset>
           <div className="row-actions"><button disabled={busy || (!lineDraft.product_id && !lineDraft.description.trim()) || (isSerialized && !lineUnitId)}>Save line</button><button type="button" className="secondary" disabled={busy} onClick={() => { setLineFormOpen(false); resetLineDraft(); }}>Cancel</button></div>
         </form> : <button type="button" className="secondary" disabled={busy} onClick={() => { resetLineDraft(); setLineFormOpen(true); }}>Add line</button>)}
+        {canTimerRead && <>
+          <h3>Job timer</h3>
+          {runningTimer && runningTimer.work_order_id === selected.id && <>
+            <p>Your timer is running since {new Date(runningTimer.started_at).toLocaleString()}.</p>
+            {canTimerWrite && <><label className="field">Unit price (optional; empty uses your labor rate)<input inputMode="decimal" value={timerPrice} onChange={event => setTimerPrice(event.target.value)} /></label>
+              <button type="button" disabled={busy} onClick={() => void stopTimer()}>Stop timer</button></>}
+          </>}
+          {runningTimer && runningTimer.work_order_id !== selected.id &&
+            <p>You have a running timer on {runningTimer.work_order_number ?? 'another work order'}. Stop it before you start another.</p>}
+          {!runningTimer && canTimerWrite && <form className="location-form" onSubmit={event => void startTimer(event)}>
+            <label className="field">Timer note<input maxLength={4000} value={timerNote} onChange={event => setTimerNote(event.target.value)} /></label>
+            <button disabled={busy}>Start timer</button>
+          </form>}
+          {!runningTimer && !canTimerWrite && <p>You cannot start a timer. Time clock write access is required.</p>}
+          {timers.length > 0 && <div className="table-wrap"><table><thead><tr><th>User</th><th>Started</th><th>Stopped</th><th>Rounded (min)</th><th>Note</th></tr></thead><tbody>
+            {timers.map(timer => <tr key={timer.id}>
+              <td>{timer.user_name ?? '—'}</td>
+              <td>{new Date(timer.started_at).toLocaleString()}</td>
+              <td>{timer.stopped_at ? new Date(timer.stopped_at).toLocaleString() : 'Running'}</td>
+              <td>{timer.rounded_minutes ?? '—'}</td>
+              <td>{timer.note ?? '—'}</td>
+            </tr>)}
+          </tbody></table></div>}
+        </>}
         <h3>Notes</h3>
         {selected.notes.length ? <ul className="location-list">{selected.notes.map(note => <li key={note.id}><div><p>{note.body}</p><p>{note.author_name || 'System'} · {new Date(note.created_at).toLocaleString()}</p></div></li>)}</ul> : <p>No notes yet.</p>}
         {canStage && <form className="location-form" onSubmit={event => void addNote(event)}><label className="field">Add note<textarea required maxLength={4000} rows={2} value={noteBody} onChange={event => setNoteBody(event.target.value)} /></label><button disabled={busy || !noteBody.trim()}>Add note</button></form>}

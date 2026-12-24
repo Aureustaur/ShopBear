@@ -215,16 +215,19 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
       </tbody></table>
       {previewError && <p className="error" role="alert">{previewError}</p>}
       <p>Subtotal {salePreview ? salePreview.subtotal : money(String(subtotal))}. Tax {salePreview ? salePreview.tax_amount : '-'}. Total {salePreview ? salePreview.total : '-'}. Cash kept {salePreview ? money(String(cashKept)) : '-'}. Change {salePreview ? money(String(change)) : '-'}.</p>
-      <form onSubmit={(event) => { event.preventDefault(); if (!lines.length || !salePreview) return; void run(async () => {
+      <form onSubmit={(event) => { event.preventDefault(); if (!lines.length || !salePreview) return;
+        let salePrint: { print_status: string; print_error: string | null } = { print_status: 'not_configured', print_error: null };
+        void run(async () => {
         const tenders: { type: string; amount: string; card_reference?: string; store_credit_code?: string }[] = [];
         if (cardValue > 0) tenders.push({ type: 'card', amount: cardAmount, card_reference: cardRef });
         if (storeCreditValue > 0) tenders.push({ type: 'store_credit', amount: storeCreditAmount, store_credit_code: storeCreditCode });
         if (Number(cashTendered || 0) > 0) tenders.push({ type: 'cash', amount: cashTendered });
-        await request('/api/v1/pos/sales', json('POST', {
+        const sale = await request<{ print_status?: string; print_error?: string | null }>('/api/v1/pos/sales', json('POST', {
           session_id: openSession.id, lines: lines.map(l => ({ product_id: l.product_id, quantity: l.quantity, unit_price: l.unit_price })), tenders,
         }));
+        salePrint = { print_status: sale.print_status ?? 'not_configured', print_error: sale.print_error ?? null };
         setLines([]); setCashTendered(''); setCardAmount(''); setCardRef(''); setStoreCreditCode(''); setStoreCreditAmount('');
-      }, 'Sale completed.'); }}>
+      }, () => salePrint.print_status === 'sent' ? 'Sale completed. Receipt sent to printer.' : salePrint.print_status === 'failed' ? `Sale completed. Printer error: ${salePrint.print_error ?? 'unknown'}.` : 'Sale completed.'); }}>
         <label>Cash tendered<input inputMode="decimal" value={cashTendered} onChange={(e) => setCashTendered(e.target.value)} /></label>
         <label>Card amount<input inputMode="decimal" value={cardAmount} onChange={(e) => setCardAmount(e.target.value)} /></label>
         <label>Card reference<input value={cardRef} onChange={(e) => setCardRef(e.target.value)} /></label>
@@ -282,6 +285,7 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
 
     <section>
       <h2>Receipt printer</h2>
+      <p>Receipts print automatically after each sale when the printer is enabled.</p>
       {canRegisters ? <form onSubmit={(event) => { event.preventDefault(); if (!locationId) return; void run(async () => {
         const trimmed = printerHost.trim();
         await request('/api/v1/pos/printer', json('PUT', {

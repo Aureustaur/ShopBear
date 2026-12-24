@@ -216,7 +216,7 @@ export async function previewSale(db: Kysely<unknown>, p: Principal, input: z.in
 }
 
 export async function createSale(db: Kysely<unknown>, p: Principal, input: z.infer<typeof createSaleInput>): Promise<Row> {
-  return db.transaction().execute(async trx => {
+  const created = await db.transaction().execute(async trx => {
     const session = await loadSession(trx, p, input.session_id, true);
     await access(trx, p, 'pos.write', session.location_id);
     if (session.status !== 'open') throw new PlatformError('Session is closed', 409);
@@ -268,8 +268,10 @@ export async function createSale(db: Kysely<unknown>, p: Principal, input: z.inf
       await audit(trx, p, 'pos.store_credit.redeem', 'store_credit', storeCredit.id, session.location_id, { code: storeCredit.code, amount: storeCreditTender.amount, sale_id: sale.id });
     }
     await audit(trx, p, 'pos.sale.create', 'pos_sale', sale.id, session.location_id, { sale, lines: priced.lines.length });
-    return (await loadSale(trx, p, sale.id)) ?? sale;
+    return { sale: (await loadSale(trx, p, sale.id)) ?? sale, location_id: session.location_id };
   });
+  const printed = await autoPrintSaleReceipt(db, p, String(created.sale.id), created.location_id);
+  return { ...created.sale, ...printed };
 }
 
 const taxLinesJson = sql`(SELECT coalesce(json_agg(t ORDER BY CASE t.jurisdiction_level WHEN 'state' THEN 1 WHEN 'county' THEN 2 ELSE 3 END, t.jurisdiction_name, t.id),'[]'::json)
@@ -577,6 +579,10 @@ export async function saleReceipt(db: DB, p: Principal, saleId: string): Promise
   const located = (await sql<{ id: string; location_id: string }>`SELECT id, location_id FROM pos_sales WHERE organization_id=${p.orgId} AND id=${saleId}`.execute(db)).rows[0];
   if (!located) throw new PlatformError('Sale not found', 404);
   await access(db, p, 'pos.read', located.location_id);
+  return buildSaleReceipt(db, p, located.location_id, saleId);
+}
+
+async function buildSaleReceipt(db: DB, p: Principal, locationId: string, saleId: string): Promise<Row> {
   const sale = (await sql<Row>`SELECT s.id, s.number::text AS number, s.subtotal::text AS subtotal, s.tax_amount::text AS tax_amount, s.total::text AS total,
       s.change_due::text AS change_due, s.created_at, to_char(s.created_at, 'YYYY-MM-DD HH24:MI') AS created_label,
       l.name AS location_name, l.address_line1, l.address_line2, l.city, l.region, l.postal_code, l.phone,
@@ -593,7 +599,7 @@ export async function saleReceipt(db: DB, p: Principal, saleId: string): Promise
   const payments = (await sql<Row>`SELECT pm.tender_type, pm.amount::text AS amount, pm.card_reference, sc.code AS store_credit_code
     FROM pos_payments pm LEFT JOIN store_credits sc ON sc.id=pm.store_credit_id
     WHERE pm.organization_id=${p.orgId} AND pm.sale_id=${saleId} ORDER BY pm.created_at, pm.id`.execute(db)).rows;
-  const branding = await getBranding(db, located.location_id);
+  const branding = await getBranding(db, locationId);
   const brandName = typeof branding.brand_name === 'string' ? branding.brand_name : 'ShopBear';
   const header = typeof branding.receipt_header === 'string' ? branding.receipt_header : null;
   const footer = typeof branding.receipt_footer === 'string' ? branding.receipt_footer : null;
@@ -626,7 +632,7 @@ export async function saleReceipt(db: DB, p: Principal, saleId: string): Promise
   text.push(rule);
   if (footer) text.push(receiptCentre(footer));
   return {
-    sale_id: located.id, number: sale.number, created_at: sale.created_at,
+    sale_id: saleId, number: sale.number, created_at: sale.created_at,
     location: {
       name: sale.location_name, address_line1: sale.address_line1 ?? null, address_line2: sale.address_line2 ?? null,
       city: sale.city ?? null, region: sale.region ?? null, postal_code: sale.postal_code ?? null, phone: sale.phone ?? null,
@@ -637,6 +643,22 @@ export async function saleReceipt(db: DB, p: Principal, saleId: string): Promise
     branding: { brand_name: brandName, receipt_header: header, receipt_footer: footer },
     text: text.join('\n'),
   };
+}
+
+// Automatic receipt print after a sale. A printer failure never fails the sale; the result is returned and audited.
+async function autoPrintSaleReceipt(db: Kysely<unknown>, p: Principal, saleId: string, location: string): Promise<{ print_status: 'not_configured' | 'sent' | 'failed'; print_error: string | null }> {
+  const printer = await loadPrinterRow(db, p.orgId, location);
+  if (!printerConfigured(printer)) return { print_status: 'not_configured', print_error: null };
+  try {
+    const receipt = await buildSaleReceipt(db, p, location, saleId);
+    await sendEscpos(printer.host, printer.port, receiptEscpos(String(receipt.text)));
+    await auditAuth(db, p, 'pos.receipt.auto_print', 'pos_sale', saleId, location, { sent: true, automatic: true });
+    return { print_status: 'sent', print_error: null };
+  } catch (error) {
+    const printError = (error instanceof Error ? error.message : 'Printer error').slice(0, 200);
+    await auditAuth(db, p, 'pos.receipt.auto_print', 'pos_sale', saleId, location, { sent: false, automatic: true, error: printError });
+    return { print_status: 'failed', print_error: printError };
+  }
 }
 
 const quantityLabel = (value: unknown): string => {

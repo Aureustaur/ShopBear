@@ -48,6 +48,8 @@ const saleTaxLineResponse = obj({
 const saleResponse = obj({
   id, organization_id: id, location_id: id, session_id: id, number: str, subtotal: numericString, tax_amount: numericString, total: numericString,
   change_due: numericString, created_by: nullableId, created_at: timestamp, lines: arrayOf(saleLineResponse), tax_lines: arrayOf(saleTaxLineResponse),
+  print_status: { type: 'string', enum: ['not_configured', 'sent', 'failed'], description: 'Result of printing the receipt automatically when the location printer is enabled (create only)' },
+  print_error: nullableString,
 }, ['id', 'organization_id', 'location_id', 'session_id', 'number', 'subtotal', 'tax_amount', 'total', 'change_due', 'created_by', 'created_at', 'lines', 'tax_lines'], true);
 const refundResponse = obj({
   id, organization_id: id, location_id: id, session_id: id, sale_id: id, total: numericString, tax_amount: numericString,
@@ -181,7 +183,7 @@ export async function registerPosRoutes(app: FastifyInstance, db: Kysely<unknown
   app.post('/api/v1/pos/sales/preview', { schema: { summary: 'Price a walk-in sale draft with per-line tax and totals, without writing', body: salePreviewBody, response: result(salePreviewResponse) } }, async request => {
     return previewSale(db, actorOf(request), salePreviewInput.parse(request.body));
   });
-  app.post('/api/v1/pos/sales', { schema: { summary: 'Finalize a walk-in sale with tax, stock removal, and tenders', body: saleBody, response: result(saleResponse, 201) } }, async (request, reply) => {
+      app.post('/api/v1/pos/sales', { schema: { summary: 'Finalize a walk-in sale with tax, stock removal, and tenders; prints the receipt automatically when the location printer is enabled', body: saleBody, response: result(saleResponse, 201) } }, async (request, reply) => {
     return reply.code(201).send(await createSale(db, actorOf(request), createSaleInput.parse(request.body)));
   });
   app.post('/api/v1/pos/sales/:id/refunds/preview', { schema: { summary: 'Preview a refund tax amount and total without writing', params, body: refundPreviewBody, response: result(refundPreviewResponse) } }, async request => {

@@ -6,6 +6,8 @@ import { PlatformError, uuid } from './platform.js';
 import {
   createExpense, createExpenseInput, expenseCategories, expenseListQuery, listExpenses, voidExpense, voidExpenseInput,
   expenseReceiptMimeTypes, expenseReceiptUploadInput, listExpenseReceipts, createExpenseReceipt, expenseReceiptContent,
+  recurringFrequencies, recurringExpenseInput, recurringExpensePatchInput, postRecurringInput,
+  listRecurringExpenses, createRecurringExpense, updateRecurringExpense, postDueRecurringExpenses,
 } from './expenses.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -52,6 +54,32 @@ const receiptUploadBody = obj({
 }, ['filename', 'mime_type', 'data_base64']);
 const receiptExtensions: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'application/pdf': 'pdf' };
 
+const recurringBody = obj({
+  location_id: id, vendor_id: nullableId, category: { type: 'string', enum: [...expenseCategories] },
+  description: { type: 'string', minLength: 1, maxLength: 400 }, amount: moneySchema, tax_amount: moneySchema,
+  frequency: { type: 'string', enum: [...recurringFrequencies] }, next_due_date: dateString,
+}, ['location_id', 'category', 'description', 'amount', 'frequency', 'next_due_date']);
+const recurringPatchBody = obj({
+  vendor_id: nullableId, category: { type: 'string', enum: [...expenseCategories] },
+  description: { type: 'string', minLength: 1, maxLength: 400 }, amount: moneySchema, tax_amount: moneySchema,
+  frequency: { type: 'string', enum: [...recurringFrequencies] }, next_due_date: dateString, is_active: { type: 'boolean' },
+});
+const recurringPostBody = obj({ location_id: id, as_of: dateString }, ['location_id']);
+const recurringQuery = obj({ location_id: id }, ['location_id']);
+const recurringResponse = obj({
+  id, organization_id: id, location_id: id, vendor_id: nullableId, vendor_name: nullableString,
+  category: { type: 'string', enum: [...expenseCategories] }, description: str, amount: numericString, tax_amount: numericString,
+  frequency: { type: 'string', enum: [...recurringFrequencies] }, next_due_date: dateString, is_active: { type: 'boolean' },
+  created_by: nullableId, created_at: timestamp, updated_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'vendor_id', 'vendor_name', 'category', 'description', 'amount', 'tax_amount',
+  'frequency', 'next_due_date', 'is_active', 'created_by', 'created_at', 'updated_at'], true);
+const recurringPostingResponse = obj({
+  id, organization_id: id, location_id: id, schedule_id: id, expense_id: id, due_date: dateString, created_by: nullableId, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'schedule_id', 'expense_id', 'due_date', 'created_by', 'created_at'], true);
+const recurringPostResponse = obj({
+  as_of: dateString, posted_count: { type: 'integer' }, postings: arrayOf(recurringPostingResponse), schedules: arrayOf(recurringResponse),
+}, ['as_of', 'posted_count', 'postings', 'schedules'], true);
+
 export async function registerExpenseRoutes(app: FastifyInstance, db: Kysely<unknown>): Promise<void> {
   const actorOf = (request: FastifyRequest) => {
     const p = principal(request);
@@ -76,6 +104,16 @@ export async function registerExpenseRoutes(app: FastifyInstance, db: Kysely<unk
     const input = expenseReceiptUploadInput.parse(request.body);
     return reply.code(201).send(await createExpenseReceipt(db, principal(request) ?? null, parsedId(request), input));
   });
+  app.get('/api/v1/recurring-expenses', { schema: { summary: 'List recurring expense schedules at a location', querystring: recurringQuery, response: result(arrayOf(recurringResponse)) } }, async request => {
+    const q = z.object({ location_id: uuid }).strict().parse(request.query);
+    return listRecurringExpenses(db, actorOf(request), q.location_id);
+  });
+  app.post('/api/v1/recurring-expenses', { schema: { summary: 'Create a recurring expense schedule', body: recurringBody, response: result(recurringResponse, 201) } }, async (request, reply) =>
+    reply.code(201).send(await createRecurringExpense(db, principal(request) ?? null, recurringExpenseInput.parse(request.body))));
+  app.patch('/api/v1/recurring-expenses/:id', { schema: { summary: 'Update, pause, or resume a recurring expense schedule', params, body: recurringPatchBody, response: result(recurringResponse) } }, async request =>
+    updateRecurringExpense(db, actorOf(request), parsedId(request), recurringExpensePatchInput.parse(request.body)));
+  app.post('/api/v1/recurring-expenses/post-due', { schema: { summary: 'Post due recurring expense rows up to as_of and advance each next due date', body: recurringPostBody, response: result(recurringPostResponse) } }, async request =>
+    postDueRecurringExpenses(db, principal(request) ?? null, postRecurringInput.parse(request.body)));
   app.get('/api/v1/expense-receipts/:id/content', { schema: { summary: 'Download an expense receipt photo or PDF', params, response: result({ type: 'string', format: 'binary' }) } }, async (request, reply) => {
     const id = parsedId(request);
     const receipt = await expenseReceiptContent(db, principal(request) ?? null, id);

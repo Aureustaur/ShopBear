@@ -22,8 +22,13 @@ type FilingForms = {
 };
 type ValuationRow = { sku: string; name: string; bulk_quantity: string; average_cost: string; serialized_units: number; value: string };
 type Valuation = { rows: ValuationRow[]; total_value: string; method: string };
+type RecurringExpense = {
+  id: string; vendor_name: string | null; category: string; description: string; amount: string; tax_amount: string;
+  frequency: string; next_due_date: string; is_active: boolean;
+};
 
 const categories = ['rent', 'utilities', 'insurance', 'supplies', 'parts_purchase', 'fees', 'other'] as const;
+const frequencies = ['weekly', 'monthly', 'quarterly', 'yearly'] as const;
 const msg = (error: unknown) => error instanceof Error ? error.message : 'Request failed.';
 const json = (method: string, body?: unknown): RequestInit => ({ method, ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
 const today = () => new Date().toISOString().slice(0, 10);
@@ -103,6 +108,11 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [voidingId, setVoidingId] = useState<string | null>(null);
   const [voidReason, setVoidReason] = useState('');
   const [openReceiptsId, setOpenReceiptsId] = useState<string | null>(null);
+  const [recurring, setRecurring] = useState<RecurringExpense[]>([]);
+  const [recurringMessage, setRecurringMessage] = useState<string | null>(null);
+  const [recurringDraft, setRecurringDraft] = useState({
+    next_due_date: today(), vendor_id: '', category: 'other', description: '', amount: '', tax_amount: '', frequency: 'monthly',
+  });
 
   async function run(action: () => Promise<void>) {
     setBusy(true); onBusyChange(true); setError(null);
@@ -115,6 +125,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
       if (canExpenseWrite || canExpenseManage) {
         setExpenses(await request<Expense[]>(`/api/v1/expenses?location_id=${locationId}&from=${from}&to=${to}`));
         setVendors(await request<Vendor[]>(`/api/v1/procurement/vendors?location_id=${locationId}`).catch(() => []));
+        setRecurring(await request<RecurringExpense[]>(`/api/v1/recurring-expenses?location_id=${locationId}`));
       }
     });
   }, [locationId, from, to]);
@@ -139,6 +150,45 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     await run(async () => {
       await request(`/api/v1/expenses/${expense.id}/void`, json('POST', { reason }));
       setVoidingId(null); setVoidReason('');
+      setExpenses(await request<Expense[]>(`/api/v1/expenses?location_id=${locationId}&from=${from}&to=${to}`));
+    });
+  }
+
+  async function reloadRecurring() {
+    if (!locationId) return;
+    setRecurring(await request<RecurringExpense[]>(`/api/v1/recurring-expenses?location_id=${locationId}`));
+  }
+
+  async function addRecurring(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      await request('/api/v1/recurring-expenses', json('POST', {
+        location_id: locationId, next_due_date: recurringDraft.next_due_date, category: recurringDraft.category,
+        description: recurringDraft.description, amount: recurringDraft.amount, frequency: recurringDraft.frequency,
+        ...(recurringDraft.tax_amount ? { tax_amount: recurringDraft.tax_amount } : {}),
+        ...(recurringDraft.vendor_id ? { vendor_id: recurringDraft.vendor_id } : {}),
+      }));
+      setRecurringDraft({ ...recurringDraft, description: '', amount: '', tax_amount: '' });
+      setRecurringMessage('Recurring expense saved.');
+      await reloadRecurring();
+    });
+  }
+
+  async function toggleRecurring(schedule: RecurringExpense) {
+    await run(async () => {
+      await request(`/api/v1/recurring-expenses/${encodeURIComponent(schedule.id)}`, json('PATCH', { is_active: !schedule.is_active }));
+      setRecurringMessage(schedule.is_active ? 'Recurring expense paused.' : 'Recurring expense resumed.');
+      await reloadRecurring();
+    });
+  }
+
+  async function postDueRecurring() {
+    if (!locationId) return;
+    await run(async () => {
+      const result = await request<{ posted_count: number }>('/api/v1/recurring-expenses/post-due', json('POST', { location_id: locationId, as_of: today() }));
+      setRecurringMessage(result.posted_count === 1 ? 'Posted 1 due expense.' : `Posted ${result.posted_count} due expenses.`);
+      await reloadRecurring();
       setExpenses(await request<Expense[]>(`/api/v1/expenses?location_id=${locationId}&from=${from}&to=${to}`));
     });
   }
@@ -203,6 +253,34 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             </td></tr>}
           </Fragment>)}</tbody>
         </table>
+      </>}
+
+      {canExpenseWrite && <>
+        <h2>Recurring expenses</h2>
+        <p>Post due recurring expenses to create expense rows and advance each next due date. Paused schedules do not post.</p>
+        {recurringMessage && <p role="status">{recurringMessage}</p>}
+        <form onSubmit={addRecurring} aria-label="Add recurring expense">
+          <label className="field">Next due<input type="date" required value={recurringDraft.next_due_date} onChange={event => setRecurringDraft({ ...recurringDraft, next_due_date: event.target.value })} /></label>
+          <label className="field">Frequency<select value={recurringDraft.frequency} onChange={event => setRecurringDraft({ ...recurringDraft, frequency: event.target.value })}>{frequencies.map(item => <option key={item} value={item}>{item}</option>)}</select></label>
+          <label className="field">Vendor<select value={recurringDraft.vendor_id} onChange={event => setRecurringDraft({ ...recurringDraft, vendor_id: event.target.value })}><option value="">None</option>{vendors.map(vendor => <option key={vendor.id} value={vendor.id}>{vendor.name}</option>)}</select></label>
+          <label className="field">Category<select value={recurringDraft.category} onChange={event => setRecurringDraft({ ...recurringDraft, category: event.target.value })}>{categories.map(item => <option key={item} value={item}>{item.replace('_', ' ')}</option>)}</select></label>
+          <label className="field">Description<input required maxLength={400} value={recurringDraft.description} onChange={event => setRecurringDraft({ ...recurringDraft, description: event.target.value })} /></label>
+          <label className="field">Amount<input required inputMode="decimal" value={recurringDraft.amount} onChange={event => setRecurringDraft({ ...recurringDraft, amount: event.target.value })} /></label>
+          <label className="field">Tax amount<input inputMode="decimal" value={recurringDraft.tax_amount} onChange={event => setRecurringDraft({ ...recurringDraft, tax_amount: event.target.value })} /></label>
+          <button type="submit" disabled={busy}>Add recurring expense</button>
+        </form>
+        <div className="toolbar">
+          <button type="button" disabled={busy || !locationId} onClick={() => void postDueRecurring()}>Post due expenses</button>
+        </div>
+        {recurring.length === 0 ? <p>No recurring expenses.</p> : <table>
+          <thead><tr><th>Next due</th><th>Frequency</th><th>Vendor</th><th>Category</th><th>Description</th><th>Amount</th><th>Tax</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody>{recurring.map(schedule => <tr key={schedule.id}>
+            <td>{schedule.next_due_date}</td><td>{schedule.frequency}</td><td>{schedule.vendor_name ?? '-'}</td><td>{schedule.category}</td>
+            <td>{schedule.description}</td><td>{schedule.amount}</td><td>{schedule.tax_amount}</td>
+            <td>{schedule.is_active ? 'Active' : 'Paused'}</td>
+            <td><button type="button" className="secondary" disabled={busy} onClick={() => void toggleRecurring(schedule)}>{schedule.is_active ? 'Pause' : 'Resume'}</button></td>
+          </tr>)}</tbody>
+        </table>}
       </>}
 
       {canReports && <>

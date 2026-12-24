@@ -173,3 +173,162 @@ export async function expenseReceiptContent(db: Kysely<unknown>, p: Principal | 
   if (!asset) throw new PlatformError('Receipt not found', 404);
   return { content: asset.content, mime_type: receipt.mime_type };
 }
+
+export const recurringFrequencies = ['weekly', 'monthly', 'quarterly', 'yearly'] as const;
+export type RecurringFrequency = (typeof recurringFrequencies)[number];
+
+export const recurringExpenseInput = z.object({
+  location_id: uuid, vendor_id: uuid.nullable().optional(),
+  category: z.enum(expenseCategories), description: z.string().trim().min(1).max(400),
+  amount: money(0.01), tax_amount: money(0).optional(),
+  frequency: z.enum(recurringFrequencies), next_due_date: isoDate,
+}).strict();
+export type RecurringExpenseInput = z.infer<typeof recurringExpenseInput>;
+export const recurringExpensePatchInput = z.object({
+  vendor_id: uuid.nullable().optional(), category: z.enum(expenseCategories).optional(),
+  description: z.string().trim().min(1).max(400).optional(),
+  amount: money(0.01).optional(), tax_amount: money(0).optional(),
+  frequency: z.enum(recurringFrequencies).optional(), next_due_date: isoDate.optional(),
+  is_active: z.boolean().optional(),
+}).strict().refine(value => Object.keys(value).length > 0, 'Provide at least one change');
+export type RecurringExpensePatchInput = z.infer<typeof recurringExpensePatchInput>;
+export const postRecurringInput = z.object({ location_id: uuid, as_of: isoDate.optional() }).strict();
+
+export const dayOf = (date: string): number => Number(date.slice(8, 10));
+
+// Moves a due date forward one period. Monthly, quarterly, and yearly dates keep their anchor day,
+// clamped to the last day of the target month (Jan 31 monthly is Feb 28, then Mar 31).
+export function advanceDueDate(date: string, frequency: RecurringFrequency, anchorDay: number): string {
+  const [year, month, day] = date.split('-').map(Number) as [number, number, number];
+  if (frequency === 'weekly') {
+    return new Date(Date.UTC(year, month - 1, day + 7)).toISOString().slice(0, 10);
+  }
+  const months = frequency === 'monthly' ? 1 : frequency === 'quarterly' ? 3 : 12;
+  const total = month - 1 + months;
+  const targetYear = year + Math.floor(total / 12);
+  const targetMonth = total % 12;
+  const lastDay = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+  const targetDay = Math.min(anchorDay, lastDay);
+  return `${String(targetYear).padStart(4, '0')}-${String(targetMonth + 1).padStart(2, '0')}-${String(targetDay).padStart(2, '0')}`;
+}
+
+const recurringColumns = sql`r.id, r.organization_id, r.location_id, r.vendor_id, v.name::text AS vendor_name,
+  r.category, r.description, r.amount::text AS amount, r.tax_amount::text AS tax_amount, r.frequency,
+  r.next_due_date::text AS next_due_date, r.is_active, r.created_by, r.created_at, r.updated_at`;
+
+async function recurringRows(db: DB, org: string, location: string): Promise<Row[]> {
+  return (await sql<Row>`SELECT ${recurringColumns} FROM recurring_expenses r
+    LEFT JOIN vendors v ON v.organization_id=r.organization_id AND v.id=r.vendor_id
+    WHERE r.organization_id=${org} AND r.location_id=${location}
+    ORDER BY r.is_active DESC, r.next_due_date, r.created_at, r.id`.execute(db)).rows;
+}
+
+async function recurringRowById(db: DB, org: string, id: string): Promise<Row> {
+  const row = (await sql<Row>`SELECT ${recurringColumns} FROM recurring_expenses r
+    LEFT JOIN vendors v ON v.organization_id=r.organization_id AND v.id=r.vendor_id
+    WHERE r.organization_id=${org} AND r.id=${id}`.execute(db)).rows[0];
+  if (!row) throw new PlatformError('Recurring expense not found', 404);
+  return row;
+}
+
+async function validateExpenseVendor(db: DB, org: string, vendorId: string | null | undefined): Promise<void> {
+  if (!vendorId) return;
+  const vendor = (await sql<{ id: string }>`SELECT id FROM vendors WHERE organization_id=${org} AND id=${vendorId}`.execute(db)).rows[0];
+  if (!vendor) throw new PlatformError('Vendor not found', 404);
+}
+
+export async function listRecurringExpenses(db: Kysely<unknown>, p: Principal | null, location: string): Promise<Row[]> {
+  const actor = await access(db, p, 'expenses.read', location);
+  return recurringRows(db, actor.orgId, location);
+}
+
+export async function createRecurringExpense(db: Kysely<unknown>, p: Principal | null, input: RecurringExpenseInput): Promise<Row> {
+  const actor = await access(db, p, 'expenses.write', input.location_id);
+  return db.transaction().execute(async trx => {
+    await validateExpenseVendor(trx, actor.orgId, input.vendor_id);
+    const actorId = actor.kind === 'session' ? actor.userId : null;
+    const row = (await sql<{ id: string }>`INSERT INTO recurring_expenses(organization_id,location_id,vendor_id,category,description,amount,tax_amount,frequency,next_due_date,anchor_day,created_by)
+      VALUES (${actor.orgId},${input.location_id},${input.vendor_id ?? null},${input.category},${input.description},
+        ${input.amount}::numeric,${input.tax_amount ?? '0'}::numeric,${input.frequency},${input.next_due_date}::date,${dayOf(input.next_due_date)},${actorId})
+      RETURNING id`.execute(trx)).rows[0];
+    if (!row) throw new Error('Recurring expense creation failed');
+    const result = await recurringRowById(trx, actor.orgId, row.id);
+    await auditAuth(trx, actor, 'expense.recurring.create', 'recurring_expense', row.id, input.location_id, result);
+    return result;
+  });
+}
+
+export async function updateRecurringExpense(db: Kysely<unknown>, p: Principal | null, id: string, input: RecurringExpensePatchInput): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const current = (await sql<{ location_id: string }>`SELECT location_id FROM recurring_expenses
+      WHERE organization_id=${actor.orgId} AND id=${id} FOR UPDATE`.execute(trx)).rows[0];
+    if (!current) throw new PlatformError('Recurring expense not found', 404);
+    await access(trx, actor, 'expenses.write', current.location_id);
+    const before = await recurringRowById(trx, actor.orgId, id);
+    if (input.vendor_id !== undefined) await validateExpenseVendor(trx, actor.orgId, input.vendor_id);
+    const changes = [sql`updated_at=now()`];
+    if (input.vendor_id !== undefined) changes.push(sql`vendor_id=${input.vendor_id}`);
+    if (input.category !== undefined) changes.push(sql`category=${input.category}`);
+    if (input.description !== undefined) changes.push(sql`description=${input.description}`);
+    if (input.amount !== undefined) changes.push(sql`amount=${input.amount}::numeric`);
+    if (input.tax_amount !== undefined) changes.push(sql`tax_amount=${input.tax_amount}::numeric`);
+    if (input.frequency !== undefined) changes.push(sql`frequency=${input.frequency}`);
+    if (input.next_due_date !== undefined) {
+      changes.push(sql`next_due_date=${input.next_due_date}::date`);
+      changes.push(sql`anchor_day=${dayOf(input.next_due_date)}`);
+    }
+    if (input.is_active !== undefined) changes.push(sql`is_active=${input.is_active}`);
+    await sql`UPDATE recurring_expenses SET ${sql.join(changes)} WHERE organization_id=${actor.orgId} AND id=${id}`.execute(trx);
+    const after = await recurringRowById(trx, actor.orgId, id);
+    await auditAuth(trx, actor, 'expense.recurring.update', 'recurring_expense', id, current.location_id, { before, after });
+    return after;
+  });
+}
+
+// Posts one expense row for each unposted due date of each active schedule, up to as_of (UTC date by default).
+// Posting rows keep each schedule period from being posted twice, and next_due_date moves past the last posted date.
+export async function postDueRecurringExpenses(db: Kysely<unknown>, p: Principal | null, input: z.infer<typeof postRecurringInput>): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  const asOf = input.as_of ?? new Date().toISOString().slice(0, 10);
+  const actorId = actor.kind === 'session' ? actor.userId : null;
+  return db.transaction().execute(async trx => {
+    await access(trx, actor, 'expenses.write', input.location_id);
+    const due = (await sql<{ id: string; vendor_id: string | null; category: string; description: string; amount: string; tax_amount: string; frequency: RecurringFrequency; next_due_date: string; anchor_day: number }>`SELECT id, vendor_id, category, description, amount::text AS amount, tax_amount::text AS tax_amount,
+        frequency, next_due_date::text AS next_due_date, anchor_day
+      FROM recurring_expenses WHERE organization_id=${actor.orgId} AND location_id=${input.location_id}
+        AND is_active AND next_due_date <= ${asOf}::date
+      ORDER BY next_due_date, id FOR UPDATE`.execute(trx)).rows;
+    const postings: Row[] = [];
+    for (const schedule of due) {
+      let dueDate = schedule.next_due_date;
+      let guard = 0;
+      while (dueDate <= asOf) {
+        guard += 1;
+        if (guard > 1000) throw new PlatformError('Recurring expense is too far behind; set its next due date', 409);
+        const posted = (await sql<{ id: string }>`SELECT id FROM recurring_expense_postings
+          WHERE organization_id=${actor.orgId} AND schedule_id=${schedule.id} AND due_date=${dueDate}::date`.execute(trx)).rows[0];
+        if (!posted) {
+          const expense = (await sql<Row>`INSERT INTO expenses(organization_id,location_id,expense_date,vendor_id,category,description,amount,tax_amount,created_by)
+            VALUES (${actor.orgId},${input.location_id},${dueDate}::date,${schedule.vendor_id},${schedule.category},${schedule.description},
+              ${schedule.amount}::numeric,${schedule.tax_amount}::numeric,${actorId})
+            RETURNING id, organization_id, location_id, expense_date::text AS expense_date, vendor_id, category, description,
+              amount::text AS amount, tax_amount::text AS tax_amount, created_by, created_at`.execute(trx)).rows[0];
+          if (!expense || typeof expense.id !== 'string') throw new Error('Recurring expense posting failed');
+          const posting = (await sql<Row>`INSERT INTO recurring_expense_postings(organization_id,location_id,schedule_id,expense_id,due_date,created_by)
+            VALUES (${actor.orgId},${input.location_id},${schedule.id},${expense.id},${dueDate}::date,${actorId})
+            RETURNING id, organization_id, location_id, schedule_id, expense_id, due_date::text AS due_date, created_by, created_at`.execute(trx)).rows[0];
+          if (!posting) throw new Error('Recurring expense posting failed');
+          await auditAuth(trx, actor, 'expense.recurring.post', 'expense', expense.id, input.location_id, { schedule_id: schedule.id, due_date: dueDate, posting_id: posting.id, expense });
+          postings.push(posting);
+        }
+        dueDate = advanceDueDate(dueDate, schedule.frequency, schedule.anchor_day);
+      }
+      await sql`UPDATE recurring_expenses SET next_due_date=${dueDate}::date, updated_at=now()
+        WHERE organization_id=${actor.orgId} AND id=${schedule.id}`.execute(trx);
+    }
+    return { as_of: asOf, posted_count: postings.length, postings, schedules: await recurringRows(trx, actor.orgId, input.location_id) };
+  });
+}

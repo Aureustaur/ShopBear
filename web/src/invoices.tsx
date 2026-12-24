@@ -16,7 +16,7 @@ type TaxLine = {
 };
 type Payment = { id: string; amount: string; method: string; reference: string | null; created_at: string };
 type DepositApplication = {
-  id: string; deposit_id: string; invoice_id: string; amount: string; method: string; reference: string | null;
+  id: string; deposit_id: string; invoice_id: string; amount: string; unapplied: string; method: string; reference: string | null;
   deposit_created_at: string; created_at: string;
 };
 type DepositRefund = {
@@ -24,7 +24,7 @@ type DepositRefund = {
 };
 type Deposit = {
   id: string; customer_id: string | null; amount: string; method: string; reference: string | null;
-  applied: string; refunded: string; remaining: string; refunds: DepositRefund[]; created_at: string;
+  applied: string; unapplied: string; refunded: string; remaining: string; refunds: DepositRefund[]; created_at: string;
 };
 type Delivery = {
   id: string; to_email: string; subject: string; status: 'pending' | 'sending' | 'sent' | 'failed'; attempts: number;
@@ -68,6 +68,9 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
   const [depositReference, setDepositReference] = useState('');
   const [applyDepositId, setApplyDepositId] = useState('');
   const [applyDepositAmount, setApplyDepositAmount] = useState('');
+  const [unapplyApplicationId, setUnapplyApplicationId] = useState('');
+  const [unapplyAmount, setUnapplyAmount] = useState('');
+  const [unapplyReason, setUnapplyReason] = useState('');
   const [refundDepositId, setRefundDepositId] = useState('');
   const [refundAmount, setRefundAmount] = useState('');
   const [refundMethod, setRefundMethod] = useState('cash');
@@ -119,6 +122,9 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
     setRefundDepositId('');
     setRefundAmount('');
     setRefundReference('');
+    setUnapplyApplicationId('');
+    setUnapplyAmount('');
+    setUnapplyReason('');
     reload(controller.signal).catch(err => { if (!controller.signal.aborted) setError(msg(err)); });
     return () => controller.abort();
   }, [locationId, canTax]);
@@ -149,6 +155,9 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
       setPayAmount(invoice.balance_due);
       setApplyDepositId('');
       setApplyDepositAmount('');
+      setUnapplyApplicationId('');
+      setUnapplyAmount('');
+      setUnapplyReason('');
       setVoidReason('');
       setEmailTo(customers.find(customer => customer.id === invoice.customer_id)?.email ?? '');
       setEmailNote('');
@@ -174,9 +183,11 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
   const applicableDeposits = selected
     ? deposits.filter(deposit => Number(deposit.remaining) > 0 && (deposit.customer_id === null || deposit.customer_id === selected.customer_id))
     : [];
+  const netApplied = (deposit: DepositApplication) => Math.round((Number(deposit.amount) - Number(deposit.unapplied)) * 100);
   const appliedDepositTotal = selected
-    ? (selected.deposits.reduce((sum, deposit) => sum + Math.round(Number(deposit.amount) * 100), 0) / 100).toFixed(2)
+    ? (selected.deposits.reduce((sum, deposit) => sum + netApplied(deposit), 0) / 100).toFixed(2)
     : '0.00';
+  const unapplicableDeposits = selected ? selected.deposits.filter(deposit => netApplied(deposit) > 0) : [];
   const refundableDeposits = deposits.filter(deposit => Number(deposit.remaining) > 0);
   const depositRefunds = deposits
     .flatMap(deposit => deposit.refunds.map(refund => ({ deposit, refund })))
@@ -305,12 +316,36 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
           </tbody></table>}
         <h3>Deposits applied</h3>
         {selected.deposits.length === 0 ? <p>No deposits applied.</p> :
-          <table><thead><tr><th>Deposit date</th><th>Method</th><th>Reference</th><th>Amount</th></tr></thead><tbody>
+          <table><thead><tr><th>Deposit date</th><th>Method</th><th>Reference</th><th>Applied</th><th>Unapplied</th></tr></thead><tbody>
             {selected.deposits.map(deposit => <tr key={deposit.id}>
               <td>{new Date(deposit.deposit_created_at).toLocaleDateString()}</td><td>{deposit.method}</td>
-              <td>{deposit.reference ?? '-'}</td><td>{deposit.amount}</td>
+              <td>{deposit.reference ?? '-'}</td><td>{deposit.amount}</td><td>{deposit.unapplied}</td>
             </tr>)}
           </tbody></table>}
+        {canWrite && unapplicableDeposits.length > 0 && <form onSubmit={(event) => { event.preventDefault(); void run(async () => {
+          const updated = await request<Invoice>(`/api/v1/invoices/${encodeURIComponent(selected.id)}/deposits/unapply`, json('POST', {
+            application_id: unapplyApplicationId, amount: unapplyAmount,
+            ...(unapplyReason.trim() ? { reason: unapplyReason.trim() } : {}),
+          }));
+          setSelected(updated); setUnapplyApplicationId(''); setUnapplyAmount(''); setUnapplyReason('');
+        }, 'Deposit unapplied. The money is back on the deposit balance.'); }}>
+          <h3>Unapply deposit</h3>
+          <p>Unapplying raises the invoice balance due and returns the money to the deposit balance. Refund it from the Deposits section.</p>
+          <label>Applied deposit<select required value={unapplyApplicationId} onChange={(e) => {
+            const id = e.target.value;
+            setUnapplyApplicationId(id);
+            const chosen = unapplicableDeposits.find(deposit => deposit.id === id);
+            if (chosen) setUnapplyAmount((netApplied(chosen) / 100).toFixed(2));
+          }}>
+            <option value="" disabled>Choose an applied deposit</option>
+            {unapplicableDeposits.map(deposit => <option key={deposit.id} value={deposit.id}>
+              {deposit.method} {deposit.amount} applied ({(netApplied(deposit) / 100).toFixed(2)} remaining applied)
+            </option>)}
+          </select></label>
+          <label>Amount<input inputMode="decimal" value={unapplyAmount} onChange={(e) => setUnapplyAmount(e.target.value)} required /></label>
+          <label>Reason<input value={unapplyReason} onChange={(e) => setUnapplyReason(e.target.value)} /></label>
+          <button type="submit" className="secondary" disabled={busy || !unapplyApplicationId}>Unapply deposit</button>
+        </form>}
         {canWrite && !selected.voided && <>
           <h3>Apply deposit</h3>
           {applicableDeposits.length === 0 ? <p>No deposits with a remaining balance for this customer.</p> :
@@ -386,9 +421,9 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
           <button type="submit" disabled={busy}>Record deposit</button>
         </form>}
         {deposits.length === 0 ? <p>No deposits at this location.</p> :
-          <table><thead><tr><th>Customer</th><th>Amount</th><th>Applied</th><th>Refunded</th><th>Remaining</th><th>Method</th><th>Reference</th><th>Created</th></tr></thead><tbody>
+          <table><thead><tr><th>Customer</th><th>Amount</th><th>Applied</th><th>Unapplied</th><th>Refunded</th><th>Remaining</th><th>Method</th><th>Reference</th><th>Created</th></tr></thead><tbody>
             {deposits.map(deposit => <tr key={deposit.id}>
-              <td>{customerName(deposit.customer_id)}</td><td>{deposit.amount}</td><td>{deposit.applied}</td><td>{deposit.refunded}</td><td>{deposit.remaining}</td>
+              <td>{customerName(deposit.customer_id)}</td><td>{deposit.amount}</td><td>{deposit.applied}</td><td>{deposit.unapplied}</td><td>{deposit.refunded}</td><td>{deposit.remaining}</td>
               <td>{deposit.method}</td><td>{deposit.reference ?? '-'}</td><td>{new Date(deposit.created_at).toLocaleString()}</td>
             </tr>)}
           </tbody></table>}

@@ -45,6 +45,10 @@ export const refundDepositInput = z.object({
   amount: positiveMoney, method: z.enum(paymentMethods), reference: optionalText,
 }).strict();
 export type RefundDepositInput = z.infer<typeof refundDepositInput>;
+export const unapplyDepositInput = z.object({
+  application_id: uuid, amount: positiveMoney, reason: optionalText,
+}).strict();
+export type UnapplyDepositInput = z.infer<typeof unapplyDepositInput>;
 export const voidInvoiceInput = z.object({ reason: optionalText }).strict();
 export type VoidInvoiceInput = z.infer<typeof voidInvoiceInput>;
 
@@ -82,13 +86,16 @@ export async function invoiceView(db: DB, orgId: string, id: string): Promise<In
   const payments = (await sql<Row>`SELECT id, organization_id, location_id, invoice_id, amount::text AS amount, method, reference,
     created_by, created_at FROM invoice_payments WHERE organization_id=${orgId} AND invoice_id=${id} ORDER BY created_at, id`.execute(db)).rows;
   const deposits = (await sql<Row>`SELECT a.id, a.organization_id, a.location_id, a.deposit_id, a.invoice_id, a.amount::text AS amount,
+    COALESCE((SELECT sum(u.amount) FROM invoice_deposit_unapplications u
+      WHERE u.organization_id=${orgId} AND u.application_id=a.id), 0)::text AS unapplied,
     d.method, d.reference, d.created_at AS deposit_created_at, a.applied_by, a.created_at
     FROM invoice_deposit_applications a JOIN invoice_deposits d ON d.id=a.deposit_id
-    WHERE a.organization_id=${orgId} AND a.invoice_id=${id} ORDER BY a.created_at, a.id`.execute(db)).rows;
+    WHERE a.organization_id=${orgId} AND a.invoice_id=${id} ORDER BY a.created_at, a.id`.execute(db)).rows
+    .map((row): Row => ({ ...row, unapplied: formatCents(parseCents(String(row.unapplied))) }));
   const voided = (await sql<Row>`SELECT id, organization_id, location_id, invoice_id, reason, voided_by, created_at
     FROM invoice_voids WHERE organization_id=${orgId} AND invoice_id=${id}`.execute(db)).rows[0] ?? null;
   const paidCents = payments.reduce((sum, payment) => sum + parseCents(String(payment.amount)), 0n)
-    + deposits.reduce((sum, deposit) => sum + parseCents(String(deposit.amount)), 0n);
+    + deposits.reduce((sum, deposit) => sum + parseCents(String(deposit.amount)) - parseCents(String(deposit.unapplied)), 0n);
   const balance_due = formatCents(parseCents(String(invoice.total)) - paidCents);
   return { ...invoice, lines, tax_lines: taxLines, payments, deposits, voided, balance_due };
 }
@@ -190,14 +197,17 @@ export async function createInvoice(db: Kysely<unknown>, p: Principal, input: Cr
         FROM invoice_deposits WHERE organization_id=${p.orgId} AND location_id=${location.id} AND customer_id=${customer.id}
         ORDER BY created_at, id FOR UPDATE`.execute(trx)).rows;
       if (customerDeposits.length > 0 && balanceCents > 0n) {
-        const balances = (await sql<{ deposit_id: string; applied: string; refunded: string }>`SELECT d.id AS deposit_id,
+        const balances = (await sql<{ deposit_id: string; applied: string; unapplied: string; refunded: string }>`SELECT d.id AS deposit_id,
           COALESCE((SELECT sum(a.amount) FROM invoice_deposit_applications a
             WHERE a.organization_id=${p.orgId} AND a.deposit_id=d.id), 0)::text AS applied,
+          COALESCE((SELECT sum(u.amount) FROM invoice_deposit_unapplications u
+            WHERE u.organization_id=${p.orgId} AND u.deposit_id=d.id), 0)::text AS unapplied,
           COALESCE((SELECT sum(r.amount) FROM invoice_deposit_refunds r
             WHERE r.organization_id=${p.orgId} AND r.deposit_id=d.id), 0)::text AS refunded
           FROM invoice_deposits d
           WHERE d.organization_id=${p.orgId} AND d.id IN (${sql.join(customerDeposits.map(deposit => sql`${deposit.id}`))})`.execute(trx)).rows;
-        const used = new Map(balances.map(row => [row.deposit_id, parseCents(row.applied) + parseCents(row.refunded)]));
+        const used = new Map(balances.map(row =>
+          [row.deposit_id, parseCents(row.applied) - parseCents(row.unapplied) + parseCents(row.refunded)]));
         for (const deposit of customerDeposits) {
           if (balanceCents <= 0n) break;
           const remaining = parseCents(deposit.amount) - (used.get(deposit.id) ?? 0n);
@@ -224,7 +234,8 @@ export async function listInvoices(db: DB, p: Principal | null, location: string
     i.customer_tax_exempt, i.location_name, i.subtotal::text AS subtotal, i.tax_total::text AS tax_total, i.total::text AS total,
     i.created_by, i.created_at,
     (COALESCE((SELECT sum(pm.amount) FROM invoice_payments pm WHERE pm.invoice_id=i.id), 0)
-      + COALESCE((SELECT sum(da.amount) FROM invoice_deposit_applications da WHERE da.invoice_id=i.id), 0))::text AS paid,
+      + COALESCE((SELECT sum(da.amount) FROM invoice_deposit_applications da WHERE da.invoice_id=i.id), 0)
+      - COALESCE((SELECT sum(du.amount) FROM invoice_deposit_unapplications du WHERE du.invoice_id=i.id), 0))::text AS paid,
     EXISTS(SELECT 1 FROM invoice_voids v WHERE v.invoice_id=i.id) AS voided
     FROM invoices i WHERE i.organization_id=${actor.orgId} AND i.location_id=${location}
     ORDER BY i.created_at DESC, i.number DESC LIMIT 100`.execute(db)).rows;
@@ -249,7 +260,8 @@ export async function addInvoicePayment(db: Kysely<unknown>, p: Principal, id: s
     if (voidRow) throw new PlatformError('Invoice is void', 409);
     const amounts = (await sql<{ total: string; paid: string }>`SELECT i.total::text AS total,
       (COALESCE((SELECT sum(amount) FROM invoice_payments WHERE invoice_id=i.id), 0)
-        + COALESCE((SELECT sum(amount) FROM invoice_deposit_applications WHERE invoice_id=i.id), 0))::text AS paid
+        + COALESCE((SELECT sum(amount) FROM invoice_deposit_applications WHERE invoice_id=i.id), 0)
+        - COALESCE((SELECT sum(amount) FROM invoice_deposit_unapplications WHERE invoice_id=i.id), 0))::text AS paid
       FROM invoices i WHERE i.organization_id=${p.orgId} AND i.id=${id}`.execute(trx)).rows[0];
     if (!amounts) throw new PlatformError('Invoice not found', 404);
     const balance = parseCents(amounts.total) - parseCents(amounts.paid);
@@ -267,6 +279,8 @@ export async function addInvoicePayment(db: Kysely<unknown>, p: Principal, id: s
 const depositColumns = sql`d.id, d.organization_id, d.location_id, d.customer_id, d.amount::text AS amount, d.method, d.reference,
   COALESCE((SELECT sum(a.amount) FROM invoice_deposit_applications a
     WHERE a.organization_id=d.organization_id AND a.deposit_id=d.id), 0)::text AS applied,
+  COALESCE((SELECT sum(u.amount) FROM invoice_deposit_unapplications u
+    WHERE u.organization_id=d.organization_id AND u.deposit_id=d.id), 0)::text AS unapplied,
   COALESCE((SELECT sum(r.amount) FROM invoice_deposit_refunds r
     WHERE r.organization_id=d.organization_id AND r.deposit_id=d.id), 0)::text AS refunded,
   COALESCE((SELECT json_agg(json_build_object('id', r.id, 'organization_id', r.organization_id,
@@ -277,10 +291,11 @@ const depositColumns = sql`d.id, d.organization_id, d.location_id, d.customer_id
   d.created_by, d.created_at`;
 
 function withDepositBalances(row: Row): Row {
-  const applied = formatCents(parseCents(String(row.applied)));
+  const unapplied = formatCents(parseCents(String(row.unapplied)));
+  const applied = formatCents(parseCents(String(row.applied)) - parseCents(unapplied));
   const refunded = formatCents(parseCents(String(row.refunded)));
   const remaining = formatCents(parseCents(String(row.amount)) - parseCents(applied) - parseCents(refunded));
-  return { ...row, applied, refunded, remaining, refunds: Array.isArray(row.refunds) ? row.refunds : [] };
+  return { ...row, applied, unapplied, refunded, remaining, refunds: Array.isArray(row.refunds) ? row.refunds : [] };
 }
 
 async function depositView(db: DB, orgId: string, id: string): Promise<Row> {
@@ -334,16 +349,19 @@ export async function applyInvoiceDeposit(db: Kysely<unknown>, p: Principal, id:
     if (deposit.customer_id !== null && deposit.customer_id !== invoiceRow.customer_id) {
       throw new PlatformError('Deposit belongs to another customer', 409);
     }
-    const amounts = (await sql<{ deposit_applied: string; deposit_refunded: string; paid: string }>`SELECT
+    const amounts = (await sql<{ deposit_applied: string; deposit_unapplied: string; deposit_refunded: string; paid: string }>`SELECT
       COALESCE((SELECT sum(amount) FROM invoice_deposit_applications
         WHERE organization_id=${p.orgId} AND deposit_id=${deposit.id}), 0)::text AS deposit_applied,
+      COALESCE((SELECT sum(amount) FROM invoice_deposit_unapplications
+        WHERE organization_id=${p.orgId} AND deposit_id=${deposit.id}), 0)::text AS deposit_unapplied,
       COALESCE((SELECT sum(amount) FROM invoice_deposit_refunds
         WHERE organization_id=${p.orgId} AND deposit_id=${deposit.id}), 0)::text AS deposit_refunded,
       (COALESCE((SELECT sum(amount) FROM invoice_payments WHERE organization_id=${p.orgId} AND invoice_id=${id}), 0)
-        + COALESCE((SELECT sum(amount) FROM invoice_deposit_applications WHERE organization_id=${p.orgId} AND invoice_id=${id}), 0))::text AS paid`.execute(trx)).rows[0];
+        + COALESCE((SELECT sum(amount) FROM invoice_deposit_applications WHERE organization_id=${p.orgId} AND invoice_id=${id}), 0)
+        - COALESCE((SELECT sum(amount) FROM invoice_deposit_unapplications WHERE organization_id=${p.orgId} AND invoice_id=${id}), 0))::text AS paid`.execute(trx)).rows[0];
     if (!amounts) throw new PlatformError('Deposit application failed', 500);
     const amountCents = parseCents(input.amount);
-    const depositRemaining = parseCents(deposit.amount) - parseCents(amounts.deposit_applied) - parseCents(amounts.deposit_refunded);
+    const depositRemaining = parseCents(deposit.amount) - parseCents(amounts.deposit_applied) + parseCents(amounts.deposit_unapplied) - parseCents(amounts.deposit_refunded);
     if (amountCents > depositRemaining) throw new PlatformError('Deposit does not have enough remaining balance', 409);
     const balance = parseCents(invoiceRow.total) - parseCents(amounts.paid);
     if (amountCents > balance) throw new PlatformError('Deposit exceeds the invoice balance due', 409);
@@ -363,13 +381,15 @@ export async function refundInvoiceDeposit(db: Kysely<unknown>, p: Principal, id
       FROM invoice_deposits WHERE organization_id=${p.orgId} AND id=${id} FOR UPDATE`.execute(trx)).rows[0];
     if (!deposit) throw new PlatformError('Deposit not found', 404);
     await access(trx, p, 'invoices.write', deposit.location_id);
-    const amounts = (await sql<{ applied: string; refunded: string }>`SELECT
+    const amounts = (await sql<{ applied: string; unapplied: string; refunded: string }>`SELECT
       COALESCE((SELECT sum(amount) FROM invoice_deposit_applications
         WHERE organization_id=${p.orgId} AND deposit_id=${deposit.id}), 0)::text AS applied,
+      COALESCE((SELECT sum(amount) FROM invoice_deposit_unapplications
+        WHERE organization_id=${p.orgId} AND deposit_id=${deposit.id}), 0)::text AS unapplied,
       COALESCE((SELECT sum(amount) FROM invoice_deposit_refunds
         WHERE organization_id=${p.orgId} AND deposit_id=${deposit.id}), 0)::text AS refunded`.execute(trx)).rows[0];
     if (!amounts) throw new PlatformError('Deposit refund failed', 500);
-    const remaining = parseCents(deposit.amount) - parseCents(amounts.applied) - parseCents(amounts.refunded);
+    const remaining = parseCents(deposit.amount) - parseCents(amounts.applied) + parseCents(amounts.unapplied) - parseCents(amounts.refunded);
     if (parseCents(input.amount) > remaining) throw new PlatformError('Refund exceeds the unapplied deposit balance', 409);
     const refund = (await sql<{ id: string }>`INSERT INTO invoice_deposit_refunds(organization_id, location_id, deposit_id, amount, method, reference, refunded_by)
       VALUES (${p.orgId}, ${deposit.location_id}, ${deposit.id}, ${input.amount}::numeric, ${input.method}, ${input.reference ?? null},
@@ -381,6 +401,34 @@ export async function refundInvoiceDeposit(db: Kysely<unknown>, p: Principal, id
       FROM invoice_deposit_refunds WHERE organization_id=${p.orgId} AND id=${refund.id}`.execute(trx)).rows[0];
     if (!row) throw new Error('Deposit refund failed');
     return row;
+  });
+}
+
+// Unapplying is append-only: it reverses part or all of an application and returns that money
+// to the deposit's remaining balance. It is allowed on a voided invoice so the deposit can be recovered.
+export async function unapplyInvoiceDeposit(db: Kysely<unknown>, p: Principal, id: string, input: UnapplyDepositInput): Promise<InvoiceView> {
+  return db.transaction().execute(async trx => {
+    const invoice = await invoiceLocation(trx, p, id, true);
+    await access(trx, p, 'invoices.write', invoice.location_id);
+    const application = (await sql<{ id: string; deposit_id: string; amount: string }>`SELECT id, deposit_id, amount::text AS amount
+      FROM invoice_deposit_applications WHERE organization_id=${p.orgId} AND invoice_id=${id} AND id=${input.application_id}`.execute(trx)).rows[0];
+    if (!application) throw new PlatformError('Deposit application not found', 404);
+    const deposit = (await sql<{ id: string }>`SELECT id FROM invoice_deposits
+      WHERE organization_id=${p.orgId} AND location_id=${invoice.location_id} AND id=${application.deposit_id} FOR UPDATE`.execute(trx)).rows[0];
+    if (!deposit) throw new PlatformError('Deposit not found', 404);
+    const unapplied = (await sql<{ total: string }>`SELECT COALESCE(sum(amount), 0)::text AS total
+      FROM invoice_deposit_unapplications WHERE organization_id=${p.orgId} AND application_id=${application.id}`.execute(trx)).rows[0];
+    const remainingApplied = parseCents(application.amount) - parseCents(unapplied?.total ?? '0');
+    if (parseCents(input.amount) > remainingApplied) {
+      throw new PlatformError('Unapply amount exceeds the applied amount on this invoice', 409);
+    }
+    const row = (await sql<{ id: string }>`INSERT INTO invoice_deposit_unapplications(organization_id, location_id, application_id, deposit_id, invoice_id, amount, reason, unapplied_by)
+      VALUES (${p.orgId}, ${invoice.location_id}, ${application.id}, ${application.deposit_id}, ${id}, ${input.amount}::numeric, ${input.reason ?? null},
+        ${p.kind === 'session' ? p.userId : null}) RETURNING id`.execute(trx)).rows[0];
+    if (!row) throw new Error('Deposit unapplication failed');
+    await auditAuth(trx, p, 'invoice.deposit.unapply', 'invoice_deposit_unapplication', row.id, invoice.location_id,
+      { invoice_id: id, deposit_id: application.deposit_id, application_id: application.id, amount: input.amount, reason: input.reason ?? null });
+    return invoiceView(trx, p.orgId, id);
   });
 }
 

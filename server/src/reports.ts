@@ -34,8 +34,9 @@ async function access(db: Kysely<unknown>, p: Principal | null, location: string
 
 // P&L definitions (per location, inside the date range, from stored rows only; dates use the database session time zone):
 // Revenue = POS sales total minus POS refunds, minus net POS sales tax (sales tax minus refund tax)
-//           + invoice payments and applied deposits received in the range, minus each paid invoice's tax share (paid x (total - tax) / total).
-//           Voided invoices are excluded. Unapplied deposits are not revenue.
+//           + invoice payments and applied deposits received in the range, minus deposit unapplications in the range,
+//           minus each paid invoice's tax share (paid x (total - tax) / total).
+//           Voided invoices are excluded. Unapplied deposits and refunds of unapplied deposits are not revenue.
 // COGS    = POS sold line unit_cost x quantity (sale date), minus the same cost for lines restocked on refund,
 //           plus invoice line unit_cost x quantity for non-voided invoices that have a payment in the range.
 //           A defective return keeps its cost in COGS.
@@ -64,13 +65,17 @@ export async function pnlReport(db: Kysely<unknown>, p: Principal | null, q: Per
          WHERE rl.organization_id=${org} AND rl.location_id=${loc} AND rl.disposition='restock'
            AND r.created_at::date BETWEEN ${from}::date AND ${to}::date)::text AS restocked_cost`.execute(db)).rows[0] ?? {};
 
-  // Invoice revenue and cost: payments and applied deposits in range. Invoice cost counts once per non-voided invoice paid in range.
+  // Invoice revenue and cost: payments and applied deposits, minus deposit unapplications, in range.
+  // Invoice cost counts once per non-voided invoice with a positive paid amount in range.
   const invoice = (await sql<Row>`WITH payments AS (
       SELECT p.invoice_id, p.amount FROM invoice_payments p
         WHERE p.organization_id=${org} AND p.location_id=${loc} AND p.created_at::date BETWEEN ${from}::date AND ${to}::date
       UNION ALL
       SELECT a.invoice_id, a.amount FROM invoice_deposit_applications a
-        WHERE a.organization_id=${org} AND a.location_id=${loc} AND a.created_at::date BETWEEN ${from}::date AND ${to}::date),
+        WHERE a.organization_id=${org} AND a.location_id=${loc} AND a.created_at::date BETWEEN ${from}::date AND ${to}::date
+      UNION ALL
+      SELECT u.invoice_id, -u.amount FROM invoice_deposit_unapplications u
+        WHERE u.organization_id=${org} AND u.location_id=${loc} AND u.created_at::date BETWEEN ${from}::date AND ${to}::date),
     paid AS (SELECT invoice_id, sum(amount) AS paid_in_range FROM payments GROUP BY invoice_id),
     active AS (SELECT i.id, i.total, i.tax_total FROM invoices i
         WHERE i.organization_id=${org} AND i.location_id=${loc} AND NOT EXISTS (SELECT 1 FROM invoice_voids v WHERE v.invoice_id=i.id))
@@ -78,7 +83,7 @@ export async function pnlReport(db: Kysely<unknown>, p: Principal | null, q: Per
       COALESCE(sum(paid.paid_in_range),0)::text AS payments_received,
       COALESCE(sum(paid.paid_in_range * CASE WHEN active.total=0 THEN 0 ELSE (active.total - active.tax_total)/active.total END),0)::text AS invoice_revenue_ex_tax,
       (SELECT COALESCE(sum(l.quantity*COALESCE(l.unit_cost,0)),0) FROM invoice_lines l
-        WHERE l.organization_id=${org} AND l.invoice_id IN (SELECT active.id FROM paid JOIN active ON active.id=paid.invoice_id))::text AS invoice_cost
+        WHERE l.organization_id=${org} AND l.invoice_id IN (SELECT active.id FROM paid JOIN active ON active.id=paid.invoice_id WHERE paid.paid_in_range > 0))::text AS invoice_cost
     FROM paid JOIN active ON active.id=paid.invoice_id`.execute(db)).rows[0] ?? {};
 
   const expenses = (await sql<Row>`SELECT e.category, sum(e.amount)::text AS amount, count(*)::int AS count
@@ -104,7 +109,7 @@ export async function pnlReport(db: Kysely<unknown>, p: Principal | null, q: Per
     },
     expenses_by_category: expenses,
     notes: [
-      'Revenue is POS sales minus POS refunds minus net POS tax (sales tax less refund tax), plus invoice payments and applied deposits with the tax share removed. Unapplied deposits and refunds of unapplied deposits are excluded.',
+      'Revenue is POS sales minus POS refunds minus net POS tax (sales tax less refund tax), plus invoice payments and applied deposits, minus deposit unapplications, with the tax share removed. Unapplied deposits and refunds of unapplied deposits are excluded.',
       'COGS counts POS sale cost, minus cost of items restocked on refund, plus invoice line cost for invoices paid in the range.',
       'Voided expenses are excluded.',
     ],

@@ -5,8 +5,8 @@ import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import { productTypes, taxLevels } from './tax.js';
 import {
-  createInvoiceInput, createPaymentInput, voidInvoiceInput, createDepositInput, applyDepositInput, refundDepositInput,
-  listInvoices, createInvoice, getInvoice, addInvoicePayment, voidInvoice, listInvoiceDeposits, createInvoiceDeposit, applyInvoiceDeposit, refundInvoiceDeposit,
+  createInvoiceInput, createPaymentInput, voidInvoiceInput, createDepositInput, applyDepositInput, refundDepositInput, unapplyDepositInput,
+  listInvoices, createInvoice, getInvoice, addInvoicePayment, voidInvoice, listInvoiceDeposits, createInvoiceDeposit, applyInvoiceDeposit, refundInvoiceDeposit, unapplyInvoiceDeposit,
 } from './invoices.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -49,6 +49,9 @@ const depositBody = obj({
   reference: { type: ['string', 'null'], maxLength: 4000 },
 }, ['location_id', 'amount', 'method']);
 const depositApplicationBody = obj({ deposit_id: id, amount: positiveMoneySchema }, ['deposit_id', 'amount']);
+const depositUnapplicationBody = obj({
+  application_id: id, amount: positiveMoneySchema, reason: { type: ['string', 'null'], maxLength: 4000 },
+}, ['application_id', 'amount']);
 const refundBody = obj({
   amount: positiveMoneySchema, method: { type: 'string', enum: [...paymentMethods] },
   reference: { type: ['string', 'null'], maxLength: 4000 },
@@ -75,13 +78,13 @@ const refundResponse = obj({
 }, ['id', 'organization_id', 'location_id', 'deposit_id', 'amount', 'method', 'reference', 'refunded_by', 'created_at'], true);
 const depositResponse = obj({
   id, organization_id: id, location_id: id, customer_id: nullableId, amount: numericString, method: str, reference: nullableString,
-  applied: numericString, refunded: numericString, remaining: numericString, refunds: arrayOf(refundResponse),
+  applied: numericString, unapplied: numericString, refunded: numericString, remaining: numericString, refunds: arrayOf(refundResponse),
   created_by: nullableId, created_at: timestamp,
-}, ['id', 'organization_id', 'location_id', 'customer_id', 'amount', 'method', 'reference', 'applied', 'refunded', 'remaining', 'refunds', 'created_by', 'created_at'], true);
+}, ['id', 'organization_id', 'location_id', 'customer_id', 'amount', 'method', 'reference', 'applied', 'unapplied', 'refunded', 'remaining', 'refunds', 'created_by', 'created_at'], true);
 const depositApplicationResponse = obj({
-  id, organization_id: id, location_id: id, deposit_id: id, invoice_id: id, amount: numericString, method: str, reference: nullableString,
-  deposit_created_at: timestamp, applied_by: nullableId, created_at: timestamp,
-}, ['id', 'organization_id', 'location_id', 'deposit_id', 'invoice_id', 'amount', 'method', 'reference', 'deposit_created_at', 'applied_by', 'created_at'], true);
+  id, organization_id: id, location_id: id, deposit_id: id, invoice_id: id, amount: numericString, unapplied: numericString,
+  method: str, reference: nullableString, deposit_created_at: timestamp, applied_by: nullableId, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'deposit_id', 'invoice_id', 'amount', 'unapplied', 'method', 'reference', 'deposit_created_at', 'applied_by', 'created_at'], true);
 const invoiceResponse = obj({
   id, organization_id: id, location_id: id, customer_id: nullableId, number: str, customer_name: str, customer_tax_exempt: { type: 'boolean' },
   location_name: str, location_jurisdiction: { type: 'object', additionalProperties: true }, subtotal: numericString, tax_total: numericString,
@@ -114,6 +117,8 @@ export async function registerInvoiceRoutes(app: FastifyInstance, db: Kysely<unk
     addInvoicePayment(db, actorOf(request), parsedId(request), createPaymentInput.parse(request.body)));
   app.post('/api/v1/invoices/:id/deposits', { schema: { summary: 'Apply a customer deposit to an invoice balance', params, body: depositApplicationBody, response: result(invoiceResponse) } }, async request =>
     applyInvoiceDeposit(db, actorOf(request), parsedId(request), applyDepositInput.parse(request.body)));
+  app.post('/api/v1/invoices/:id/deposits/unapply', { schema: { summary: 'Unapply part or all of a deposit applied to an invoice', params, body: depositUnapplicationBody, response: result(invoiceResponse) } }, async request =>
+    unapplyInvoiceDeposit(db, actorOf(request), parsedId(request), unapplyDepositInput.parse(request.body)));
   app.get('/api/v1/invoice-deposits', { schema: { summary: 'List customer deposits at a location with applied and remaining amounts', querystring: locationQuery, response: result(arrayOf(depositResponse)) } }, async request =>
     listInvoiceDeposits(db, actorOf(request), locationInput.parse(request.query).location_id));
   app.post('/api/v1/invoice-deposits', { schema: { summary: 'Record a customer or walk-in deposit held for future invoices', body: depositBody, response: result(depositResponse, 201) } }, async (request, reply) =>

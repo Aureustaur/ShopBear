@@ -406,5 +406,134 @@ describe('invoice deposits', () => {
       WHERE action='invoice.deposit.apply' AND entity_id IN (SELECT id FROM invoice_deposit_applications WHERE invoice_id=${autoInvoice.id})`.execute(database)).rows;
     expect(autoAudit.length).toBeGreaterThan(0);
     expect(autoAudit.every(row => row.automatic === 'true')).toBe(true);
+
+    // Unapplying part or all of an applied deposit returns money to the deposit balance.
+    const unapplyCustomerRes = await inject({ method: 'POST', url: '/api/v1/customers', payload: { location_id: branch, type: 'business', display_name: 'Unapply Customer' } });
+    expect(unapplyCustomerRes.statusCode).toBe(201);
+    const unapplyCustomerId: string = unapplyCustomerRes.json().id;
+    const unapplyDepositRes = await counterInject({ method: 'POST', url: '/api/v1/invoice-deposits',
+      payload: { location_id: branch, customer_id: unapplyCustomerId, amount: '100.00', method: 'cash', reference: 'UNAPPLY-DEP' } });
+    expect(unapplyDepositRes.statusCode).toBe(201);
+    const unapplyDepositId: string = unapplyDepositRes.json().id;
+    const unapplyInvoiceRes = await counterInject({ method: 'POST', url: '/api/v1/invoices',
+      payload: { location_id: branch, customer_id: unapplyCustomerId, lines: [{ description: 'Unapply repair', product_type: 'service', quantity: '1', unit_price: '100.00' }] } });
+    expect(unapplyInvoiceRes.statusCode).toBe(201);
+    const unapplyInvoice = unapplyInvoiceRes.json();
+    expect(unapplyInvoice).toMatchObject({ total: '100.00', balance_due: '0.00' });
+    expect(unapplyInvoice.deposits).toHaveLength(1);
+    expect(unapplyInvoice.deposits[0]).toMatchObject({ deposit_id: unapplyDepositId, amount: '100.00', unapplied: '0.00' });
+    const unapplyInvoiceId: string = unapplyInvoice.id;
+    const unapplyApplicationId: string = unapplyInvoice.deposits[0].id;
+    const unapplyUrl = `/api/v1/invoices/${unapplyInvoiceId}/deposits/unapply`;
+    type DepositRow = { id: string; amount: string; applied: string; unapplied: string; refunded: string; remaining: string };
+    const depositRow = async (id: string) => ((await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).json() as DepositRow[])
+      .find(row => row.id === id) as DepositRow;
+
+    // RBAC and validation.
+    expect((await server.inject({ method: 'POST', url: unapplyUrl, headers: { origin: 'http://localhost:80' }, payload: { application_id: unapplyApplicationId, amount: '10.00' } })).statusCode).toBe(401);
+    expect((await techInject({ method: 'POST', url: unapplyUrl, payload: { application_id: unapplyApplicationId, amount: '10.00' } })).statusCode).toBe(403);
+    expect((await otherCounterInject({ method: 'POST', url: unapplyUrl, payload: { application_id: unapplyApplicationId, amount: '10.00' } })).statusCode).toBe(403);
+    expect((await counterInject({ method: 'POST', url: unapplyUrl, payload: { application_id: unapplyApplicationId, amount: '0.00' } })).statusCode).toBe(400);
+    expect((await counterInject({ method: 'POST', url: unapplyUrl, payload: { application_id: unapplyApplicationId, amount: '-5.00' } })).statusCode).toBe(400);
+    expect((await counterInject({ method: 'POST', url: unapplyUrl, payload: { application_id: 'not-a-uuid', amount: '5.00' } })).statusCode).toBe(400);
+    expect((await counterInject({ method: 'POST', url: `/api/v1/invoices/${otherInvoiceId}/deposits/unapply`, payload: { application_id: unapplyApplicationId, amount: '5.00' } })).statusCode).toBe(404);
+    expect((await counterInject({ method: 'POST', url: '/api/v1/invoices/00000000-0000-4000-8000-000000000000/deposits/unapply', payload: { application_id: unapplyApplicationId, amount: '5.00' } })).statusCode).toBe(404);
+    const overUnapply = await counterInject({ method: 'POST', url: unapplyUrl, payload: { application_id: unapplyApplicationId, amount: '100.01' } });
+    expect(overUnapply.statusCode).toBe(409);
+    expect(overUnapply.json().error).toContain('applied');
+
+    // Partial unapply raises the balance due and frees deposit money.
+    const partialUnapplyRes = await counterInject({ method: 'POST', url: unapplyUrl, payload: { application_id: unapplyApplicationId, amount: '40.00', reason: 'Price change' } });
+    expect(partialUnapplyRes.statusCode).toBe(200);
+    const partialUnapply = partialUnapplyRes.json();
+    expect(partialUnapply).toMatchObject({ balance_due: '40.00' });
+    expect(partialUnapply.deposits[0]).toMatchObject({ deposit_id: unapplyDepositId, amount: '100.00', unapplied: '40.00' });
+    expect(await depositRow(unapplyDepositId)).toMatchObject({ amount: '100.00', applied: '60.00', unapplied: '40.00', refunded: '0.00', remaining: '40.00' });
+    const listedUnapplyInvoice = (await techInject({ method: 'GET', url: `/api/v1/invoices?location_id=${branch}` })).json()
+      .find((row: { id: string }) => row.id === unapplyInvoiceId);
+    expect(listedUnapplyInvoice).toMatchObject({ paid: '60.00', balance_due: '40.00' });
+    const overRemainingUnapply = await counterInject({ method: 'POST', url: unapplyUrl, payload: { application_id: unapplyApplicationId, amount: '60.01' } });
+    expect(overRemainingUnapply.statusCode).toBe(409);
+
+    // Full unapply returns the deposit to its full balance, and the freed money can be refunded.
+    const fullUnapplyRes = await counterInject({ method: 'POST', url: unapplyUrl, payload: { application_id: unapplyApplicationId, amount: '60.00' } });
+    expect(fullUnapplyRes.statusCode).toBe(200);
+    expect(fullUnapplyRes.json()).toMatchObject({ balance_due: '100.00' });
+    expect(fullUnapplyRes.json().deposits[0]).toMatchObject({ amount: '100.00', unapplied: '100.00' });
+    expect(await depositRow(unapplyDepositId)).toMatchObject({ applied: '0.00', unapplied: '100.00', refunded: '0.00', remaining: '100.00' });
+    expect((await counterInject({ method: 'POST', url: `/api/v1/invoice-deposits/${unapplyDepositId}/refunds`, payload: { amount: '30.00', method: 'cash', reference: 'UNAPPLY-REF' } })).statusCode).toBe(201);
+    expect((await counterInject({ method: 'POST', url: unapplyUrl, payload: { application_id: unapplyApplicationId, amount: '0.01' } })).statusCode).toBe(409);
+
+    // Apply and unapply again, then refund the rest of the free balance.
+    const manualApplyRes = await counterInject({ method: 'POST', url: `/api/v1/invoices/${unapplyInvoiceId}/deposits`, payload: { deposit_id: unapplyDepositId, amount: '50.00' } });
+    expect(manualApplyRes.statusCode).toBe(200);
+    expect(manualApplyRes.json()).toMatchObject({ balance_due: '50.00' });
+    const manualApplication = manualApplyRes.json().deposits.find((row: { amount: string }) => row.amount === '50.00');
+    expect(manualApplication).toMatchObject({ deposit_id: unapplyDepositId, amount: '50.00', unapplied: '0.00' });
+    const secondUnapplyRes = await counterInject({ method: 'POST', url: unapplyUrl, payload: { application_id: manualApplication.id, amount: '20.00' } });
+    expect(secondUnapplyRes.statusCode).toBe(200);
+    expect(secondUnapplyRes.json()).toMatchObject({ balance_due: '70.00' });
+    expect(await depositRow(unapplyDepositId)).toMatchObject({ applied: '30.00', unapplied: '120.00', refunded: '30.00', remaining: '40.00' });
+    expect((await counterInject({ method: 'POST', url: `/api/v1/invoice-deposits/${unapplyDepositId}/refunds`, payload: { amount: '40.00', method: 'card' } })).statusCode).toBe(201);
+    expect(await depositRow(unapplyDepositId)).toMatchObject({ applied: '30.00', unapplied: '120.00', refunded: '70.00', remaining: '0.00' });
+
+    // Invoice documents show the net applied deposit and the restored balance.
+    const unapplyPrint = await techInject({ method: 'GET', url: `/api/v1/invoices/${unapplyInvoiceId}/print` });
+    expect(unapplyPrint.statusCode).toBe(200);
+    expect(unapplyPrint.body).toContain('Deposits');
+    expect(unapplyPrint.body).toContain('30.00');
+    expect(unapplyPrint.body).toContain('70.00');
+    const unapplyPdf = await techInject({ method: 'GET', url: `/api/v1/invoices/${unapplyInvoiceId}/pdf` });
+    expect(unapplyPdf.statusCode).toBe(200);
+    const unapplyPdfText = unapplyPdf.rawPayload.toString('latin1');
+    expect(unapplyPdfText).toContain('Deposits');
+    expect(unapplyPdfText).toContain('30.00');
+    expect(unapplyPdfText).toContain('70.00');
+
+    // Concurrent unapplications cannot exceed the applied amount.
+    const concurrentApplyDepositRes = await counterInject({ method: 'POST', url: '/api/v1/invoice-deposits',
+      payload: { location_id: branch, customer_id: unapplyCustomerId, amount: '40.00', method: 'cash', reference: 'UNAPPLY-CONCURRENT' } });
+    expect(concurrentApplyDepositRes.statusCode).toBe(201);
+    const concurrentApplyDepositId: string = concurrentApplyDepositRes.json().id;
+    const concurrentInvoiceRes = await counterInject({ method: 'POST', url: '/api/v1/invoices',
+      payload: { location_id: branch, customer_id: unapplyCustomerId, lines: [{ description: 'Concurrent unapply repair', product_type: 'service', quantity: '1', unit_price: '40.00' }] } });
+    expect(concurrentInvoiceRes.statusCode).toBe(201);
+    const concurrentInvoiceId: string = concurrentInvoiceRes.json().id;
+    const concurrentApplicationId: string = concurrentInvoiceRes.json().deposits[0].id;
+    const concurrentUnapplies = await Promise.all([0, 1].map(() => counterInject({
+      method: 'POST', url: `/api/v1/invoices/${concurrentInvoiceId}/deposits/unapply`, payload: { application_id: concurrentApplicationId, amount: '30.00' },
+    })));
+    expect(concurrentUnapplies.map(response => response.statusCode).sort()).toEqual([200, 409]);
+    expect(await depositRow(concurrentApplyDepositId)).toMatchObject({ applied: '10.00', unapplied: '30.00', remaining: '30.00' });
+
+    // A voided invoice still allows unapplying so the deposit returns to the customer balance.
+    const voidUnapplyInvoiceRes = await counterInject({ method: 'POST', url: '/api/v1/invoices',
+      payload: { location_id: branch, customer_id: unapplyCustomerId, lines: [{ description: 'Voided unapply repair', product_type: 'service', quantity: '1', unit_price: '10.00' }] } });
+    expect(voidUnapplyInvoiceRes.statusCode).toBe(201);
+    const voidUnapplyInvoice = voidUnapplyInvoiceRes.json();
+    expect(voidUnapplyInvoice).toMatchObject({ balance_due: '0.00' });
+    expect(voidUnapplyInvoice.deposits[0]).toMatchObject({ deposit_id: concurrentApplyDepositId, amount: '10.00', unapplied: '0.00' });
+    expect((await counterInject({ method: 'POST', url: `/api/v1/invoices/${voidUnapplyInvoice.id}/void`, payload: { reason: 'Cancelled' } })).statusCode).toBe(200);
+    const voidUnapplyRes = await counterInject({ method: 'POST', url: `/api/v1/invoices/${voidUnapplyInvoice.id}/deposits/unapply`, payload: { application_id: voidUnapplyInvoice.deposits[0].id, amount: '10.00' } });
+    expect(voidUnapplyRes.statusCode).toBe(200);
+    expect(voidUnapplyRes.json()).toMatchObject({ balance_due: '10.00' });
+    expect(await depositRow(concurrentApplyDepositId)).toMatchObject({ applied: '10.00', unapplied: '40.00', remaining: '30.00' });
+
+    // Unapplications are immutable and audited.
+    const unapplicationRow = (await sql<{ id: string }>`SELECT id FROM invoice_deposit_unapplications WHERE application_id=${unapplyApplicationId} LIMIT 1`.execute(database)).rows[0];
+    expect(unapplicationRow).toBeDefined();
+    await expect(sql`UPDATE invoice_deposit_unapplications SET amount=1 WHERE id=${unapplicationRow?.id ?? ''}`.execute(database)).rejects.toThrow(/immutable/);
+    await expect(sql`DELETE FROM invoice_deposit_unapplications WHERE id=${unapplicationRow?.id ?? ''}`.execute(database)).rejects.toThrow(/immutable/);
+    const unapplyAudit = (await sql<{ action: string }>`SELECT action FROM audit_logs WHERE action='invoice.deposit.unapply'`.execute(database)).rows;
+    expect(unapplyAudit.length).toBeGreaterThan(0);
+
+    // P&L removes unapplied deposit money from invoice receipts. Voided invoices stay excluded.
+    // 330.00 before unapply + 30.00 net on the first invoice + 10.00 net on the concurrent invoice = 370.00.
+    const pnlAfterUnapply = await inject({ method: 'GET', url: `/api/v1/reports/pnl?location_id=${branch}&from=2000-01-01&to=2100-01-01` });
+    expect(pnlAfterUnapply.statusCode).toBe(200);
+    expect(pnlAfterUnapply.json()).toMatchObject({
+      revenue: '370.00', cogs: '0.00', expenses: '0.00', net: '370.00',
+      detail: { invoice_payments_received: '370.00', invoice_revenue_ex_tax: '370.00' },
+    });
   }, 60_000);
 });

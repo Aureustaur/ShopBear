@@ -109,6 +109,11 @@ function sumMoney(values: unknown[]): string {
   return (cents / 100).toFixed(2);
 }
 
+function netDepositAmount(row: Row): string {
+  const cents = Math.round(Number(oneLine(row.amount) || '0') * 100) - Math.round(Number(oneLine(row.unapplied) || '0') * 100);
+  return (cents / 100).toFixed(2);
+}
+
 function percent(rate: unknown): string {
   const number = Number(oneLine(rate));
   if (!Number.isFinite(number)) return oneLine(rate);
@@ -145,7 +150,7 @@ export function invoicePdf(invoice: InvoiceView, branding: Row, location: Row): 
     created_at: dateOnly(row.created_at), method: oneLine(row.method), reference: oneLine(row.reference), amount: oneLine(row.amount),
   }));
   const deposits = (invoice.deposits ?? []).map(row => ({
-    created_at: dateOnly(row.deposit_created_at ?? row.created_at), method: oneLine(row.method), reference: oneLine(row.reference), amount: oneLine(row.amount),
+    created_at: dateOnly(row.deposit_created_at ?? row.created_at), method: oneLine(row.method), reference: oneLine(row.reference), amount: netDepositAmount(row),
   }));
   const voided = invoice.voided && typeof invoice.voided === 'object' ? invoice.voided : null;
 

@@ -21,10 +21,11 @@ import * as invoiceDelivery from '../../db/migrations/0018_invoice_delivery.js';
 import * as expenseReceipts from '../../db/migrations/0019_expense_receipts.js';
 import * as invoiceDeposits from '../../db/migrations/0020_invoice_deposits.js';
 import * as invoiceDepositRefunds from '../../db/migrations/0021_invoice_deposit_refunds.js';
+import * as invoiceDepositUnapplications from '../../db/migrations/0022_invoice_deposit_unapplications.js';
 
 const provider: MigrationProvider = {
   async getMigrations() {
-    return { '0001_extensions': extensions, '0002_platform_branding': platformBranding, '0003_auth_rbac': authRbac, '0004_pin_failure_window': pinFailureWindow, '0005_crm': crm, '0006_inventory': inventory, '0007_work_orders': workOrders, '0008_procurement': procurement, '0009_otc_pos': otcPos, '0010_tax_invoices': taxInvoices, '0011_timeclock': timeclock, '0012_expenses_reports': expensesReports, '0013_online_orders': onlineOrders, '0014_backups': backups, '0015_pos_sales_tax': posSalesTax, '0016_pos_store_credit_drawer': posStoreCreditDrawer, '0017_pos_printer': posPrinter, '0018_invoice_delivery': invoiceDelivery, '0019_expense_receipts': expenseReceipts, '0020_invoice_deposits': invoiceDeposits, '0021_invoice_deposit_refunds': invoiceDepositRefunds };
+    return { '0001_extensions': extensions, '0002_platform_branding': platformBranding, '0003_auth_rbac': authRbac, '0004_pin_failure_window': pinFailureWindow, '0005_crm': crm, '0006_inventory': inventory, '0007_work_orders': workOrders, '0008_procurement': procurement, '0009_otc_pos': otcPos, '0010_tax_invoices': taxInvoices, '0011_timeclock': timeclock, '0012_expenses_reports': expensesReports, '0013_online_orders': onlineOrders, '0014_backups': backups, '0015_pos_sales_tax': posSalesTax, '0016_pos_store_credit_drawer': posStoreCreditDrawer, '0017_pos_printer': posPrinter, '0018_invoice_delivery': invoiceDelivery, '0019_expense_receipts': expenseReceipts, '0020_invoice_deposits': invoiceDeposits, '0021_invoice_deposit_refunds': invoiceDepositRefunds, '0022_invoice_deposit_unapplications': invoiceDepositUnapplications };
   },
 };
 

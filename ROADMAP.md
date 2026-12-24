@@ -33,3 +33,5 @@ Baseline: **`v0.1.0`** (aligned with [SPEC.md](SPEC.md)).
   - Built: signed inbound order intake (HMAC-SHA256 webhook, idempotent on event id and external order id), a fulfillment queue with status history (new, picking, packed, shipped, cancelled), and stock deduction at ship in the same transaction (bulk stock from bins in bin code order, serialized units oldest first).
   - Not built yet: connectors to a specific store platform, outbound sync, reservation of stock at order intake, restock on cancel or return, retry queue for outbound calls, and shipping labels.
 - [ ] Automated local `pg_dump` backups, encrypted offsite sync, and admin console
+  - Built: scheduled and manual local `pg_dump` backups, daily/weekly/monthly local retention, AES-256-CBC encrypted offsite upload (`rclone copyto`) with a retry queue, and a SuperAdmin-only admin console with system status, backup history, settings, run now, and retry sync.
+  - Not built yet: media and receipt file backups, a first-run setup wizard, multiple offsite targets, restore from the UI, restore verification, and failure alerts.

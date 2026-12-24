@@ -1,13 +1,15 @@
 import { buildApp } from './app.js';
 import { loadConfig } from './config.js';
 import { createDatabase } from './database.js';
+import { startBackupScheduler } from './backups.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
   const db = createDatabase(config.DATABASE_URL);
   try {
     const app = await buildApp(db);
-    app.addHook('onClose', async () => { await db.destroy(); });
+    const stopScheduler = startBackupScheduler(db);
+    app.addHook('onClose', async () => { stopScheduler(); await db.destroy(); });
     await app.listen({ host: config.HOST, port: config.PORT });
 
     const shutdown = async () => {

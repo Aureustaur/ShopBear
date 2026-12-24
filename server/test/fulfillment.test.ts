@@ -43,7 +43,7 @@ describe('commerce webhook and fulfillment queue', () => {
       if (app) await app.close();
       if (db) {
         try {
-          for (let i = 0; i < 13; i++) await migrate(db, 'down');
+          for (let i = 0; i < 14; i++) await migrate(db, 'down');
         } finally { await db.destroy(); }
       }
     } finally {

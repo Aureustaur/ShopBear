@@ -8,4 +8,5 @@ SHA256SUMS*.txt
 !.env.example
 .freebuff/
 coverage/
+backups/
 !AGENTS.md

@@ -231,6 +231,37 @@ npm run migrate:down --workspace server
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>
 
+## Backups and Restore
+
+The Admin page (SuperAdmin only) shows database health, backup history, and backup settings. It also runs a backup on demand. The API server runs local `pg_dump` backups on the schedule in backup settings and rotates them by day, week, and month. If offsite upload is enabled, each backup is encrypted with AES-256-CBC and uploaded with `rclone copyto`. Failed uploads retry with backoff up to five attempts.
+
+Environment variables for the API server:
+
+* `BACKUP_DIR` — local folder for backups. Default `backups` under the server working folder.
+* `PG_DUMP_BIN` — path or name of `pg_dump`. Default `pg_dump`.
+* `BACKUP_ENCRYPTION_KEY` — passphrase for the encrypted offsite copy. Required for offsite upload.
+* `BACKUP_OFFSITE_BIN` — upload tool. Default `rclone`.
+* `BACKUP_OFFSITE_TARGET` — remote path for the encrypted file, for example `b2:shopbear-backups`. Required for offsite upload.
+* `OPENSSL_BIN` — path or name of `openssl`. Default `openssl`.
+
+`pg_dump`, `openssl`, and `rclone` must be installed on the API server host.
+
+Restore from a local backup (Fish shell):
+
+```fish
+set -gx DATABASE_URL "postgresql://shopbear:$postgres_password@127.0.0.1:55432/shopbear"
+pg_restore --clean --if-exists --no-owner --dbname $DATABASE_URL backups/shopbear-YYYYMMDDTHHMMSSZ.dump
+```
+
+Decrypt and restore an encrypted offsite copy:
+
+```fish
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:BACKUP_ENCRYPTION_KEY -in shopbear-YYYYMMDDTHHMMSSZ.dump.enc -out shopbear-YYYYMMDDTHHMMSSZ.dump
+pg_restore --clean --if-exists --no-owner --dbname $DATABASE_URL shopbear-YYYYMMDDTHHMMSSZ.dump
+```
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
 ## Roadmap
 
 See [ROADMAP.md](ROADMAP.md) for the full phased plan derived from [SPEC.md](SPEC.md) and [CHANGELOG.md](CHANGELOG.md) for completed slices.
@@ -240,7 +271,7 @@ See [ROADMAP.md](ROADMAP.md) for the full phased plan derived from [SPEC.md](SPE
 | **Phase 1 Core** | Multi-location platform, branding/themes, auth/RBAC/PINs, CRM & assets, inventory & barcodes | In progress (`v0.1.0`) |
 | **Phase 1 Finish** | Work orders, job lifecycle, quotes, and estimates | Work orders, quotes, and sales tasks complete |
 | **Phase 2** | Procurement & receiving complete; OTC POS core complete (store credit, drawer kick, and thermal printing pending); tax engine and immutable invoice snapshots complete (PDF/email delivery and POS tax pending); time clock and job timers complete (live sync, scheduling, and payroll processing pending) | In progress |
-| **Phase 3** | Expense ledger, P&L, tax liability and inventory valuation reports complete (receipt uploads, recurring expenses, and CSV export pending); sales tasks; e-commerce inbound order webhook and fulfillment queue with stock deduction at ship (store connectors, outbound sync, retry queue, and shipping labels pending), automated backups & admin console | In progress |
+| **Phase 3** | Expense ledger, P&L, tax liability and inventory valuation reports complete (receipt uploads, recurring expenses, and CSV export pending); sales tasks; e-commerce inbound order webhook and fulfillment queue with stock deduction at ship (store connectors, outbound sync, retry queue, and shipping labels pending); automated backups and admin console (media backups, setup wizard, restore from the UI, and failure alerts pending) | In progress |
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>
 

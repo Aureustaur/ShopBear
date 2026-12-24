@@ -9,7 +9,7 @@ export type Role = 'SuperAdmin' | 'Manager' | 'Tech' | 'Counter';
 export type Principal = { kind: 'session' | 'api_key'; id: string; userId: string; orgId: string; locationId: string | null; authMethod: string; scopes: string[] };
 export type Identity = { user: { id: string; display_name: string; email: string | null }; active_location_id: string | null; permissions: string[]; roles: string[]; auth_method: string };
 export const roles: Role[] = ['SuperAdmin', 'Manager', 'Tech', 'Counter'];
-const adminPermissions = new Set(['locations.write', 'settings.branding.write', 'users.manage', 'api_keys.manage']);
+const adminPermissions = new Set(['locations.write', 'settings.branding.write', 'users.manage', 'api_keys.manage', 'backups.read', 'backups.manage']);
 export function secret(): string {
   const value = process.env.AUTH_SECRET;
   if (!value || Buffer.byteLength(value) < 32) throw new Error('AUTH_SECRET must be at least 32 bytes');

@@ -215,6 +215,82 @@ export async function taxFilingPacket(db: Kysely<unknown>, p: Principal | null, 
   return { html: taxFilingHtml(packet, branding, location), filename: `tax-filing-${q.from}-${q.to}.html`, csp: taxFilingCsp };
 }
 
+// Cash flow definitions (per location, inside the date range, from stored rows only; dates use the database session time zone):
+// Inflows  = POS cash and card sale tenders + invoice payments by method + customer deposits received by method.
+// Outflows = POS cash and card refund tenders + unapplied deposit refunds by method + non-voided expenses (method other).
+// Net      = Inflows - Outflows. Store credit issue and redemption are excluded because they do not move cash.
+const cashFlowMethodOrder = ['cash', 'card', 'check', 'bank_transfer', 'other'];
+const cashFlowInflowOrder = ['pos_sales', 'invoice_payments', 'deposits_received'];
+const cashFlowOutflowOrder = ['pos_refunds', 'deposit_refunds', 'expenses'];
+
+function cashFlowRows(rows: Row[], direction: 'in' | 'out'): { rows: Row[]; totalCents: number } {
+  const order = direction === 'in' ? cashFlowInflowOrder : cashFlowOutflowOrder;
+  const merged = new Map<string, { category: string; method: string; cents: number; count: number }>();
+  for (const row of rows) {
+    if (String(row.direction) !== direction) continue;
+    const category = String(row.category);
+    const method = String(row.method);
+    const key = `${category}|${method}`;
+    const item = merged.get(key) ?? { category, method, cents: 0, count: 0 };
+    item.cents += Math.round(Number(row.amount ?? 0) * 100);
+    item.count += Number(row.count ?? 0);
+    merged.set(key, item);
+  }
+  const sorted = [...merged.values()].sort((a, b) =>
+    order.indexOf(a.category) - order.indexOf(b.category)
+    || cashFlowMethodOrder.indexOf(a.method) - cashFlowMethodOrder.indexOf(b.method)
+    || a.method.localeCompare(b.method));
+  const totalCents = sorted.reduce((sum, item) => sum + item.cents, 0);
+  return {
+    rows: sorted.map(item => ({ category: item.category, method: item.method, amount: (item.cents / 100).toFixed(2), count: item.count })),
+    totalCents,
+  };
+}
+
+export async function cashFlowReport(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<Row> {
+  const actor = await access(db, p, q.location_id);
+  const from = q.from ?? DEFAULT_FROM;
+  const to = q.to ?? DEFAULT_TO;
+  const org = actor.orgId;
+  const loc = q.location_id;
+  const movements = (await sql<Row>`WITH movements AS (
+      SELECT CASE WHEN p.sale_id IS NOT NULL THEN 'in' ELSE 'out' END AS direction,
+        CASE WHEN p.sale_id IS NOT NULL THEN 'pos_sales' ELSE 'pos_refunds' END AS category,
+        p.tender_type AS method, p.amount AS amount, 1 AS count
+      FROM pos_payments p
+      WHERE p.organization_id=${org} AND p.location_id=${loc} AND p.tender_type IN ('cash','card')
+        AND p.created_at::date BETWEEN ${from}::date AND ${to}::date
+      UNION ALL
+      SELECT 'in', 'invoice_payments', method, amount, 1 FROM invoice_payments
+      WHERE organization_id=${org} AND location_id=${loc} AND created_at::date BETWEEN ${from}::date AND ${to}::date
+      UNION ALL
+      SELECT 'in', 'deposits_received', method, amount, 1 FROM invoice_deposits
+      WHERE organization_id=${org} AND location_id=${loc} AND created_at::date BETWEEN ${from}::date AND ${to}::date
+      UNION ALL
+      SELECT 'out', 'deposit_refunds', method, amount, 1 FROM invoice_deposit_refunds
+      WHERE organization_id=${org} AND location_id=${loc} AND created_at::date BETWEEN ${from}::date AND ${to}::date
+      UNION ALL
+      SELECT 'out', 'expenses', 'other', e.amount, 1 FROM expenses e LEFT JOIN expense_voids ev ON ev.expense_id=e.id
+      WHERE e.organization_id=${org} AND e.location_id=${loc} AND ev.id IS NULL
+        AND e.expense_date BETWEEN ${from}::date AND ${to}::date)
+    SELECT direction, category, method, sum(amount)::text AS amount, count(*)::int AS count
+    FROM movements GROUP BY direction, category, method`.execute(db)).rows;
+  const inflows = cashFlowRows(movements, 'in');
+  const outflows = cashFlowRows(movements, 'out');
+  const money = (cents: number): string => (cents / 100).toFixed(2);
+  return {
+    location_id: loc, from: q.from ?? null, to: q.to ?? null,
+    inflows: inflows.rows, outflows: outflows.rows,
+    inflow_total: money(inflows.totalCents), outflow_total: money(outflows.totalCents),
+    net_cash_flow: money(inflows.totalCents - outflows.totalCents),
+    notes: [
+      'Inflows are POS cash and card sale tenders, invoice payments by method, and customer deposits received by method. Outflows are POS cash and card refund tenders, unapplied deposit refunds by method, and non-voided expenses.',
+      'Store credit issued and redeemed is excluded because it does not move cash. Voided expenses are excluded. Expenses have no stored payment method and show under other.',
+      'POS and invoice rows use the database date of the transaction; expenses use the expense date. Taxes remitted and vendor bills paid are not tracked.',
+    ],
+  };
+}
+
 // CSV export helper: quotes commas, quotes, and newlines, and blocks spreadsheet formulas in text cells.
 export function csvCell(value: unknown): string {
   let text = value === null || value === undefined ? '' : String(value);
@@ -254,6 +330,25 @@ export async function taxLiabilityCsv(db: Kysely<unknown>, p: Principal | null, 
     taxableBaseCents += Math.round(Number(row.taxable_base ?? 0) * 100);
   }
   lines.push(['TOTAL', '', '', (taxableBaseCents / 100).toFixed(2), report.total_tax_collected ?? '0.00', '', '', '', '', '', ''].map(csvCell).join(','));
+  return `${lines.join('\n')}\n`;
+}
+
+export async function cashFlowCsv(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<string> {
+  const report = await cashFlowReport(db, p, q);
+  const lines = ['section,category,method,amount,count'];
+  const add = (section: string, category: unknown, method: unknown, amount: unknown, count: unknown = '') => {
+    lines.push([section, category, method, amount, count].map(csvCell).join(','));
+  };
+  add('report', 'location_id', '', report.location_id);
+  add('report', 'from', '', report.from ?? '');
+  add('report', 'to', '', report.to ?? '');
+  const inflows = Array.isArray(report.inflows) ? report.inflows as Row[] : [];
+  const outflows = Array.isArray(report.outflows) ? report.outflows as Row[] : [];
+  for (const row of inflows) add('inflow', row.category, row.method, row.amount, row.count);
+  for (const row of outflows) add('outflow', row.category, row.method, row.amount, row.count);
+  add('summary', 'inflow_total', '', report.inflow_total);
+  add('summary', 'outflow_total', '', report.outflow_total);
+  add('summary', 'net_cash_flow', '', report.net_cash_flow);
   return `${lines.join('\n')}\n`;
 }
 
@@ -406,6 +501,45 @@ export async function taxFilingsPdf(db: Kysely<unknown>, p: Principal | null, q:
   return {
     pdf: reportPdf({ title: 'Sales Tax Filing Forms', subtitle: `Filing period ${q.from} to ${q.to}`, sections }, branding, location),
     filename: `tax-filing-${q.from}-${q.to}.pdf`,
+  };
+}
+
+const cashFlowLabels: Record<string, string> = {
+  pos_sales: 'POS sales', invoice_payments: 'Invoice payments', deposits_received: 'Customer deposits received',
+  pos_refunds: 'POS refunds', deposit_refunds: 'Deposit refunds', expenses: 'Expenses',
+};
+
+export async function cashFlowPdf(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await cashFlowReport(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const inflows = Array.isArray(report.inflows) ? report.inflows as Row[] : [];
+  const outflows = Array.isArray(report.outflows) ? report.outflows as Row[] : [];
+  const notes = Array.isArray(report.notes) ? report.notes.map(note => ({ kind: 'note' as const, text: String(note) })) : [];
+  const cashColumns = [{ label: 'Category', width: 250 }, { label: 'Method', width: 100 },
+    { label: 'Amount', width: 110, align: 'right' as const }, { label: 'Count', width: 72, align: 'right' as const }];
+  const cashRows = (rows: Row[]): string[][] => rows.map(row => [oneLineValue(cashFlowLabels[String(row.category)] ?? row.category),
+    oneLineValue(row.method), oneLineValue(row.amount), oneLineValue(row.count)]);
+  const sections: PdfSection[] = [
+    { kind: 'heading', text: 'Summary' },
+    { kind: 'summary', rows: [
+      { label: 'Cash inflows', value: oneLineValue(report.inflow_total) },
+      { label: 'Cash outflows', value: oneLineValue(report.outflow_total) },
+      { label: 'Net cash flow', value: oneLineValue(report.net_cash_flow), strong: true },
+    ] },
+    { kind: 'heading', text: 'Inflows' },
+    ...(inflows.length === 0 ? [{ kind: 'note' as const, text: 'No cash inflows in this period.' }]
+      : [{ kind: 'table' as const, table: { columns: cashColumns, rows: cashRows(inflows) } }]),
+    { kind: 'heading', text: 'Outflows' },
+    ...(outflows.length === 0 ? [{ kind: 'note' as const, text: 'No cash outflows in this period.' }]
+      : [{ kind: 'table' as const, table: { columns: cashColumns, rows: cashRows(outflows) } }]),
+    ...notes,
+  ];
+  const fromTag = q.from ?? 'all';
+  const toTag = q.to ?? 'all';
+  return {
+    pdf: reportPdf({ title: 'Cash Flow', subtitle: `Period ${rangeLabel(q.from, q.to, 'All dates')}`, sections }, branding, location),
+    filename: `cash-flow-${fromTag}-${toTag}.pdf`,
   };
 }
 

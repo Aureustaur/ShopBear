@@ -142,6 +142,27 @@ describe('expenses and financial reports integration', () => {
     expect(pnl.json()).toMatchObject({ revenue: '120.00', cogs: '45.00', expenses: '30.00', net: '45.00' });
     expect(pnl.json().expenses_by_category).toEqual([{ category: 'utilities', amount: '30.00', count: 1 }]);
 
+    // Cash flow for the same dataset: POS cash sale 40.00 and refund 20.00, invoice cash payment 100.00, utilities expense 30.00.
+    const cashFlow = await managerInject({ method: 'GET', url: `/api/v1/reports/cash-flow?location_id=${location}&from=2000-01-01&to=2100-01-01` });
+    expect(cashFlow.statusCode).toBe(200);
+    expect(cashFlow.json()).toMatchObject({ inflow_total: '140.00', outflow_total: '50.00', net_cash_flow: '90.00' });
+    expect(cashFlow.json().inflows).toEqual([
+      { category: 'pos_sales', method: 'cash', amount: '40.00', count: 1 },
+      { category: 'invoice_payments', method: 'cash', amount: '100.00', count: 1 },
+    ]);
+    expect(cashFlow.json().outflows).toEqual([
+      { category: 'pos_refunds', method: 'cash', amount: '20.00', count: 1 },
+      { category: 'expenses', method: 'other', amount: '30.00', count: 1 },
+    ]);
+    const cashFlowCsvRes = await managerInject({ method: 'GET', url: `/api/v1/reports/cash-flow.csv?location_id=${location}&from=2000-01-01&to=2100-01-01` });
+    expect(cashFlowCsvRes.statusCode).toBe(200);
+    expect(cashFlowCsvRes.headers['content-type']).toContain('text/csv');
+    expect(cashFlowCsvRes.body).toContain('inflow,pos_sales,cash,40.00,1');
+    expect(cashFlowCsvRes.body).toContain('outflow,expenses,other,30.00,1');
+    expect(cashFlowCsvRes.body).toContain('summary,net_cash_flow,,90.00,');
+    expect((await counterInject({ method: 'GET', url: `/api/v1/reports/cash-flow?location_id=${location}` })).statusCode).toBe(403);
+    expect((await techInject({ method: 'GET', url: `/api/v1/reports/cash-flow.pdf?location_id=${location}` })).statusCode).toBe(403);
+
     // Tax liability: no invoice tax rules exist in this test, so no jurisdiction rows.
     const tax = await managerInject({ method: 'GET', url: `/api/v1/reports/tax-liability?location_id=${location}&from=2000-01-01&to=2100-01-01` });
     expect(tax.statusCode).toBe(200);
@@ -178,6 +199,17 @@ describe('expenses and financial reports integration', () => {
     expect(pnlPdfText).toContain('45.00');
     expect(pnlPdfText).toContain('utilities');
     expect(pnlPdfText).toContain('Page 1 of 1');
+
+    const cashFlowPdfRes = await managerInject({ method: 'GET', url: `/api/v1/reports/cash-flow.pdf?location_id=${location}&from=2000-01-01&to=2100-01-01` });
+    expect(cashFlowPdfRes.statusCode).toBe(200);
+    expect(cashFlowPdfRes.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect(cashFlowPdfRes.headers['content-disposition']).toBe('attachment; filename="cash-flow-2000-01-01-2100-01-01.pdf"');
+    const cashFlowPdfText = cashFlowPdfRes.rawPayload.toString('latin1');
+    expect(cashFlowPdfText).toContain('CASH FLOW');
+    expect(cashFlowPdfText).toContain('Net cash flow');
+    expect(cashFlowPdfText).toContain('90.00');
+    expect(cashFlowPdfText).toContain('POS sales');
+    expect(cashFlowPdfText).toContain('Harbor Repair');
 
     const taxPdfRes = await managerInject({ method: 'GET', url: `/api/v1/reports/tax-liability.pdf?location_id=${location}&from=2000-01-01&to=2100-01-01` });
     expect(taxPdfRes.statusCode).toBe(200);

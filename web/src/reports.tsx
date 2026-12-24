@@ -16,6 +16,10 @@ type TaxRow = {
   invoice_taxable_base: string; invoice_tax_collected: string; pos_taxable_base: string; pos_tax_collected: string; pos_sale_count: number;
 };
 type TaxReport = { rows: TaxRow[]; total_tax_collected: string; note: string };
+type CashFlowRow = { category: string; method: string; amount: string; count: number };
+type CashFlow = {
+  inflows: CashFlowRow[]; outflows: CashFlowRow[]; inflow_total: string; outflow_total: string; net_cash_flow: string; notes: string[];
+};
 type FilingForms = {
   location_name: string; from: string; to: string; form_count: number;
   forms: TaxRow[]; total_tax_collected: string; note: string;
@@ -100,6 +104,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [draft, setDraft] = useState({ expense_date: today(), vendor_id: '', category: 'other', description: '', amount: '', tax_amount: '' });
   const [pnl, setPnl] = useState<Pnl | null>(null);
   const [tax, setTax] = useState<TaxReport | null>(null);
+  const [cashFlow, setCashFlow] = useState<CashFlow | null>(null);
   const [filings, setFilings] = useState<FilingForms | null>(null);
   const [valuation, setValuation] = useState<Valuation | null>(null);
   const [asOf, setAsOf] = useState(today());
@@ -219,12 +224,13 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   async function loadReports() {
     if (!locationId) return;
     await run(async () => {
-      const [p, t, f] = await Promise.all([
+      const [p, t, f, c] = await Promise.all([
         request<Pnl>(`/api/v1/reports/pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<TaxReport>(`/api/v1/reports/tax-liability?location_id=${locationId}&from=${from}&to=${to}`),
         request<FilingForms>(`/api/v1/reports/tax-filings?location_id=${locationId}&from=${from}&to=${to}`),
+        request<CashFlow>(`/api/v1/reports/cash-flow?location_id=${locationId}&from=${from}&to=${to}`),
       ]);
-      setPnl(p); setTax(t); setFilings(f);
+      setPnl(p); setTax(t); setFilings(f); setCashFlow(c);
       setValuation(await request<Valuation>(`/api/v1/reports/inventory-valuation?location_id=${locationId}&as_of=${asOf}`));
     });
   }
@@ -324,9 +330,11 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
         <div className="toolbar">
           <button type="button" onClick={() => void loadReports()} disabled={busy}>Run P&amp;L and tax report</button>
           {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download P&amp;L CSV</a>}
+          {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-filings/print?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`} target="_blank" rel="noopener noreferrer">Open tax filing forms</a>}
           {locationId && <a href={`/api/v1/reports/pnl.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download P&amp;L PDF</a>}
+          {locationId && <a href={`/api/v1/reports/cash-flow.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow PDF</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax PDF</a>}
           {locationId && <a href={`/api/v1/reports/inventory-valuation.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download valuation PDF</a>}
           {locationId && <a href={`/api/v1/reports/tax-filings.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax forms PDF</a>}
@@ -340,6 +348,24 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <dt>Net</dt><dd>{pnl.net}</dd>
           </dl>
           <p>{pnl.notes.join(' ')}</p>
+        </section>}
+        {cashFlow && <section aria-label="Cash flow">
+          <h3>Cash flow</h3>
+          <dl>
+            <dt>Cash inflows</dt><dd>{cashFlow.inflow_total}</dd>
+            <dt>Cash outflows</dt><dd>{cashFlow.outflow_total}</dd>
+            <dt>Net cash flow</dt><dd>{cashFlow.net_cash_flow}</dd>
+          </dl>
+          {[['Inflows', cashFlow.inflows], ['Outflows', cashFlow.outflows]].map(([label, rows]) => <Fragment key={String(label)}>
+            <h4>{String(label)}</h4>
+            {(rows as CashFlowRow[]).length === 0 ? <p>None in this period.</p> : <table>
+              <thead><tr><th>Category</th><th>Method</th><th>Amount</th><th>Count</th></tr></thead>
+              <tbody>{(rows as CashFlowRow[]).map(row => <tr key={`${row.category}-${row.method}`}>
+                <td>{row.category}</td><td>{row.method}</td><td>{row.amount}</td><td>{row.count}</td>
+              </tr>)}</tbody>
+            </table>}
+          </Fragment>)}
+          <p>{cashFlow.notes.join(' ')}</p>
         </section>}
         {tax && <section aria-label="Tax liability">
           <h3>Tax liability by jurisdiction</h3>

@@ -3,7 +3,7 @@ import type { Kysely } from 'kysely';
 import { principal } from './auth-routes.js';
 import { PlatformError } from './platform.js';
 import {
-  filingQuery, inventoryValuation, inventoryValuationPdf, pnlCsv, pnlPdf, pnlReport, periodQuery,
+  cashFlowCsv, cashFlowPdf, cashFlowReport, filingQuery, inventoryValuation, inventoryValuationPdf, pnlCsv, pnlPdf, pnlReport, periodQuery,
   taxFilingForms, taxFilingPacket, taxFilingsPdf, taxLiabilityCsv, taxLiabilityPdf, taxLiabilityReport, valuationQuery,
 } from './reports.js';
 
@@ -42,6 +42,13 @@ const filingFormsResponse = obj({
   location_id: id, location_name: str, from: str, to: str, generated_at: timestamp, form_count: { type: 'integer' },
   forms: arrayOf(filingFormResponse), total_tax_collected: numericString, note: str,
 }, ['location_id', 'location_name', 'from', 'to', 'generated_at', 'form_count', 'forms', 'total_tax_collected', 'note'], true);
+const cashFlowRow = obj({ category: str, method: str, amount: numericString, count: { type: 'integer' } }, ['category', 'method', 'amount', 'count']);
+const cashFlowResponse = obj({
+  location_id: id, from: { type: ['string', 'null'] }, to: { type: ['string', 'null'] },
+  inflows: arrayOf(cashFlowRow), outflows: arrayOf(cashFlowRow),
+  inflow_total: numericString, outflow_total: numericString, net_cash_flow: numericString,
+  notes: arrayOf(str),
+}, ['location_id', 'from', 'to', 'inflows', 'outflows', 'inflow_total', 'outflow_total', 'net_cash_flow', 'notes'], true);
 const valuationResponse = obj({
   location_id: id, as_of: dateString,
   rows: { type: 'array', items: obj({ product_id: id, sku: str, name: str, bulk_quantity: numericString, average_cost: numericString, serialized_units: { type: 'integer' }, value: numericString }, [], true) },
@@ -76,6 +83,14 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
       .header('Cache-Control', 'private, no-store')
       .send(html);
   });
+  app.get('/api/v1/reports/cash-flow', { schema: { summary: 'Cash inflows and outflows by source and method for a location and date range', querystring: periodQuerySchema, response: result(cashFlowResponse) } }, async request =>
+    cashFlowReport(db, actorOf(request), periodQuery.parse(request.query)));
+  app.get('/api/v1/reports/cash-flow.csv', {
+    schema: { summary: 'Download the cash flow report as CSV', querystring: periodQuerySchema, response: { 200: { type: 'string', description: 'Cash flow CSV export with columns section, category, method, amount, count' }, ...errors } },
+  }, async (request, reply) => {
+    const csv = await cashFlowCsv(db, actorOf(request), periodQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="cash-flow.csv"').send(csv);
+  });
   app.get('/api/v1/reports/pnl.csv', {
     schema: { summary: 'Download the profit and loss summary as CSV', querystring: periodQuerySchema, response: { 200: { type: 'string', description: 'P&L CSV export with columns section, key, value, count' }, ...errors } },
   }, async (request, reply) => {
@@ -102,6 +117,12 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     schema: { summary: 'Download the profit and loss summary as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
   }, async (request, reply) => {
     const { pdf, filename } = await pnlPdf(db, actorOf(request), periodQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
+  app.get('/api/v1/reports/cash-flow.pdf', {
+    schema: { summary: 'Download the cash flow report as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await cashFlowPdf(db, actorOf(request), periodQuery.parse(request.query));
     return sendPdf(reply, pdf, filename);
   });
   app.get('/api/v1/reports/tax-liability.pdf', {

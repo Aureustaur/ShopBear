@@ -8,7 +8,7 @@ import { createDatabase } from '../src/database.js';
 import { migrate } from '../src/migrations.js';
 import { seed } from '../src/seed.js';
 import { createFirstAdmin } from '../src/first-admin.js';
-import { advanceDueDate } from '../src/expenses.js';
+import { advanceDueDate, postAllDueRecurringExpenses } from '../src/expenses.js';
 
 // A new database on the dedicated test server keeps this file independent of other workers.
 const testUrl = process.env.TEST_DATABASE_URL;
@@ -224,5 +224,33 @@ describe('recurring expenses', () => {
     const postingId: string = firstRun.json().postings[0].id;
     await expect(sql`UPDATE recurring_expense_postings SET due_date=due_date WHERE id=${postingId}`.execute(database)).rejects.toThrow(/immutable/);
     await expect(sql`DELETE FROM recurring_expense_postings WHERE id=${postingId}`.execute(database)).rejects.toThrow(/immutable/);
+
+    // Automatic posting covers every active location without a user session and marks audit rows as system jobs.
+    const branchSchedule = await branchCounterInject({ method: 'POST', url: '/api/v1/recurring-expenses', payload: {
+      location_id: branch, category: 'rent', description: 'Branch rent', amount: '10.00', frequency: 'monthly', next_due_date: '2026-06-30',
+    } });
+    expect(branchSchedule.statusCode).toBe(201);
+    const automaticRun = await postAllDueRecurringExpenses(database, '2026-12-31');
+    expect(automaticRun).toEqual({ as_of: '2026-12-31', posted_count: 9, location_count: 2 });
+    const repeatAutomatic = await postAllDueRecurringExpenses(database, '2026-12-31');
+    expect(repeatAutomatic).toEqual({ as_of: '2026-12-31', posted_count: 0, location_count: 0 });
+    const branchExpenses = (await sql<{ n: number; total: string; undated: number }>`SELECT count(*)::int AS n, sum(amount)::text AS total,
+        count(*) FILTER (WHERE created_by IS NULL)::int AS undated FROM expenses WHERE location_id=${branch}`.execute(database)).rows[0];
+    expect(branchExpenses).toEqual({ n: 7, total: '70.00', undated: 7 });
+    const branchScheduleRow = (await sql<{ next_due_date: string }>`SELECT next_due_date::text AS next_due_date FROM recurring_expenses
+      WHERE location_id=${branch}`.execute(database)).rows[0];
+    expect(branchScheduleRow?.next_due_date).toBe('2027-01-30');
+    const weeklyRow = (await sql<{ next_due_date: string }>`SELECT next_due_date::text AS next_due_date FROM recurring_expenses WHERE id=${weeklyId}`.execute(database)).rows[0];
+    expect(weeklyRow?.next_due_date).toBe('2027-01-05');
+    const systemAudits = (await sql<{ n: number; automatic: number }>`SELECT count(*)::int AS n,
+        count(*) FILTER (WHERE (after->>'automatic')::boolean)::int AS automatic FROM audit_logs
+      WHERE action='expense.recurring.post' AND actor_type='system'`.execute(database)).rows[0];
+    expect(systemAudits).toEqual({ n: 9, automatic: 9 });
+    const userPostedAudits = (await sql<{ n: number }>`SELECT count(*)::int AS n FROM audit_logs
+      WHERE action='expense.recurring.post' AND actor_type='user'`.execute(database)).rows[0]?.n;
+    expect(userPostedAudits).toBe(12);
+    const branchPnl = await inject({ method: 'GET', url: `/api/v1/reports/pnl?location_id=${branch}&from=2000-01-01&to=2100-01-01` });
+    expect(branchPnl.statusCode).toBe(200);
+    expect(branchPnl.json().expenses).toBe('70.00');
   }, 60_000);
 });

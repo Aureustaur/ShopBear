@@ -3,6 +3,7 @@ import { loadConfig } from './config.js';
 import { createDatabase } from './database.js';
 import { startBackupScheduler } from './backups.js';
 import { startInvoiceEmailScheduler } from './invoice-delivery.js';
+import { startRecurringExpenseScheduler } from './expenses.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -11,7 +12,8 @@ async function main(): Promise<void> {
     const app = await buildApp(db);
     const stopScheduler = startBackupScheduler(db);
     const stopEmailScheduler = startInvoiceEmailScheduler(db);
-    app.addHook('onClose', async () => { stopScheduler(); stopEmailScheduler(); await db.destroy(); });
+    const stopRecurringScheduler = startRecurringExpenseScheduler(db);
+    app.addHook('onClose', async () => { stopScheduler(); stopEmailScheduler(); stopRecurringScheduler(); await db.destroy(); });
     await app.listen({ host: config.HOST, port: config.PORT });
 
     const shutdown = async () => {

@@ -287,48 +287,98 @@ export async function updateRecurringExpense(db: Kysely<unknown>, p: Principal |
   });
 }
 
-// Posts one expense row for each unposted due date of each active schedule, up to as_of (UTC date by default).
+type DueSchedule = {
+  id: string; vendor_id: string | null; category: string; description: string; amount: string; tax_amount: string;
+  frequency: RecurringFrequency; next_due_date: string; anchor_day: number;
+};
+
+// Posts one expense row for each unposted due date of each active schedule at one location, up to asOf.
 // Posting rows keep each schedule period from being posted twice, and next_due_date moves past the last posted date.
+// A null actor marks an automatic system job.
+async function postDueForLocation(trx: Transaction<unknown>, org: string, location: string, asOf: string, actor: Principal | null): Promise<Row[]> {
+  const actorId = actor?.kind === 'session' ? actor.userId : null;
+  const due = (await sql<DueSchedule>`SELECT id, vendor_id, category, description, amount::text AS amount, tax_amount::text AS tax_amount,
+      frequency, next_due_date::text AS next_due_date, anchor_day
+    FROM recurring_expenses WHERE organization_id=${org} AND location_id=${location}
+      AND is_active AND next_due_date <= ${asOf}::date
+    ORDER BY next_due_date, id FOR UPDATE`.execute(trx)).rows;
+  const postings: Row[] = [];
+  for (const schedule of due) {
+    let dueDate = schedule.next_due_date;
+    let guard = 0;
+    while (dueDate <= asOf) {
+      guard += 1;
+      if (guard > 1000) throw new PlatformError('Recurring expense is too far behind; set its next due date', 409);
+      const posted = (await sql<{ id: string }>`SELECT id FROM recurring_expense_postings
+        WHERE organization_id=${org} AND schedule_id=${schedule.id} AND due_date=${dueDate}::date`.execute(trx)).rows[0];
+      if (!posted) {
+        const expense = (await sql<Row>`INSERT INTO expenses(organization_id,location_id,expense_date,vendor_id,category,description,amount,tax_amount,created_by)
+          VALUES (${org},${location},${dueDate}::date,${schedule.vendor_id},${schedule.category},${schedule.description},
+            ${schedule.amount}::numeric,${schedule.tax_amount}::numeric,${actorId})
+          RETURNING id, organization_id, location_id, expense_date::text AS expense_date, vendor_id, category, description,
+            amount::text AS amount, tax_amount::text AS tax_amount, created_by, created_at`.execute(trx)).rows[0];
+        if (!expense || typeof expense.id !== 'string') throw new Error('Recurring expense posting failed');
+        const posting = (await sql<Row>`INSERT INTO recurring_expense_postings(organization_id,location_id,schedule_id,expense_id,due_date,created_by)
+          VALUES (${org},${location},${schedule.id},${expense.id},${dueDate}::date,${actorId})
+          RETURNING id, organization_id, location_id, schedule_id, expense_id, due_date::text AS due_date, created_by, created_at`.execute(trx)).rows[0];
+        if (!posting) throw new Error('Recurring expense posting failed');
+        await auditAuth(trx, actor, 'expense.recurring.post', 'expense', expense.id, location, {
+          schedule_id: schedule.id, due_date: dueDate, posting_id: posting.id, automatic: actor === null, expense,
+        });
+        postings.push(posting);
+      }
+      dueDate = advanceDueDate(dueDate, schedule.frequency, schedule.anchor_day);
+    }
+    await sql`UPDATE recurring_expenses SET next_due_date=${dueDate}::date, updated_at=now()
+      WHERE organization_id=${org} AND id=${schedule.id}`.execute(trx);
+  }
+  return postings;
+}
+
+// Manual posting from the API, with an expenses.write check on the caller.
 export async function postDueRecurringExpenses(db: Kysely<unknown>, p: Principal | null, input: z.infer<typeof postRecurringInput>): Promise<Row> {
   if (!p) throw new PlatformError('Sign in required', 401);
   const actor = p;
   const asOf = input.as_of ?? new Date().toISOString().slice(0, 10);
-  const actorId = actor.kind === 'session' ? actor.userId : null;
   return db.transaction().execute(async trx => {
     await access(trx, actor, 'expenses.write', input.location_id);
-    const due = (await sql<{ id: string; vendor_id: string | null; category: string; description: string; amount: string; tax_amount: string; frequency: RecurringFrequency; next_due_date: string; anchor_day: number }>`SELECT id, vendor_id, category, description, amount::text AS amount, tax_amount::text AS tax_amount,
-        frequency, next_due_date::text AS next_due_date, anchor_day
-      FROM recurring_expenses WHERE organization_id=${actor.orgId} AND location_id=${input.location_id}
-        AND is_active AND next_due_date <= ${asOf}::date
-      ORDER BY next_due_date, id FOR UPDATE`.execute(trx)).rows;
-    const postings: Row[] = [];
-    for (const schedule of due) {
-      let dueDate = schedule.next_due_date;
-      let guard = 0;
-      while (dueDate <= asOf) {
-        guard += 1;
-        if (guard > 1000) throw new PlatformError('Recurring expense is too far behind; set its next due date', 409);
-        const posted = (await sql<{ id: string }>`SELECT id FROM recurring_expense_postings
-          WHERE organization_id=${actor.orgId} AND schedule_id=${schedule.id} AND due_date=${dueDate}::date`.execute(trx)).rows[0];
-        if (!posted) {
-          const expense = (await sql<Row>`INSERT INTO expenses(organization_id,location_id,expense_date,vendor_id,category,description,amount,tax_amount,created_by)
-            VALUES (${actor.orgId},${input.location_id},${dueDate}::date,${schedule.vendor_id},${schedule.category},${schedule.description},
-              ${schedule.amount}::numeric,${schedule.tax_amount}::numeric,${actorId})
-            RETURNING id, organization_id, location_id, expense_date::text AS expense_date, vendor_id, category, description,
-              amount::text AS amount, tax_amount::text AS tax_amount, created_by, created_at`.execute(trx)).rows[0];
-          if (!expense || typeof expense.id !== 'string') throw new Error('Recurring expense posting failed');
-          const posting = (await sql<Row>`INSERT INTO recurring_expense_postings(organization_id,location_id,schedule_id,expense_id,due_date,created_by)
-            VALUES (${actor.orgId},${input.location_id},${schedule.id},${expense.id},${dueDate}::date,${actorId})
-            RETURNING id, organization_id, location_id, schedule_id, expense_id, due_date::text AS due_date, created_by, created_at`.execute(trx)).rows[0];
-          if (!posting) throw new Error('Recurring expense posting failed');
-          await auditAuth(trx, actor, 'expense.recurring.post', 'expense', expense.id, input.location_id, { schedule_id: schedule.id, due_date: dueDate, posting_id: posting.id, expense });
-          postings.push(posting);
-        }
-        dueDate = advanceDueDate(dueDate, schedule.frequency, schedule.anchor_day);
-      }
-      await sql`UPDATE recurring_expenses SET next_due_date=${dueDate}::date, updated_at=now()
-        WHERE organization_id=${actor.orgId} AND id=${schedule.id}`.execute(trx);
-    }
+    const postings = await postDueForLocation(trx, actor.orgId, input.location_id, asOf, actor);
     return { as_of: asOf, posted_count: postings.length, postings, schedules: await recurringRows(trx, actor.orgId, input.location_id) };
   });
+}
+
+// Automatic posting for every active location, for the scheduler. Each location runs in its own transaction,
+// so one failed location does not block the others.
+export async function postAllDueRecurringExpenses(db: Kysely<unknown>, asOf = new Date().toISOString().slice(0, 10)): Promise<{ as_of: string; posted_count: number; location_count: number }> {
+  const dueLocations = (await sql<{ organization_id: string; location_id: string }>`SELECT DISTINCT r.organization_id, r.location_id
+    FROM recurring_expenses r JOIN locations l ON l.organization_id=r.organization_id AND l.id=r.location_id AND l.is_active AND l.archived_at IS NULL
+    WHERE r.is_active AND r.next_due_date <= ${asOf}::date
+    ORDER BY r.organization_id, r.location_id`.execute(db)).rows;
+  let postedCount = 0;
+  let locationCount = 0;
+  for (const item of dueLocations) {
+    try {
+      const count = await db.transaction().execute(async trx =>
+        (await postDueForLocation(trx, item.organization_id, item.location_id, asOf, null)).length);
+      postedCount += count;
+      locationCount += 1;
+    } catch (error) {
+      console.error('Recurring expense posting failed', item.location_id, error instanceof Error ? error.message : error);
+    }
+  }
+  return { as_of: asOf, posted_count: postedCount, location_count: locationCount };
+}
+
+// Checks for due schedules every minute while the server runs.
+export function startRecurringExpenseScheduler(db: Kysely<unknown>): () => void {
+  let busy = false;
+  const timer = setInterval(() => {
+    if (busy) return;
+    busy = true;
+    void postAllDueRecurringExpenses(db)
+      .catch((error: unknown) => { console.error('Recurring expense scheduler tick failed', error instanceof Error ? error.message : error); })
+      .finally(() => { busy = false; });
+  }, 60_000);
+  timer.unref();
+  return () => clearInterval(timer);
 }

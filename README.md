@@ -124,7 +124,7 @@ flowchart TD
 * `server/src/invoices.ts`, `invoices-routes.ts`, `invoice-pdf.ts`, `invoice-print.ts`, `invoice-delivery.ts` & `invoice-delivery-routes.ts` — Immutable invoices with frozen line and tax snapshots, payments, customer and walk-in deposits, unapplied deposit refunds with an append-only refund ledger, voids, balance due, white-label PDF export, print-ready HTML view, and queued SMTP email delivery with retries.
 * `server/src/backups.ts` & `backups-routes.ts` — Scheduled and manual local backups, retention, encrypted offsite upload with retries, and the admin console API.
 * `server/src/timeclock.ts` & `timeclock-routes.ts` — Shift clock with breaks and adjustments, payroll CSV export, job timers that add work-order labor lines, and tech efficiency summary.
-* `server/src/expenses.ts` & `expenses-routes.ts` — Append-only expense ledger with vendor, category, manager-only voids, photo/PDF receipt uploads, and recurring expense schedules that post due rows.
+* `server/src/expenses.ts` & `expenses-routes.ts` — Append-only expense ledger with vendor, category, manager-only voids, photo/PDF receipt uploads, and recurring expense schedules that post due rows automatically or on demand.
 * `server/src/reports.ts`, `reports-routes.ts`, & `tax-filing.ts` — Read-only P&L summary, tax liability by jurisdiction from invoice snapshots, sales tax filing worksheets with a print-ready HTML packet, inventory valuation at weighted average cost, and CSV export for P&L and tax liability.
 * `web/src/procurement.tsx` — Vendors, reorder queue, purchase order, and receiving workspace.
 * `web/src/pos.tsx` — POS register, sale, return, and Z-report screen.

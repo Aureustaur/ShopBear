@@ -12,6 +12,9 @@ type Timer = { id: string; work_order_id: string; work_order_number?: string; st
 type WorkOrder = { id: string; number: string; stage: string; customer_name: string };
 type Efficiency = { user_id: string; user_name: string; timer_minutes: number; timer_hours: string; timer_count: number; labor_line_count: number };
 type OvertimeRule = { location_id: string; weekly_threshold_minutes: number; updated_by: string | null; updated_at: string | null };
+type Schedule = { id: string; user_id: string; user_name: string; day_of_week: number; start_time: string; end_time: string; note: string | null };
+type User = { id: string; display_name: string; is_active?: boolean };
+const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
 const json = (method: string, body?: unknown): RequestInit => ({ method, ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
 const msg = (error: unknown) => error instanceof Error ? error.message : 'Request failed.';
@@ -38,6 +41,13 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
   const [adjustMinutes, setAdjustMinutes] = useState('');
   const [adjustReason, setAdjustReason] = useState('');
   const [overtimeHours, setOvertimeHours] = useState('40');
+  const [schedules, setSchedules] = useState<Schedule[]>([]);
+  const [users, setUsers] = useState<User[]>([]);
+  const [scheduleUserId, setScheduleUserId] = useState('');
+  const [scheduleDay, setScheduleDay] = useState('1');
+  const [scheduleStart, setScheduleStart] = useState('08:00');
+  const [scheduleEnd, setScheduleEnd] = useState('17:00');
+  const [scheduleNote, setScheduleNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -63,10 +73,18 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
       if (!signal?.aborted) setWorkOrders([]);
     }
     if (canManage) {
-      const summary = await request<Efficiency[]>(`/api/v1/timeclock/efficiency?${range}`, { signal });
+      const [summary, scheduleRows, userRows] = await Promise.all([
+        request<Efficiency[]>(`/api/v1/timeclock/efficiency?${range}`, { signal }),
+        request<Schedule[]>(`/api/v1/timeclock/schedules?${location}`, { signal }),
+        request<User[]>('/api/v1/users', { signal }),
+      ]);
       setEfficiency(summary);
+      setSchedules(scheduleRows);
+      setUsers(userRows);
     } else {
       setEfficiency([]);
+      setSchedules([]);
+      setUsers([]);
     }
   }
 
@@ -200,6 +218,41 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
       <h2>Payroll and adjustments</h2>
       <p><button type="button" disabled={busy || !locationId} onClick={() => void downloadCsv()}>Download payroll CSV</button></p>
       <p>The payroll CSV splits each user's minutes by Monday-to-Sunday week in the location timezone. Minutes above the weekly overtime threshold are overtime.</p>
+
+      <h3>Weekly schedules</h3>
+      <p>Schedules are a weekly plan only. They do not create shifts or change payroll until a user clocks in.</p>
+      <form onSubmit={(event) => { event.preventDefault(); if (!scheduleUserId) return; void run(async () => {
+        await request('/api/v1/timeclock/schedules', json('POST', {
+          location_id: locationId, user_id: scheduleUserId, day_of_week: Number(scheduleDay),
+          start_time: scheduleStart, end_time: scheduleEnd, ...(scheduleNote.trim() ? { note: scheduleNote } : {}),
+        }));
+        setScheduleNote('');
+      }, 'Schedule added.'); }}>
+        <label>User<select value={scheduleUserId} onChange={(e) => setScheduleUserId(e.target.value)} required>
+          <option value="" disabled>Choose a user</option>
+          {users.map(user => <option key={user.id} value={user.id}>{user.display_name}</option>)}
+        </select></label>
+        <label>Day<select value={scheduleDay} onChange={(e) => setScheduleDay(e.target.value)} required>
+          {weekdays.map((day, index) => <option key={day} value={String(index + 1)}>{day}</option>)}
+        </select></label>
+        <label>Start<input type="time" value={scheduleStart} onChange={(e) => setScheduleStart(e.target.value)} required /></label>
+        <label>End<input type="time" value={scheduleEnd} onChange={(e) => setScheduleEnd(e.target.value)} required /></label>
+        <label>Note<input value={scheduleNote} onChange={(e) => setScheduleNote(e.target.value)} /></label>
+        <button type="submit" disabled={busy || !locationId || !scheduleUserId || !scheduleStart || !scheduleEnd}>Add schedule</button>
+      </form>
+      {!schedules.length && <p>No weekly schedules for this location.</p>}
+      {!!schedules.length && <table><thead><tr><th>Day</th><th>User</th><th>Start</th><th>End</th><th>Note</th><th>Actions</th></tr></thead><tbody>
+        {schedules.map(schedule => <tr key={schedule.id}>
+          <td>{weekdays[schedule.day_of_week - 1] ?? schedule.day_of_week}</td>
+          <td>{schedule.user_name}</td>
+          <td>{schedule.start_time}</td>
+          <td>{schedule.end_time}</td>
+          <td>{schedule.note ?? '-'}</td>
+          <td><button type="button" className="secondary" disabled={busy} aria-label={`Remove schedule: ${schedule.user_name} ${weekdays[schedule.day_of_week - 1] ?? ''} ${schedule.start_time}`} onClick={() => void run(async () => {
+            await request(`/api/v1/timeclock/schedules/${encodeURIComponent(schedule.id)}`, json('DELETE'));
+          }, 'Schedule removed.')}>Remove</button></td>
+        </tr>)}
+      </tbody></table>}
 
       <h3>Weekly overtime</h3>
       <form onSubmit={(event) => { event.preventDefault(); const minutes = Math.round(Number(overtimeHours) * 60); if (!Number.isFinite(minutes)) return; void run(async () => {

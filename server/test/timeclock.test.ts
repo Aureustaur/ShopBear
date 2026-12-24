@@ -238,6 +238,40 @@ describe('time clock and job timers integration', () => {
       ['Time Tech', '2026-02-09T08:00:00.000Z', '2026-02-09T12:00:00.000Z', '2026-02-09', '0', '240', '0', '240', '240', '0'],
     ]);
 
+    // Weekly schedules: managers add and remove shifts; overlaps, bad days, and bad times are rejected.
+    expect((await techInject({ method: 'POST', url: '/api/v1/timeclock/schedules', payload: { location_id: location, user_id: counterUserId, day_of_week: 1, start_time: '08:00', end_time: '12:00' } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/timeclock/schedules', payload: { location_id: location, user_id: techUserId, day_of_week: 8, start_time: '08:00', end_time: '12:00' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/timeclock/schedules', payload: { location_id: location, user_id: techUserId, day_of_week: 1, start_time: '12:00', end_time: '08:00' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/timeclock/schedules', payload: { location_id: location, user_id: techUserId, day_of_week: 1, start_time: '8:00', end_time: '12:00' } })).statusCode).toBe(400);
+    // A user assigned to another location cannot be scheduled here.
+    const elsewhere = (await sql<{ id: string }>`INSERT INTO users(organization_id, display_name, email) VALUES (${orgId}, 'Elsewhere User', 'time-elsewhere@example.test') RETURNING id`.execute(db)).rows[0];
+    expect(elsewhere?.id).toBeTruthy();
+    await sql`INSERT INTO user_roles(user_id, role_code, location_id) VALUES (${String(elsewhere?.id)}, 'Tech', ${otherLocation.json().id})`.execute(db);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/timeclock/schedules', payload: { location_id: location, user_id: String(elsewhere?.id), day_of_week: 1, start_time: '08:00', end_time: '12:00' } })).statusCode).toBe(400);
+    const schedule = await managerInject({ method: 'POST', url: '/api/v1/timeclock/schedules', payload: { location_id: location, user_id: techUserId, day_of_week: 1, start_time: '08:00', end_time: '12:00', note: 'Morning bench' } });
+    expect(schedule.statusCode).toBe(201);
+    expect(schedule.json()).toMatchObject({ location_id: location, user_id: techUserId, user_name: 'Time Tech', day_of_week: 1, start_time: '08:00', end_time: '12:00', note: 'Morning bench' });
+    const scheduleId: string = schedule.json().id;
+    // Overlapping or identical times for the same user and day are rejected.
+    expect((await managerInject({ method: 'POST', url: '/api/v1/timeclock/schedules', payload: { location_id: location, user_id: techUserId, day_of_week: 1, start_time: '11:00', end_time: '13:00' } })).statusCode).toBe(409);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/timeclock/schedules', payload: { location_id: location, user_id: techUserId, day_of_week: 1, start_time: '08:00', end_time: '12:00' } })).statusCode).toBe(409);
+    // Back-to-back and other-day schedules are allowed.
+    expect((await managerInject({ method: 'POST', url: '/api/v1/timeclock/schedules', payload: { location_id: location, user_id: techUserId, day_of_week: 1, start_time: '12:00', end_time: '16:00' } })).statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/timeclock/schedules', payload: { location_id: location, user_id: techUserId, day_of_week: 2, start_time: '08:00', end_time: '12:00' } })).statusCode).toBe(201);
+    // Staff with timeclock.read can see the schedule in weekday and start-time order.
+    const scheduleList = await counterInject({ method: 'GET', url: `/api/v1/timeclock/schedules?location_id=${location}` });
+    expect(scheduleList.statusCode).toBe(200);
+    expect(scheduleList.json().map((row: { user_id: string; day_of_week: number; start_time: string }) => [row.user_id, row.day_of_week, row.start_time])).toEqual([
+      [techUserId, 1, '08:00'], [techUserId, 1, '12:00'], [techUserId, 2, '08:00'],
+    ]);
+    // Staff cannot delete schedules; managers can, once.
+    expect((await techInject({ method: 'DELETE', url: `/api/v1/timeclock/schedules/${scheduleId}` })).statusCode).toBe(403);
+    const removed = await managerInject({ method: 'DELETE', url: `/api/v1/timeclock/schedules/${scheduleId}` });
+    expect(removed.statusCode).toBe(200);
+    expect(removed.json()).toEqual({ ok: true });
+    expect((await managerInject({ method: 'DELETE', url: `/api/v1/timeclock/schedules/${scheduleId}` })).statusCode).toBe(404);
+    expect((await managerInject({ method: 'GET', url: `/api/v1/timeclock/schedules?location_id=${location}` })).json()).toHaveLength(2);
+
     // Job timers: start, duplicate rejection, wrong location, stop, rounding, and labor lines.
     const timer1 = await techInject({ method: 'POST', url: '/api/v1/timeclock/timers/start', payload: { work_order_id: workOrderId, note: 'First' } });
     expect(timer1.statusCode).toBe(201);
@@ -296,7 +330,7 @@ describe('time clock and job timers integration', () => {
 
     // Audit rows exist for time clock writes.
     const actions = (await sql<{ action: string }>`SELECT action FROM audit_logs`.execute(db)).rows.map(row => row.action);
-    for (const action of ['timeclock.shift.clock_in', 'timeclock.break.start', 'timeclock.break.end', 'timeclock.shift.clock_out', 'timeclock.shift.clock_out_other', 'timeclock.shift.adjust', 'timeclock.timer.start', 'timeclock.timer.stop', 'timeclock.overtime_rule.update']) {
+    for (const action of ['timeclock.shift.clock_in', 'timeclock.break.start', 'timeclock.break.end', 'timeclock.shift.clock_out', 'timeclock.shift.clock_out_other', 'timeclock.shift.adjust', 'timeclock.timer.start', 'timeclock.timer.stop', 'timeclock.overtime_rule.update', 'timeclock.schedule.create', 'timeclock.schedule.delete']) {
       expect(actions).toContain(action);
     }
   }, 30_000);

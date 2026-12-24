@@ -5,9 +5,10 @@ import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import {
   clockInInput, clockOutInput, shiftAdjustmentInput, timerStartInput, timerStopInput, shiftListQuery, reportQuery,
-  overtimeRuleQuery, overtimeRuleInput,
+  overtimeRuleQuery, overtimeRuleInput, scheduleInput,
   clockIn, clockOut, startBreak, endBreak, currentShift, listShifts, addShiftAdjustment, payrollCsv, efficiencySummary,
   startTimer, stopTimer, currentTimer, listTimers, getOvertimeRule, updateOvertimeRule,
+  listSchedules, createSchedule, deleteSchedule,
 } from './timeclock.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -68,6 +69,18 @@ const overtimeRuleQuerySchema = obj({ location_id: id }, ['location_id']);
 const overtimeRuleBody = obj({
   location_id: id, weekly_threshold_minutes: { type: 'integer', minimum: 0, maximum: 10080 },
 }, ['location_id', 'weekly_threshold_minutes']);
+const timePattern = '^([01]\\d|2[0-3]):[0-5]\\d$';
+const scheduleResponse = obj({
+  id, organization_id: id, location_id: id, user_id: id, user_name: str, day_of_week: { type: 'integer', minimum: 1, maximum: 7 },
+  start_time: { type: 'string', pattern: timePattern }, end_time: { type: 'string', pattern: timePattern }, note: nullableString,
+  created_at: timestamp, updated_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'user_id', 'user_name', 'day_of_week', 'start_time', 'end_time', 'note', 'created_at', 'updated_at'], true);
+const scheduleQuerySchema = obj({ location_id: id }, ['location_id']);
+const scheduleBody = obj({
+  location_id: id, user_id: id, day_of_week: { type: 'integer', minimum: 1, maximum: 7 },
+  start_time: { type: 'string', pattern: timePattern }, end_time: { type: 'string', pattern: timePattern }, note: nullableNote,
+}, ['location_id', 'user_id', 'day_of_week', 'start_time', 'end_time']);
+const okResponse = obj({ ok: { type: 'boolean' } }, ['ok']);
 const shiftListQuerySchema = obj({ location_id: id, from: dateString, to: dateString, user_id: id }, ['location_id']);
 const reportQuerySchema = obj({ location_id: id, from: dateString, to: dateString }, ['location_id']);
 const timerListQuerySchema = obj({ work_order_id: id }, ['work_order_id']);
@@ -104,6 +117,13 @@ export async function registerTimeclockRoutes(app: FastifyInstance, db: Kysely<u
   app.post('/api/v1/timeclock/shifts/:id/adjustments', { schema: { summary: 'Add an immutable minute adjustment to a closed shift', params, body: adjustmentBody, response: result(adjustmentResponse, 201) } }, async (request, reply) => {
     return reply.code(201).send(await addShiftAdjustment(db, actorOf(request), parsedId(request), shiftAdjustmentInput.parse(request.body)));
   });
+  app.get('/api/v1/timeclock/schedules', { schema: { summary: 'List weekly shift schedules for a location; ISO weekday 1 Monday to 7 Sunday', querystring: scheduleQuerySchema, response: result(arrayOf(scheduleResponse)) } }, async request =>
+    listSchedules(db, actorOf(request), z.object({ location_id: uuid }).strict().parse(request.query).location_id));
+  app.post('/api/v1/timeclock/schedules', { schema: { summary: 'Add a weekly shift schedule for an assigned user; overlaps are rejected', body: scheduleBody, response: result(scheduleResponse, 201) } }, async (request, reply) => {
+    return reply.code(201).send(await createSchedule(db, actorOf(request), scheduleInput.parse(request.body)));
+  });
+  app.delete('/api/v1/timeclock/schedules/:id', { schema: { summary: 'Delete a weekly shift schedule without changing shifts', params, response: result(okResponse) } }, async request =>
+    deleteSchedule(db, actorOf(request), parsedId(request)));
   app.get('/api/v1/timeclock/overtime-rule', {
     schema: { summary: 'Get the weekly overtime threshold for a location in minutes; defaults to 2400', querystring: overtimeRuleQuerySchema, response: result(overtimeRuleResponse) },
   }, async request => getOvertimeRule(db, actorOf(request), overtimeRuleQuery.parse(request.query).location_id));

@@ -32,6 +32,13 @@ export const overtimeRuleInput = z.object({
   location_id: uuid,
   weekly_threshold_minutes: z.number().int().min(0).max(10080),
 }).strict();
+const timeOfDay = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use a 24-hour time as HH:MM');
+export const scheduleInput = z.object({
+  location_id: uuid, user_id: uuid,
+  day_of_week: z.number().int().min(1).max(7),
+  start_time: timeOfDay, end_time: timeOfDay,
+  note: optionalText,
+}).strict().refine(value => value.end_time > value.start_time, { message: 'End time must be after start time', path: ['end_time'] });
 
 // Job timer rounding: elapsed minutes round to the nearest 6 minutes (0.1 hour), half-up.
 // A timer that ran records at least 6 minutes. The result is always a positive multiple of 6.
@@ -223,6 +230,55 @@ export async function updateOvertimeRule(db: Kysely<unknown>, p: Principal, inpu
     if (!row) throw new Error('Overtime rule update failed');
     await audit(trx, p, 'timeclock.overtime_rule.update', 'location', location, location, { before, after: row });
     return row;
+  });
+}
+// Weekly shift schedules: a plan only. Schedules do not create shifts or affect payroll until a user clocks in.
+export async function listSchedules(db: DB, p: Principal, location: string): Promise<Row[]> {
+  await access(db, p, 'timeclock.read', location);
+  return (await sql<Row>`SELECT sc.id, sc.organization_id, sc.location_id, sc.user_id, u.display_name AS user_name, sc.day_of_week,
+      to_char(sc.start_time, 'HH24:MI') AS start_time, to_char(sc.end_time, 'HH24:MI') AS end_time, sc.note, sc.created_at, sc.updated_at
+    FROM shift_schedules sc JOIN users u ON u.id=sc.user_id
+    WHERE sc.organization_id=${p.orgId} AND sc.location_id=${location}
+    ORDER BY sc.day_of_week, sc.start_time, u.display_name, sc.id`.execute(db)).rows;
+}
+
+export async function createSchedule(db: Kysely<unknown>, p: Principal, input: z.infer<typeof scheduleInput>): Promise<Row> {
+  return db.transaction().execute(async trx => {
+    const location = await access(trx, p, 'timeclock.manage', input.location_id);
+    const user = (await sql<{ id: string }>`SELECT id FROM users WHERE organization_id=${p.orgId} AND id=${input.user_id} AND is_active FOR UPDATE`.execute(trx)).rows[0];
+    if (!user) throw new PlatformError('User not found', 404);
+    const assigned = (await sql`SELECT 1 FROM user_roles WHERE user_id=${input.user_id}
+      AND (location_id=${location} OR role_code='SuperAdmin') LIMIT 1`.execute(trx)).rows[0];
+    if (!assigned) throw new PlatformError('User is not assigned to this location', 400);
+    const overlap = (await sql<{ ok: boolean }>`SELECT EXISTS(SELECT 1 FROM shift_schedules
+      WHERE organization_id=${p.orgId} AND location_id=${location} AND user_id=${input.user_id} AND day_of_week=${input.day_of_week}
+        AND start_time < ${input.end_time}::time AND end_time > ${input.start_time}::time) AS ok`.execute(trx)).rows[0]?.ok;
+    if (overlap) throw new PlatformError('Schedule overlaps another shift for this user', 409);
+    const row = (await sql<Row>`INSERT INTO shift_schedules(organization_id, location_id, user_id, day_of_week, start_time, end_time, note, created_by)
+      VALUES (${p.orgId}, ${location}, ${input.user_id}, ${input.day_of_week}, ${input.start_time}::time, ${input.end_time}::time, ${input.note ?? null}, ${actorId(p)})
+      RETURNING id, organization_id, location_id, user_id, day_of_week, to_char(start_time, 'HH24:MI') AS start_time,
+        to_char(end_time, 'HH24:MI') AS end_time, note, created_at, updated_at`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Schedule creation failed');
+    const named = (await sql<Row>`SELECT sc.id, sc.organization_id, sc.location_id, sc.user_id, u.display_name AS user_name, sc.day_of_week,
+        to_char(sc.start_time, 'HH24:MI') AS start_time, to_char(sc.end_time, 'HH24:MI') AS end_time, sc.note, sc.created_at, sc.updated_at
+      FROM shift_schedules sc JOIN users u ON u.id=sc.user_id WHERE sc.organization_id=${p.orgId} AND sc.id=${row.id}`.execute(trx)).rows[0] ?? row;
+    await audit(trx, p, 'timeclock.schedule.create', 'shift_schedule', row.id, location, named);
+    return named;
+  });
+}
+
+export async function deleteSchedule(db: Kysely<unknown>, p: Principal, id: string): Promise<{ ok: boolean }> {
+  return db.transaction().execute(async trx => {
+    const current = (await sql<{ id: string; location_id: string }>`SELECT id, location_id FROM shift_schedules
+      WHERE organization_id=${p.orgId} AND id=${id} FOR UPDATE`.execute(trx)).rows[0];
+    if (!current) throw new PlatformError('Schedule not found', 404);
+    await access(trx, p, 'timeclock.manage', current.location_id);
+    const row = (await sql<Row>`DELETE FROM shift_schedules WHERE organization_id=${p.orgId} AND id=${id}
+      RETURNING id, location_id, user_id, day_of_week, to_char(start_time, 'HH24:MI') AS start_time, to_char(end_time, 'HH24:MI') AS end_time, note`.
+      execute(trx)).rows[0];
+    if (!row) throw new PlatformError('Schedule not found', 404);
+    await audit(trx, p, 'timeclock.schedule.delete', 'shift_schedule', id, current.location_id, row);
+    return { ok: true };
   });
 }
 // Payroll export: one row per closed shift. Worked minutes are shift minutes minus break minutes.

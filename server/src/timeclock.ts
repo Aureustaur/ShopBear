@@ -31,6 +31,7 @@ export const overtimeRuleQuery = z.object({ location_id: uuid }).strict();
 export const overtimeRuleInput = z.object({
   location_id: uuid,
   weekly_threshold_minutes: z.number().int().min(0).max(10080),
+  overtime_multiplier: decimal(2).refine(value => Number(value) >= 1 && Number(value) <= 10, 'Use a multiplier from 1 to 10').optional(),
 }).strict();
 export const laborRateInput = z.object({
   location_id: uuid,
@@ -213,25 +214,28 @@ export async function addShiftAdjustment(db: Kysely<unknown>, p: Principal, shif
   });
 }
 
-export type OvertimeRule = { location_id: string; weekly_threshold_minutes: number; updated_by: string | null; updated_at: string | null };
+export type OvertimeRule = { location_id: string; weekly_threshold_minutes: number; overtime_multiplier: string; updated_by: string | null; updated_at: string | null };
 const defaultOvertimeMinutes = 2400;
+const defaultOvertimeMultiplier = '1.50';
 
 export async function getOvertimeRule(db: DB, p: Principal, location: string): Promise<OvertimeRule> {
   await access(db, p, 'timeclock.manage', location);
-  const row = (await sql<OvertimeRule>`SELECT location_id, weekly_threshold_minutes, updated_by, updated_at::text AS updated_at
+  const row = (await sql<OvertimeRule>`SELECT location_id, weekly_threshold_minutes, overtime_multiplier::text AS overtime_multiplier, updated_by, updated_at::text AS updated_at
     FROM overtime_rules WHERE organization_id=${p.orgId} AND location_id=${location}`.execute(db)).rows[0];
-  return row ?? { location_id: location, weekly_threshold_minutes: defaultOvertimeMinutes, updated_by: null, updated_at: null };
+  return row ?? { location_id: location, weekly_threshold_minutes: defaultOvertimeMinutes, overtime_multiplier: defaultOvertimeMultiplier, updated_by: null, updated_at: null };
 }
 
 export async function updateOvertimeRule(db: Kysely<unknown>, p: Principal, input: z.infer<typeof overtimeRuleInput>): Promise<OvertimeRule> {
   return db.transaction().execute(async trx => {
     const location = await access(trx, p, 'timeclock.manage', input.location_id);
-    const before = (await sql<OvertimeRule>`SELECT location_id, weekly_threshold_minutes, updated_by, updated_at::text AS updated_at
+    const before = (await sql<OvertimeRule>`SELECT location_id, weekly_threshold_minutes, overtime_multiplier::text AS overtime_multiplier, updated_by, updated_at::text AS updated_at
       FROM overtime_rules WHERE organization_id=${p.orgId} AND location_id=${location}`.execute(trx)).rows[0] ?? null;
-    const row = (await sql<OvertimeRule>`INSERT INTO overtime_rules(organization_id, location_id, weekly_threshold_minutes, updated_by)
-      VALUES (${p.orgId}, ${location}, ${input.weekly_threshold_minutes}, ${actorId(p)})
-      ON CONFLICT(location_id) DO UPDATE SET weekly_threshold_minutes=EXCLUDED.weekly_threshold_minutes, updated_by=EXCLUDED.updated_by, updated_at=now()
-      RETURNING location_id, weekly_threshold_minutes, updated_by, updated_at::text AS updated_at`.execute(trx)).rows[0];
+    // A missing multiplier keeps the saved value, or the 1.50 default for a new rule.
+    const multiplier = input.overtime_multiplier ?? before?.overtime_multiplier ?? defaultOvertimeMultiplier;
+    const row = (await sql<OvertimeRule>`INSERT INTO overtime_rules(organization_id, location_id, weekly_threshold_minutes, overtime_multiplier, updated_by)
+      VALUES (${p.orgId}, ${location}, ${input.weekly_threshold_minutes}, ${multiplier}::numeric, ${actorId(p)})
+      ON CONFLICT(location_id) DO UPDATE SET weekly_threshold_minutes=EXCLUDED.weekly_threshold_minutes, overtime_multiplier=EXCLUDED.overtime_multiplier, updated_by=EXCLUDED.updated_by, updated_at=now()
+      RETURNING location_id, weekly_threshold_minutes, overtime_multiplier::text AS overtime_multiplier, updated_by, updated_at::text AS updated_at`.execute(trx)).rows[0];
     if (!row) throw new Error('Overtime rule update failed');
     await audit(trx, p, 'timeclock.overtime_rule.update', 'location', location, location, { before, after: row });
     return row;
@@ -335,15 +339,27 @@ export async function deleteSchedule(db: Kysely<unknown>, p: Principal, id: stri
     return { ok: true };
   });
 }
+// Pay hours for a payroll week: regular minutes count once; overtime minutes count times the multiplier.
+// The multiplier has at most two decimals; the result is hours with two decimals, rounded half-up.
+export function overtimePayHours(regularMinutes: number, overtimeMinutes: number, multiplier: string): string {
+  if (!Number.isFinite(regularMinutes) || !Number.isFinite(overtimeMinutes)) throw new Error('Pay minutes must be finite numbers');
+  if (!/^\d{1,2}(?:\.\d{1,2})?$/.test(multiplier)) throw new Error('Multiplier must be a decimal with at most two places');
+  const hundredths = Math.round(Number(multiplier) * 100);
+  const regular = Math.max(0, Math.round(regularMinutes));
+  const overtime = Math.max(0, Math.round(overtimeMinutes));
+  const payCents = Math.round((regular * 100 + overtime * hundredths) / 60);
+  return `${Math.floor(payCents / 100)}.${String(payCents % 100).padStart(2, '0')}`;
+}
 // Payroll export: one row per closed shift. Worked minutes are shift minutes minus break minutes.
 // Total minutes add the shift adjustments. A negative total becomes zero.
 // Minutes are grouped per user by Monday-to-Sunday week in the location timezone; minutes above the
 // location overtime threshold are overtime.
 export async function payrollCsv(db: DB, p: Principal, q: z.infer<typeof reportQuery>): Promise<string> {
   const location = await access(db, p, 'timeclock.manage', q.location_id);
-  const rule = (await sql<{ weekly_threshold_minutes: number }>`SELECT weekly_threshold_minutes FROM overtime_rules
+  const rule = (await sql<{ weekly_threshold_minutes: number; overtime_multiplier: string }>`SELECT weekly_threshold_minutes, overtime_multiplier::text AS overtime_multiplier FROM overtime_rules
     WHERE organization_id=${p.orgId} AND location_id=${location}`.execute(db)).rows[0];
   const threshold = rule?.weekly_threshold_minutes ?? defaultOvertimeMinutes;
+  const multiplier = rule?.overtime_multiplier ?? defaultOvertimeMultiplier;
   const rows = (await sql<{ user_id: string; user_name: string; clocked_in_at: Date; clocked_out_at: Date; week_start: string; shift_minutes: number; break_minutes: number; adjustment_minutes: number }>`SELECT
       s.user_id, u.display_name AS user_name, s.clocked_in_at, s.clocked_out_at,
       to_char(date_trunc('week', s.clocked_in_at AT TIME ZONE l.timezone), 'YYYY-MM-DD') AS week_start,
@@ -357,7 +373,7 @@ export async function payrollCsv(db: DB, p: Principal, q: z.infer<typeof reportQ
       AND (${q.from ?? null}::date IS NULL OR s.clocked_in_at >= ${q.from ?? null}::date)
       AND (${q.to ?? null}::date IS NULL OR s.clocked_in_at < (${q.to ?? null}::date + interval '1 day'))
     ORDER BY u.display_name, s.clocked_in_at, s.id`.execute(db)).rows;
-  const lines = ['user,clocked_in,clocked_out,week_start,break_minutes,worked_minutes,adjustment_minutes,total_minutes,regular_minutes,overtime_minutes'];
+  const lines = ['user,clocked_in,clocked_out,week_start,break_minutes,worked_minutes,adjustment_minutes,total_minutes,regular_minutes,overtime_minutes,overtime_multiplier,pay_hours'];
   const usedByWeek = new Map<string, number>();
   for (const row of rows) {
     const worked = Math.max(0, row.shift_minutes - row.break_minutes);
@@ -366,7 +382,7 @@ export async function payrollCsv(db: DB, p: Principal, q: z.infer<typeof reportQ
     const prior = usedByWeek.get(weekKey) ?? 0;
     const split = weeklyOvertimeSplit(prior, total, threshold);
     usedByWeek.set(weekKey, prior + total);
-    lines.push([row.user_name, iso(row.clocked_in_at), iso(row.clocked_out_at), row.week_start, row.break_minutes, worked, row.adjustment_minutes, total, split.regular, split.overtime].map(csvCell).join(','));
+    lines.push([row.user_name, iso(row.clocked_in_at), iso(row.clocked_out_at), row.week_start, row.break_minutes, worked, row.adjustment_minutes, total, split.regular, split.overtime, multiplier, overtimePayHours(split.regular, split.overtime, multiplier)].map(csvCell).join(','));
   }
   return `${lines.join('\n')}\n`;
 }

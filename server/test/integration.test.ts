@@ -626,6 +626,12 @@ describe('migration and health integration', () => {
     }
 
     await migrate(db, 'down');
+    const overtimeMultiplier = await sql<{ column_name: string }>`SELECT column_name::text FROM information_schema.columns
+      WHERE table_schema='public' AND table_name='overtime_rules' AND column_name='overtime_multiplier'`.execute(db);
+    expect(overtimeMultiplier.rows).toEqual([]);
+    const overtimeRuleKept = await sql<{ rules: string | null }>`SELECT to_regclass('overtime_rules')::text AS rules`.execute(db);
+    expect(overtimeRuleKept.rows[0]).toEqual({ rules: 'overtime_rules' });
+    await migrate(db, 'down');
     const laborRates = await sql<{ rates: string | null }>`SELECT to_regclass('labor_rates')::text AS rates`.execute(db);
     expect(laborRates.rows[0]).toEqual({ rates: null });
     await migrate(db, 'down');

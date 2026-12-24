@@ -63,11 +63,11 @@ const efficiencyResponse = obj({
 }, ['user_id', 'user_name', 'timer_minutes', 'timer_hours', 'timer_count', 'labor_line_count'], true);
 
 const overtimeRuleResponse = obj({
-  location_id: id, weekly_threshold_minutes: { type: 'integer' }, updated_by: nullableId, updated_at: nullableTimestamp,
-}, ['location_id', 'weekly_threshold_minutes', 'updated_by', 'updated_at'], true);
+  location_id: id, weekly_threshold_minutes: { type: 'integer' }, overtime_multiplier: numericString, updated_by: nullableId, updated_at: nullableTimestamp,
+}, ['location_id', 'weekly_threshold_minutes', 'overtime_multiplier', 'updated_by', 'updated_at'], true);
 const overtimeRuleQuerySchema = obj({ location_id: id }, ['location_id']);
 const overtimeRuleBody = obj({
-  location_id: id, weekly_threshold_minutes: { type: 'integer', minimum: 0, maximum: 10080 },
+  location_id: id, weekly_threshold_minutes: { type: 'integer', minimum: 0, maximum: 10080 }, overtime_multiplier: priceSchema,
 }, ['location_id', 'weekly_threshold_minutes']);
 const timePattern = '^([01]\\d|2[0-3]):[0-5]\\d$';
 const scheduleResponse = obj({
@@ -139,13 +139,13 @@ export async function registerTimeclockRoutes(app: FastifyInstance, db: Kysely<u
   app.delete('/api/v1/timeclock/labor-rates/:id', { schema: { summary: 'Delete a billable labor rate', params, response: result(okResponse) } }, async request =>
     deleteLaborRate(db, actorOf(request), parsedId(request)));
   app.get('/api/v1/timeclock/overtime-rule', {
-    schema: { summary: 'Get the weekly overtime threshold for a location in minutes; defaults to 2400', querystring: overtimeRuleQuerySchema, response: result(overtimeRuleResponse) },
+    schema: { summary: 'Get the weekly overtime threshold (default 2400 minutes) and pay multiplier (default 1.50) for a location', querystring: overtimeRuleQuerySchema, response: result(overtimeRuleResponse) },
   }, async request => getOvertimeRule(db, actorOf(request), overtimeRuleQuery.parse(request.query).location_id));
   app.put('/api/v1/timeclock/overtime-rule', {
-    schema: { summary: 'Set the weekly overtime threshold for a location in minutes (0 to 10080)', body: overtimeRuleBody, response: result(overtimeRuleResponse) },
+    schema: { summary: 'Set the weekly overtime threshold (0 to 10080 minutes) and optional pay multiplier (1 to 10) for a location', body: overtimeRuleBody, response: result(overtimeRuleResponse) },
   }, async request => updateOvertimeRule(db, actorOf(request), overtimeRuleInput.parse(request.body)));
   app.get('/api/v1/timeclock/payroll.csv', {
-    schema: { summary: 'Download a payroll CSV of closed shifts for a date range with regular and overtime minutes', querystring: reportQuerySchema, response: { ...errors, 200: { type: 'string', description: 'Payroll CSV export with columns user, clocked_in, clocked_out, week_start, break_minutes, worked_minutes, adjustment_minutes, total_minutes, regular_minutes, overtime_minutes' } } },
+    schema: { summary: 'Download a payroll CSV of closed shifts for a date range with regular and overtime minutes', querystring: reportQuerySchema, response: { ...errors, 200: { type: 'string', description: 'Payroll CSV export with columns user, clocked_in, clocked_out, week_start, break_minutes, worked_minutes, adjustment_minutes, total_minutes, regular_minutes, overtime_minutes, overtime_multiplier, pay_hours' } } },
   }, async (request, reply) => {
     const csv = await payrollCsv(db, actorOf(request), reportQuery.parse(request.query));
     return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="payroll.csv"').send(csv);

@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { for (let i = 0; i < 30; i++) await migrate(db, 'down'); }
+        if (migrated) { for (let i = 0; i < 31; i++) await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -615,6 +615,9 @@ describe('migration and health integration', () => {
       for (const path of ['/api/v1/customers', '/api/v1/customers/{id}', '/api/v1/customers/{id}/assets', '/api/v1/assets/{id}', '/api/v1/customers/{id}/attachments', '/api/v1/assets/{id}/attachments', '/api/v1/attachments/{id}/content', '/api/v1/attachments/{id}', '/api/v1/procurement/vendors', '/api/v1/procurement/vendors/{id}/products', '/api/v1/procurement/vendor-products/{id}', '/api/v1/procurement/reorder', '/api/v1/procurement/reorder/purchase-orders', '/api/v1/procurement/purchase-orders', '/api/v1/procurement/purchase-orders/{id}', '/api/v1/procurement/purchase-orders/{id}/order', '/api/v1/procurement/purchase-orders/{id}/cancel', '/api/v1/procurement/purchase-orders/{id}/receive', '/api/v1/procurement/receiving/lookup', '/api/v1/pos/sales/preview', '/api/v1/pos/sales/{id}/refunds/preview', '/api/v1/pos/store-credits', '/api/v1/pos/sessions/{id}/drawer-kick', '/api/v1/pos/sales/{id}/receipt', '/api/v1/pos/refunds', '/api/v1/pos/refunds/{id}/receipt', '/api/v1/pos/refunds/{id}/print', '/api/v1/pos/printers/discover', '/api/v1/fulfillment/orders/{id}/return', '/api/v1/tax/rules', '/api/v1/tax/taxability', '/api/v1/tax/customers/{id}/exempt', '/api/v1/invoices', '/api/v1/invoices/{id}', '/api/v1/invoices/{id}/payments', '/api/v1/invoices/{id}/deposits', '/api/v1/invoices/{id}/deposits/unapply', '/api/v1/invoice-deposits', '/api/v1/invoice-deposits/{id}/refunds', '/api/v1/invoices/{id}/void', '/api/v1/invoices/{id}/pdf', '/api/v1/invoices/{id}/print', '/api/v1/invoices/{id}/email', '/api/v1/invoices/{id}/deliveries', '/api/v1/expenses/{id}', '/api/v1/expenses/{id}/receipts', '/api/v1/expense-receipts/{id}/content', '/api/v1/recurring-expenses', '/api/v1/recurring-expenses/{id}', '/api/v1/recurring-expenses/post-due', '/api/v1/reports/tax-filings', '/api/v1/reports/tax-filings/print', '/api/v1/reports/pnl.csv', '/api/v1/reports/tax-liability.csv', '/api/v1/reports/pnl.pdf', '/api/v1/reports/tax-liability.pdf', '/api/v1/reports/inventory-valuation.pdf', '/api/v1/reports/tax-filings.pdf', '/api/v1/timeclock/shifts', '/api/v1/timeclock/shifts/current', '/api/v1/timeclock/shifts/clock-in', '/api/v1/timeclock/shifts/clock-out', '/api/v1/timeclock/shifts/{id}/breaks/start', '/api/v1/timeclock/shifts/{id}/breaks/end', '/api/v1/timeclock/shifts/{id}/adjustments', '/api/v1/timeclock/payroll.csv', '/api/v1/timeclock/efficiency', '/api/v1/timeclock/labor-rates', '/api/v1/timeclock/labor-rates/{id}', '/api/v1/timeclock/overtime-rule', '/api/v1/timeclock/schedules', '/api/v1/timeclock/schedules/{id}', '/api/v1/timeclock/timers', '/api/v1/timeclock/timers/current', '/api/v1/timeclock/timers/start', '/api/v1/timeclock/timers/{id}/stop']) {
         expect(openapi.json().paths).toHaveProperty(path);
       }
+      for (const path of ['/api/v1/timeclock/payroll-runs']) {
+        expect(openapi.json().paths).toHaveProperty(path);
+      }
       const schemas = openapi.json().paths;
       expect(schemas['/api/v1/branding'].get.responses['200'].content['application/json'].schema.properties).not.toHaveProperty('tax_id');
       expect(schemas['/api/v1/settings/branding'].get.responses['200'].content['application/json'].schema.properties).toHaveProperty('tax_id');
@@ -625,6 +628,9 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
+    const payrollRuns = await sql<{ runs: string | null; lines: string | null }>`SELECT to_regclass('payroll_runs')::text AS runs, to_regclass('payroll_run_lines')::text AS lines`.execute(db);
+    expect(payrollRuns.rows[0]).toEqual({ runs: null, lines: null });
     await migrate(db, 'down');
     const overtimeMultiplier = await sql<{ column_name: string }>`SELECT column_name::text FROM information_schema.columns
       WHERE table_schema='public' AND table_name='overtime_rules' AND column_name='overtime_multiplier'`.execute(db);

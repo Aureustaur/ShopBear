@@ -15,6 +15,12 @@ type Efficiency = { user_id: string; user_name: string; timer_minutes: number; t
 type OvertimeRule = { location_id: string; weekly_threshold_minutes: number; overtime_multiplier: string; updated_by: string | null; updated_at: string | null };
 type Schedule = { id: string; user_id: string; user_name: string; day_of_week: number; start_time: string; end_time: string; note: string | null };
 type LaborRate = { id: string; user_id: string | null; user_name: string | null; hourly_rate: string };
+type PayrollRunLine = { id: string; user_id: string; user_name: string; shift_count: number; regular_minutes: number; overtime_minutes: number; pay_hours: string };
+type PayrollRun = {
+  id: string; from_date: string; to_date: string; weekly_threshold_minutes: number; overtime_multiplier: string;
+  shift_count: number; employee_count: number; regular_minutes: number; overtime_minutes: number; pay_hours: string;
+  note: string | null; processed_by_name: string | null; processed_at: string; lines: PayrollRunLine[];
+};
 type User = { id: string; display_name: string; is_active?: boolean };
 const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
@@ -54,6 +60,8 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
   const [rates, setRates] = useState<LaborRate[]>([]);
   const [rateUserId, setRateUserId] = useState('');
   const [rateAmount, setRateAmount] = useState('');
+  const [payrollRuns, setPayrollRuns] = useState<PayrollRun[]>([]);
+  const [payrollNote, setPayrollNote] = useState('');
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -82,18 +90,21 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
       if (!signal?.aborted) setWorkOrders([]);
     }
     if (canManage) {
-      const [summary, userRows, rateRows] = await Promise.all([
+      const [summary, userRows, rateRows, runRows] = await Promise.all([
         request<Efficiency[]>(`/api/v1/timeclock/efficiency?${range}`, { signal }),
         request<User[]>('/api/v1/users', { signal }),
         request<LaborRate[]>(`/api/v1/timeclock/labor-rates?${location}`, { signal }),
+        request<PayrollRun[]>(`/api/v1/timeclock/payroll-runs?${location}`, { signal }),
       ]);
       setEfficiency(summary);
       setUsers(userRows);
       setRates(rateRows);
+      setPayrollRuns(runRows);
     } else {
       setEfficiency([]);
       setUsers([]);
       setRates([]);
+      setPayrollRuns([]);
     }
   }
 
@@ -280,6 +291,44 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
       <h2>Payroll and adjustments</h2>
       <p><button type="button" disabled={busy || !locationId} onClick={() => void downloadCsv()}>Download payroll CSV</button></p>
       <p>The payroll CSV splits each user's minutes by Monday-to-Sunday week in the location timezone. Minutes above the weekly overtime threshold are overtime. Pay hours count regular minutes once and overtime minutes times the multiplier.</p>
+
+      <h3>Process payroll</h3>
+      <p>Process payroll records a snapshot of each user's regular minutes, overtime minutes, and pay hours for the selected From and To dates. Close open shifts first. A date range that overlaps a processed run is rejected, so each shift is paid once. Later shift changes do not change a processed run.</p>
+      <form onSubmit={(event) => { event.preventDefault(); void run(async () => {
+        await request('/api/v1/timeclock/payroll-runs', json('POST', {
+          location_id: locationId, from, to, ...(payrollNote.trim() ? { note: payrollNote } : {}),
+        }));
+        setPayrollNote('');
+      }, 'Payroll processed.'); }}>
+        <label>Note<input value={payrollNote} onChange={(e) => setPayrollNote(e.target.value)} /></label>
+        <button type="submit" disabled={busy || !locationId || !from || !to}>Process payroll {from} to {to}</button>
+      </form>
+      {!payrollRuns.length && <p>No processed payroll runs for this location.</p>}
+      {!!payrollRuns.length && <table><thead><tr><th>From</th><th>To</th><th>Employees</th><th>Shifts</th><th>Regular (min)</th><th>Overtime (min)</th><th>Pay hours</th><th>Note</th><th>Processed</th></tr></thead><tbody>
+        {payrollRuns.map(run => <tr key={run.id}>
+          <td>{run.from_date}</td>
+          <td>{run.to_date}</td>
+          <td>{run.employee_count}</td>
+          <td>{run.shift_count}</td>
+          <td>{run.regular_minutes}</td>
+          <td>{run.overtime_minutes}</td>
+          <td>{run.pay_hours}</td>
+          <td>{run.note ?? '-'}</td>
+          <td>{time(run.processed_at)}{run.processed_by_name ? ` by ${run.processed_by_name}` : ''}</td>
+        </tr>)}
+      </tbody></table>}
+      {payrollRuns.map(run => <details key={run.id}>
+        <summary>Payroll lines: {run.from_date} to {run.to_date}</summary>
+        <table><thead><tr><th>User</th><th>Shifts</th><th>Regular (min)</th><th>Overtime (min)</th><th>Pay hours</th></tr></thead><tbody>
+          {run.lines.map(line => <tr key={line.id}>
+            <td>{line.user_name}</td>
+            <td>{line.shift_count}</td>
+            <td>{line.regular_minutes}</td>
+            <td>{line.overtime_minutes}</td>
+            <td>{line.pay_hours}</td>
+          </tr>)}
+        </tbody></table>
+      </details>)}
 
       <h3>Labor rates</h3>
       <p>Timer stop uses your hourly rate, or the location default rate, for the labor line price when no unit price is typed. Hourly rate x timer hours = labor line total.</p>

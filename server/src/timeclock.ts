@@ -38,6 +38,9 @@ export const laborRateInput = z.object({
   user_id: uuid.nullable().optional(),
   hourly_rate: decimal(2),
 }).strict();
+export const payrollRunInput = z.object({
+  location_id: uuid, from: isoDate, to: isoDate, note: optionalText,
+}).strict().refine(value => value.from <= value.to, { message: 'from must not be after to', path: ['from'] });
 const timeOfDay = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use a 24-hour time as HH:MM');
 export const scheduleInput = z.object({
   location_id: uuid, user_id: uuid,
@@ -350,17 +353,25 @@ export function overtimePayHours(regularMinutes: number, overtimeMinutes: number
   const payCents = Math.round((regular * 100 + overtime * hundredths) / 60);
   return `${Math.floor(payCents / 100)}.${String(payCents % 100).padStart(2, '0')}`;
 }
-// Payroll export: one row per closed shift. Worked minutes are shift minutes minus break minutes.
-// Total minutes add the shift adjustments. A negative total becomes zero.
+type PayrollShiftRow = {
+  user_id: string; user_name: string; clocked_in_at: Date; clocked_out_at: Date; week_start: string;
+  shift_minutes: number; break_minutes: number; adjustment_minutes: number;
+};
+type PayrollComputedRow = PayrollShiftRow & {
+  worked_minutes: number; total_minutes: number; regular_minutes: number; overtime_minutes: number; pay_hours: string;
+};
+
+async function loadOvertimeRule(db: DB, org: string, location: string): Promise<{ threshold: number; multiplier: string }> {
+  const rule = (await sql<{ weekly_threshold_minutes: number; overtime_multiplier: string }>`SELECT weekly_threshold_minutes, overtime_multiplier::text AS overtime_multiplier FROM overtime_rules
+    WHERE organization_id=${org} AND location_id=${location}`.execute(db)).rows[0];
+  return { threshold: rule?.weekly_threshold_minutes ?? defaultOvertimeMinutes, multiplier: rule?.overtime_multiplier ?? defaultOvertimeMultiplier };
+}
+// Closed shifts in the date range by clock-in date. Worked minutes are shift minutes minus break minutes.
+// Total minutes add the shift adjustments; a negative total becomes zero.
 // Minutes are grouped per user by Monday-to-Sunday week in the location timezone; minutes above the
 // location overtime threshold are overtime.
-export async function payrollCsv(db: DB, p: Principal, q: z.infer<typeof reportQuery>): Promise<string> {
-  const location = await access(db, p, 'timeclock.manage', q.location_id);
-  const rule = (await sql<{ weekly_threshold_minutes: number; overtime_multiplier: string }>`SELECT weekly_threshold_minutes, overtime_multiplier::text AS overtime_multiplier FROM overtime_rules
-    WHERE organization_id=${p.orgId} AND location_id=${location}`.execute(db)).rows[0];
-  const threshold = rule?.weekly_threshold_minutes ?? defaultOvertimeMinutes;
-  const multiplier = rule?.overtime_multiplier ?? defaultOvertimeMultiplier;
-  const rows = (await sql<{ user_id: string; user_name: string; clocked_in_at: Date; clocked_out_at: Date; week_start: string; shift_minutes: number; break_minutes: number; adjustment_minutes: number }>`SELECT
+async function payrollShiftRows(db: DB, org: string, location: string, from: string | null, to: string | null): Promise<PayrollShiftRow[]> {
+  return (await sql<PayrollShiftRow>`SELECT
       s.user_id, u.display_name AS user_name, s.clocked_in_at, s.clocked_out_at,
       to_char(date_trunc('week', s.clocked_in_at AT TIME ZONE l.timezone), 'YYYY-MM-DD') AS week_start,
       FLOOR(EXTRACT(EPOCH FROM (s.clocked_out_at - s.clocked_in_at)) / 60)::int AS shift_minutes,
@@ -369,22 +380,125 @@ export async function payrollCsv(db: DB, p: Principal, q: z.infer<typeof reportQ
       COALESCE((SELECT sum(a.minutes) FROM shift_adjustments a WHERE a.shift_entry_id=s.id), 0)::int AS adjustment_minutes
     FROM shift_entries s JOIN users u ON u.id=s.user_id
     JOIN locations l ON l.id=s.location_id AND l.organization_id=s.organization_id
-    WHERE s.organization_id=${p.orgId} AND s.location_id=${location} AND s.clocked_out_at IS NOT NULL
-      AND (${q.from ?? null}::date IS NULL OR s.clocked_in_at >= ${q.from ?? null}::date)
-      AND (${q.to ?? null}::date IS NULL OR s.clocked_in_at < (${q.to ?? null}::date + interval '1 day'))
+    WHERE s.organization_id=${org} AND s.location_id=${location} AND s.clocked_out_at IS NOT NULL
+      AND (${from}::date IS NULL OR s.clocked_in_at >= ${from}::date)
+      AND (${to}::date IS NULL OR s.clocked_in_at < (${to}::date + interval '1 day'))
     ORDER BY u.display_name, s.clocked_in_at, s.id`.execute(db)).rows;
-  const lines = ['user,clocked_in,clocked_out,week_start,break_minutes,worked_minutes,adjustment_minutes,total_minutes,regular_minutes,overtime_minutes,overtime_multiplier,pay_hours'];
+}
+
+function computePayrollRows(rows: PayrollShiftRow[], threshold: number, multiplier: string): PayrollComputedRow[] {
   const usedByWeek = new Map<string, number>();
-  for (const row of rows) {
+  return rows.map(row => {
     const worked = Math.max(0, row.shift_minutes - row.break_minutes);
     const total = Math.max(0, worked + row.adjustment_minutes);
     const weekKey = `${row.user_id}:${row.week_start}`;
     const prior = usedByWeek.get(weekKey) ?? 0;
     const split = weeklyOvertimeSplit(prior, total, threshold);
     usedByWeek.set(weekKey, prior + total);
-    lines.push([row.user_name, iso(row.clocked_in_at), iso(row.clocked_out_at), row.week_start, row.break_minutes, worked, row.adjustment_minutes, total, split.regular, split.overtime, multiplier, overtimePayHours(split.regular, split.overtime, multiplier)].map(csvCell).join(','));
+    return {
+      ...row, worked_minutes: worked, total_minutes: total, regular_minutes: split.regular, overtime_minutes: split.overtime,
+      pay_hours: overtimePayHours(split.regular, split.overtime, multiplier),
+    };
+  });
+}
+
+// Payroll CSV: one row per closed shift; pay hours use the same per-shift split as a payroll run.
+export async function payrollCsv(db: DB, p: Principal, q: z.infer<typeof reportQuery>): Promise<string> {
+  const location = await access(db, p, 'timeclock.manage', q.location_id);
+  const rule = await loadOvertimeRule(db, p.orgId, location);
+  const rows = computePayrollRows(await payrollShiftRows(db, p.orgId, location, q.from ?? null, q.to ?? null), rule.threshold, rule.multiplier);
+  const lines = ['user,clocked_in,clocked_out,week_start,break_minutes,worked_minutes,adjustment_minutes,total_minutes,regular_minutes,overtime_minutes,overtime_multiplier,pay_hours'];
+  for (const row of rows) {
+    lines.push([row.user_name, iso(row.clocked_in_at), iso(row.clocked_out_at), row.week_start, row.break_minutes, row.worked_minutes,
+      row.adjustment_minutes, row.total_minutes, row.regular_minutes, row.overtime_minutes, rule.multiplier, row.pay_hours].map(csvCell).join(','));
   }
   return `${lines.join('\n')}\n`;
+}
+
+// Payroll processing: a processed run snapshots per-user minutes and pay hours for a closed date range.
+// Open shifts at the location and date ranges that overlap an existing run are rejected.
+const hoursToCents = (value: string): number => {
+  const [whole = '0', fraction = ''] = value.split('.');
+  return Number(whole) * 100 + Number(fraction.padEnd(2, '0').slice(0, 2));
+};
+const centsToHours = (cents: number): string => `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, '0')}`;
+const payrollRunColumns = sql`r.id, r.organization_id, r.location_id, to_char(r.from_date, 'YYYY-MM-DD') AS from_date,
+  to_char(r.to_date, 'YYYY-MM-DD') AS to_date, r.weekly_threshold_minutes, r.overtime_multiplier::text AS overtime_multiplier,
+  r.shift_count, r.employee_count, r.regular_minutes, r.overtime_minutes, r.pay_hours::text AS pay_hours, r.note, r.processed_by,
+  u.display_name AS processed_by_name, r.processed_at`;
+
+async function loadPayrollLines(db: DB, org: string, runId: string): Promise<Row[]> {
+  return (await sql<Row>`SELECT id, payroll_run_id, user_id, user_name, shift_count, regular_minutes, overtime_minutes, pay_hours::text AS pay_hours
+    FROM payroll_run_lines WHERE organization_id=${org} AND payroll_run_id=${runId} ORDER BY user_name, id`.execute(db)).rows;
+}
+
+async function loadPayrollRun(db: DB, org: string, id: string): Promise<Row> {
+  const run = (await sql<Row>`SELECT ${payrollRunColumns} FROM payroll_runs r LEFT JOIN users u ON u.id=r.processed_by
+    WHERE r.organization_id=${org} AND r.id=${id}`.execute(db)).rows[0];
+  if (!run) throw new PlatformError('Payroll run not found', 404);
+  return { ...run, lines: await loadPayrollLines(db, org, id) };
+}
+
+export async function listPayrollRuns(db: DB, p: Principal, location: string): Promise<Row[]> {
+  const loc = await access(db, p, 'timeclock.manage', location);
+  const runs = (await sql<Row>`SELECT ${payrollRunColumns} FROM payroll_runs r LEFT JOIN users u ON u.id=r.processed_by
+    WHERE r.organization_id=${p.orgId} AND r.location_id=${loc} ORDER BY r.processed_at DESC, r.id DESC LIMIT 100`.execute(db)).rows;
+  if (!runs.length) return [];
+  const lines = (await sql<Row>`SELECT id, payroll_run_id, user_id, user_name, shift_count, regular_minutes, overtime_minutes, pay_hours::text AS pay_hours
+    FROM payroll_run_lines WHERE organization_id=${p.orgId}
+      AND payroll_run_id IN (SELECT id FROM payroll_runs WHERE organization_id=${p.orgId} AND location_id=${loc})
+    ORDER BY user_name, id`.execute(db)).rows;
+  const byRun = new Map<string, Row[]>();
+  for (const line of lines) {
+    const key = String(line.payroll_run_id);
+    byRun.set(key, [...(byRun.get(key) ?? []), line]);
+  }
+  return runs.map(run => ({ ...run, lines: byRun.get(String(run.id)) ?? [] }));
+}
+
+export async function createPayrollRun(db: Kysely<unknown>, p: Principal, input: z.infer<typeof payrollRunInput>): Promise<Row> {
+  return db.transaction().execute(async trx => {
+    const location = await access(trx, p, 'timeclock.manage', input.location_id);
+    // Lock the location so two requests cannot process overlapping runs at the same time.
+    const locked = (await sql<{ id: string }>`SELECT id FROM locations WHERE organization_id=${p.orgId} AND id=${location} FOR UPDATE`.execute(trx)).rows[0];
+    if (!locked) throw new PlatformError('Location not found', 404);
+    const open = (await sql<{ n: number }>`SELECT count(*)::int AS n FROM shift_entries
+      WHERE organization_id=${p.orgId} AND location_id=${location} AND clocked_out_at IS NULL`.execute(trx)).rows[0]?.n ?? 0;
+    if (open > 0) throw new PlatformError('Clock out open shifts before processing payroll', 409);
+    const overlap = (await sql<{ ok: boolean }>`SELECT EXISTS(SELECT 1 FROM payroll_runs
+      WHERE organization_id=${p.orgId} AND location_id=${location} AND from_date <= ${input.to}::date AND to_date >= ${input.from}::date) AS ok`.execute(trx)).rows[0]?.ok;
+    if (overlap) throw new PlatformError('This date range overlaps a processed payroll run', 409);
+    const rule = await loadOvertimeRule(trx, p.orgId, location);
+    const rows = computePayrollRows(await payrollShiftRows(trx, p.orgId, location, input.from, input.to), rule.threshold, rule.multiplier);
+    if (!rows.length) throw new PlatformError('No closed shifts in this date range', 409);
+    type Totals = { user_id: string; user_name: string; shift_count: number; regular_minutes: number; overtime_minutes: number; pay_cents: number };
+    const byUser = new Map<string, Totals>();
+    for (const row of rows) {
+      const current = byUser.get(row.user_id) ?? { user_id: row.user_id, user_name: row.user_name, shift_count: 0, regular_minutes: 0, overtime_minutes: 0, pay_cents: 0 };
+      current.shift_count += 1;
+      current.regular_minutes += row.regular_minutes;
+      current.overtime_minutes += row.overtime_minutes;
+      current.pay_cents += hoursToCents(row.pay_hours);
+      byUser.set(row.user_id, current);
+    }
+    const totals = [...byUser.values()];
+    const regularTotal = totals.reduce((sum, total) => sum + total.regular_minutes, 0);
+    const overtimeTotal = totals.reduce((sum, total) => sum + total.overtime_minutes, 0);
+    const payTotal = totals.reduce((sum, total) => sum + total.pay_cents, 0);
+    const saved = (await sql<{ id: string }>`INSERT INTO payroll_runs(organization_id, location_id, from_date, to_date,
+        weekly_threshold_minutes, overtime_multiplier, shift_count, employee_count, regular_minutes, overtime_minutes, pay_hours, note, processed_by)
+      VALUES (${p.orgId}, ${location}, ${input.from}::date, ${input.to}::date, ${rule.threshold}, ${rule.multiplier}::numeric,
+        ${rows.length}, ${totals.length}, ${regularTotal}, ${overtimeTotal}, ${centsToHours(payTotal)}::numeric, ${input.note ?? null}, ${actorId(p)})
+      RETURNING id`.execute(trx)).rows[0];
+    if (!saved?.id) throw new Error('Payroll run creation failed');
+    for (const total of totals) {
+      await sql`INSERT INTO payroll_run_lines(organization_id, location_id, payroll_run_id, user_id, user_name, shift_count, regular_minutes, overtime_minutes, pay_hours)
+        VALUES (${p.orgId}, ${location}, ${saved.id}, ${total.user_id}, ${total.user_name}, ${total.shift_count}, ${total.regular_minutes}, ${total.overtime_minutes}, ${centsToHours(total.pay_cents)}::numeric)`.execute(trx);
+    }
+    const row = await loadPayrollRun(trx, p.orgId, saved.id);
+    await audit(trx, p, 'timeclock.payroll.process', 'payroll_run', saved.id, location, row);
+    return row;
+  });
 }
 
 // Tech efficiency: per user, rounded timer minutes and the labor lines those timers created.

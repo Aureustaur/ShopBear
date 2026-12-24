@@ -9,6 +9,7 @@ import {
   clockIn, clockOut, startBreak, endBreak, currentShift, listShifts, addShiftAdjustment, payrollCsv, efficiencySummary,
   startTimer, stopTimer, currentTimer, listTimers, getOvertimeRule, updateOvertimeRule,
   listSchedules, createSchedule, deleteSchedule, listLaborRates, setLaborRate, deleteLaborRate,
+  payrollRunInput, createPayrollRun, listPayrollRuns,
 } from './timeclock.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -90,6 +91,23 @@ const laborRateBody = obj({
   location_id: id, user_id: { type: ['string', 'null'], format: 'uuid' }, hourly_rate: priceSchema,
 }, ['location_id', 'hourly_rate']);
 const shiftListQuerySchema = obj({ location_id: id, from: dateString, to: dateString, user_id: id }, ['location_id']);
+const payrollRunLineResponse = obj({
+  id, payroll_run_id: id, user_id: id, user_name: str, shift_count: { type: 'integer' }, regular_minutes: { type: 'integer' },
+  overtime_minutes: { type: 'integer' }, pay_hours: numericString,
+}, ['id', 'payroll_run_id', 'user_id', 'user_name', 'shift_count', 'regular_minutes', 'overtime_minutes', 'pay_hours'], true);
+const payrollRunProperties: Record<string, unknown> = {
+  id, organization_id: id, location_id: id, from_date: dateString, to_date: dateString,
+  weekly_threshold_minutes: { type: 'integer' }, overtime_multiplier: numericString,
+  shift_count: { type: 'integer' }, employee_count: { type: 'integer' },
+  regular_minutes: { type: 'integer' }, overtime_minutes: { type: 'integer' }, pay_hours: numericString,
+  note: nullableString, processed_by: nullableId, processed_by_name: nullableString, processed_at: timestamp,
+};
+const payrollRunRequired = ['id', 'organization_id', 'location_id', 'from_date', 'to_date', 'weekly_threshold_minutes', 'overtime_multiplier',
+  'shift_count', 'employee_count', 'regular_minutes', 'overtime_minutes', 'pay_hours', 'note', 'processed_by', 'processed_by_name', 'processed_at'];
+const payrollRunResponse = obj({ ...payrollRunProperties, lines: arrayOf(payrollRunLineResponse) }, [...payrollRunRequired, 'lines'], true);
+const payrollRunBody = obj({
+  location_id: id, from: dateString, to: dateString, note: nullableNote,
+}, ['location_id', 'from', 'to']);
 const reportQuerySchema = obj({ location_id: id, from: dateString, to: dateString }, ['location_id']);
 const timerListQuerySchema = obj({ work_order_id: id }, ['work_order_id']);
 const clockInBody = obj({ location_id: id, note: nullableNote }, []);
@@ -149,6 +167,14 @@ export async function registerTimeclockRoutes(app: FastifyInstance, db: Kysely<u
   }, async (request, reply) => {
     const csv = await payrollCsv(db, actorOf(request), reportQuery.parse(request.query));
     return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="payroll.csv"').send(csv);
+  });
+  app.get('/api/v1/timeclock/payroll-runs', {
+    schema: { summary: 'List processed payroll runs for a location with per-user snapshot lines', querystring: laborRateQuerySchema, response: result(arrayOf(payrollRunResponse)) },
+  }, async request => listPayrollRuns(db, actorOf(request), z.object({ location_id: uuid }).strict().parse(request.query).location_id));
+  app.post('/api/v1/timeclock/payroll-runs', {
+    schema: { summary: 'Process payroll for a closed date range; rejects open shifts and overlapping runs', body: payrollRunBody, response: result(payrollRunResponse, 201) },
+  }, async (request, reply) => {
+    return reply.code(201).send(await createPayrollRun(db, actorOf(request), payrollRunInput.parse(request.body)));
   });
   app.get('/api/v1/timeclock/efficiency', { schema: { summary: 'Tech efficiency summary from stopped job timers', querystring: reportQuerySchema, response: result(arrayOf(efficiencyResponse)) } }, async request =>
     efficiencySummary(db, actorOf(request), reportQuery.parse(request.query)));

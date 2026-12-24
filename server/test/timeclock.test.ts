@@ -46,7 +46,7 @@ describe('time clock and job timers integration', () => {
       if (db) {
         try {
           // A failed setup can leave fewer migrations applied; each down is safe when none remain.
-          for (let i = 0; i < 12; i++) await migrate(db, 'down');
+          for (let i = 0; i < 13; i++) await migrate(db, 'down');
         } finally { await db.destroy(); }
       }
     } finally {
@@ -246,6 +246,53 @@ describe('time clock and job timers integration', () => {
       ['Time Tech', '2026-02-09T08:00:00.000Z', '2026-02-09T12:00:00.000Z', '2026-02-09', '0', '240', '0', '240', '240', '0', '2.00', '4.00'],
     ]);
 
+    // Payroll processing: manager-only; snapshots per-user minutes and pay hours for the date range.
+    expect((await techInject({ method: 'GET', url: `/api/v1/timeclock/payroll-runs?location_id=${location}` })).statusCode).toBe(403);
+    expect((await counterInject({ method: 'POST', url: '/api/v1/timeclock/payroll-runs', payload: { location_id: location, from: '2026-02-02', to: '2026-02-09' } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/timeclock/payroll-runs', payload: { location_id: location, from: '2026-02-09', to: '2026-02-02' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/timeclock/payroll-runs', payload: { location_id: location, from: '2026-02-30', to: '2026-03-02' } })).statusCode).toBe(400);
+    const emptyRun = await managerInject({ method: 'POST', url: '/api/v1/timeclock/payroll-runs', payload: { location_id: location, from: '2026-01-01', to: '2026-01-02' } });
+    expect(emptyRun.statusCode).toBe(409);
+    expect(emptyRun.json().error).toContain('No closed shifts');
+    // An open shift blocks payroll processing until it is clocked out.
+    expect((await counterInject({ method: 'POST', url: '/api/v1/timeclock/shifts/clock-in', payload: { location_id: location } })).statusCode).toBe(201);
+    const openBlocked = await managerInject({ method: 'POST', url: '/api/v1/timeclock/payroll-runs', payload: { location_id: location, from: '2026-02-02', to: '2026-02-09' } });
+    expect(openBlocked.statusCode).toBe(409);
+    expect(openBlocked.json().error).toContain('open shifts');
+    expect((await counterInject({ method: 'POST', url: '/api/v1/timeclock/shifts/clock-out', payload: {} })).statusCode).toBe(200);
+
+    const payrollRun = await managerInject({ method: 'POST', url: '/api/v1/timeclock/payroll-runs', payload: { location_id: location, from: '2026-02-02', to: '2026-02-09', note: 'Weekly test' } });
+    expect(payrollRun.statusCode).toBe(201);
+    expect(payrollRun.json()).toMatchObject({
+      location_id: location, from_date: '2026-02-02', to_date: '2026-02-09', weekly_threshold_minutes: 480, overtime_multiplier: '2.00',
+      shift_count: 3, employee_count: 1, regular_minutes: 720, overtime_minutes: 210, pay_hours: '19.00',
+      note: 'Weekly test', processed_by: managerUserId, processed_by_name: 'Time Manager',
+    });
+    expect(payrollRun.json().processed_at).toBeTruthy();
+    expect(payrollRun.json().lines).toEqual([expect.objectContaining({
+      payroll_run_id: payrollRun.json().id, user_id: techUserId, user_name: 'Time Tech', shift_count: 3,
+      regular_minutes: 720, overtime_minutes: 210, pay_hours: '19.00',
+    })]);
+    // The same range or an overlapping range is rejected, so each shift is paid once.
+    for (const [from, to] of [['2026-02-02', '2026-02-09'], ['2026-02-09', '2026-02-10'], ['2026-02-01', '2026-02-02']]) {
+      const overlap = await managerInject({ method: 'POST', url: '/api/v1/timeclock/payroll-runs', payload: { location_id: location, from, to } });
+      expect(overlap.statusCode).toBe(409);
+      expect(overlap.json().error).toBe('This date range overlaps a processed payroll run');
+    }
+    // An adjacent range can be processed after a shift exists there; the earlier snapshot does not change.
+    expect((await managerInject({ method: 'POST', url: '/api/v1/timeclock/payroll-runs', payload: { location_id: location, from: '2026-02-10', to: '2026-02-10' } })).statusCode).toBe(409);
+    const adjacentShift = (await sql<{ id: string }>`INSERT INTO shift_entries(organization_id, location_id, user_id, clocked_in_at, clocked_out_at, note)
+      VALUES (${orgId}, ${location}, ${techUserId}, '2026-02-10T08:00:00Z', '2026-02-10T12:00:00Z', 'Adjacent test shift') RETURNING id`.execute(db)).rows[0];
+    expect(adjacentShift?.id).toBeTruthy();
+    const adjacentRun = await managerInject({ method: 'POST', url: '/api/v1/timeclock/payroll-runs', payload: { location_id: location, from: '2026-02-10', to: '2026-02-10' } });
+    expect(adjacentRun.statusCode).toBe(201);
+    expect(adjacentRun.json()).toMatchObject({ shift_count: 1, employee_count: 1, regular_minutes: 240, overtime_minutes: 0, pay_hours: '4.00' });
+    const runList = await managerInject({ method: 'GET', url: `/api/v1/timeclock/payroll-runs?location_id=${location}` });
+    expect(runList.statusCode).toBe(200);
+    expect(runList.json()).toHaveLength(2);
+    expect(runList.json()[1]).toMatchObject({ id: payrollRun.json().id, pay_hours: '19.00', shift_count: 3 });
+    expect(runList.json()[1].lines).toHaveLength(1);
+
     // Weekly schedules: managers add and remove shifts; overlaps, bad days, and bad times are rejected.
     expect((await techInject({ method: 'POST', url: '/api/v1/timeclock/schedules', payload: { location_id: location, user_id: counterUserId, day_of_week: 1, start_time: '08:00', end_time: '12:00' } })).statusCode).toBe(403);
     expect((await managerInject({ method: 'POST', url: '/api/v1/timeclock/schedules', payload: { location_id: location, user_id: techUserId, day_of_week: 8, start_time: '08:00', end_time: '12:00' } })).statusCode).toBe(400);
@@ -387,7 +434,7 @@ describe('time clock and job timers integration', () => {
 
     // Audit rows exist for time clock writes.
     const actions = (await sql<{ action: string }>`SELECT action FROM audit_logs`.execute(db)).rows.map(row => row.action);
-    for (const action of ['timeclock.shift.clock_in', 'timeclock.break.start', 'timeclock.break.end', 'timeclock.shift.clock_out', 'timeclock.shift.clock_out_other', 'timeclock.shift.adjust', 'timeclock.timer.start', 'timeclock.timer.stop', 'timeclock.overtime_rule.update', 'timeclock.schedule.create', 'timeclock.schedule.delete', 'timeclock.labor_rate.update', 'timeclock.labor_rate.delete']) {
+    for (const action of ['timeclock.shift.clock_in', 'timeclock.break.start', 'timeclock.break.end', 'timeclock.shift.clock_out', 'timeclock.shift.clock_out_other', 'timeclock.shift.adjust', 'timeclock.timer.start', 'timeclock.timer.stop', 'timeclock.overtime_rule.update', 'timeclock.schedule.create', 'timeclock.schedule.delete', 'timeclock.labor_rate.update', 'timeclock.labor_rate.delete', 'timeclock.payroll.process']) {
       expect(actions).toContain(action);
     }
   }, 30_000);

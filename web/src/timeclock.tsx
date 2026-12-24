@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { formatElapsed } from './elapsed.js';
 
 type Request = <T>(url: string, init?: RequestInit) => Promise<T>;
 type Shift = {
@@ -53,6 +54,7 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
   const [rates, setRates] = useState<LaborRate[]>([]);
   const [rateUserId, setRateUserId] = useState('');
   const [rateAmount, setRateAmount] = useState('');
+  const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -110,6 +112,22 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
       .catch(err => { if (!controller.signal.aborted) setError(msg(err)); });
     return () => controller.abort();
   }, [locationId, canManage]);
+
+  // Live timer sync: tick the elapsed display each second and refresh the running timer from the server every 20 seconds.
+  useEffect(() => {
+    const tick = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(tick);
+  }, []);
+  useEffect(() => {
+    if (!locationId) return;
+    let cancelled = false;
+    const poll = setInterval(() => {
+      request<{ timer: Timer | null }>('/api/v1/timeclock/timers/current')
+        .then(result => { if (!cancelled) setCurrentTimer(result.timer); })
+        .catch(() => undefined);
+    }, 20000);
+    return () => { cancelled = true; clearInterval(poll); };
+  }, [locationId, request]);
 
   useEffect(() => { onBusyChange(busy); }, [busy, onBusyChange]);
 
@@ -183,7 +201,7 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
     <section>
       <h2>Job timer</h2>
       {currentTimer && <>
-        <p>Timer on {currentTimer.work_order_number ?? currentTimer.work_order_id} since {time(currentTimer.started_at)}.</p>
+        <p>Timer on {currentTimer.work_order_number ?? currentTimer.work_order_id} since {time(currentTimer.started_at)}. Elapsed {formatElapsed(currentTimer.started_at, now)}.</p>
         <label>Unit price (optional; empty uses your labor rate)<input inputMode="decimal" value={timerPrice} onChange={(e) => setTimerPrice(e.target.value)} /></label>
         <button type="button" disabled={busy || !canWrite} onClick={() => void run(async () => {
           await request(`/api/v1/timeclock/timers/${encodeURIComponent(currentTimer.id)}/stop`, json('POST', timerPrice.trim() ? { unit_price: timerPrice } : {}));

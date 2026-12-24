@@ -1,4 +1,5 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { formatElapsed } from './elapsed.js';
 
 type Request = <T>(url: string, init?: RequestInit) => Promise<T>;
 type StageConfig = { code: string; label: string };
@@ -55,6 +56,8 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
   const [runningTimer, setRunningTimer] = useState<Timer | null>(null);
   const [timerNote, setTimerNote] = useState('');
   const [timerPrice, setTimerPrice] = useState('');
+  const [now, setNow] = useState(() => Date.now());
+  const stoppedTimersRef = useRef(0);
   const [lineFormOpen, setLineFormOpen] = useState(false);
   const [lineDraft, setLineDraft] = useState({ product_id: '', description: '', quantity: '1', unit_price: '', bin_id: '' });
   const [lineUnits, setLineUnits] = useState<Unit[]>([]);
@@ -120,6 +123,32 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
     });
     return () => controller.abort();
   }, [selectedId, revision, canTimerRead, request]);
+  useEffect(() => { stoppedTimersRef.current = timers.filter(timer => timer.stopped_at).length; }, [timers]);
+  // Live timer sync: tick the elapsed display each second and poll timer state every 20 seconds.
+  useEffect(() => {
+    const tick = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(tick);
+  }, []);
+  useEffect(() => {
+    if (!selectedId || !canTimerRead) return;
+    let cancelled = false;
+    const poll = setInterval(() => {
+      Promise.all([
+        request<Timer[]>(`/api/v1/timeclock/timers?work_order_id=${encodeURIComponent(selectedId)}`),
+        request<{ timer: Timer | null }>('/api/v1/timeclock/timers/current'),
+      ]).then(([orderTimers, current]) => {
+        if (cancelled) return;
+        const stopped = orderTimers.filter(timer => timer.stopped_at).length;
+        if (stopped !== stoppedTimersRef.current) {
+          stoppedTimersRef.current = stopped;
+          setRevision(value => value + 1);
+        }
+        setTimers(orderTimers);
+        setRunningTimer(current.timer);
+      }).catch(() => undefined);
+    }, 20000);
+    return () => { cancelled = true; clearInterval(poll); };
+  }, [selectedId, canTimerRead, request]);
   useEffect(() => {
     if (!orderCustomerId) { setAssets([]); setEquipmentId(''); return; }
     const controller = new AbortController();
@@ -313,12 +342,12 @@ export function WorkOrders({ locationId, canWrite, canStage, canQuote, canTask, 
         {canTimerRead && <>
           <h3>Job timer</h3>
           {runningTimer && runningTimer.work_order_id === selected.id && <>
-            <p>Your timer is running since {new Date(runningTimer.started_at).toLocaleString()}.</p>
+            <p>Your timer is running since {new Date(runningTimer.started_at).toLocaleString()}. Elapsed {formatElapsed(runningTimer.started_at, now)}.</p>
             {canTimerWrite && <><label className="field">Unit price (optional; empty uses your labor rate)<input inputMode="decimal" value={timerPrice} onChange={event => setTimerPrice(event.target.value)} /></label>
               <button type="button" disabled={busy} onClick={() => void stopTimer()}>Stop timer</button></>}
           </>}
           {runningTimer && runningTimer.work_order_id !== selected.id &&
-            <p>You have a running timer on {runningTimer.work_order_number ?? 'another work order'}. Stop it before you start another.</p>}
+            <p>You have a running timer on {runningTimer.work_order_number ?? 'another work order'}. Elapsed {formatElapsed(runningTimer.started_at, now)}. Stop it before you start another.</p>}
           {!runningTimer && canTimerWrite && <form className="location-form" onSubmit={event => void startTimer(event)}>
             <label className="field">Timer note<input maxLength={4000} value={timerNote} onChange={event => setTimerNote(event.target.value)} /></label>
             <button disabled={busy}>Start timer</button>

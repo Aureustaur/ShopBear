@@ -44,7 +44,7 @@ describe('POS store credit, cash drawer kick, and receipts', () => {
       if (app) await app.close();
       if (db) {
         try {
-          for (let i = 0; i < 17; i++) {
+          for (let i = 0; i < 18; i++) {
             try { await migrate(db, 'down'); } catch { break; }
           }
         } finally { await db.destroy(); }

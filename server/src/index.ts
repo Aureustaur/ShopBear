@@ -2,6 +2,7 @@ import { buildApp } from './app.js';
 import { loadConfig } from './config.js';
 import { createDatabase } from './database.js';
 import { startBackupScheduler } from './backups.js';
+import { startInvoiceEmailScheduler } from './invoice-delivery.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -9,7 +10,8 @@ async function main(): Promise<void> {
   try {
     const app = await buildApp(db);
     const stopScheduler = startBackupScheduler(db);
-    app.addHook('onClose', async () => { stopScheduler(); await db.destroy(); });
+    const stopEmailScheduler = startInvoiceEmailScheduler(db);
+    app.addHook('onClose', async () => { stopScheduler(); stopEmailScheduler(); await db.destroy(); });
     await app.listen({ host: config.HOST, port: config.PORT });
 
     const shutdown = async () => {

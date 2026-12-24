@@ -17,10 +17,11 @@ import * as backups from '../../db/migrations/0014_backups.js';
 import * as posSalesTax from '../../db/migrations/0015_pos_sales_tax.js';
 import * as posStoreCreditDrawer from '../../db/migrations/0016_pos_store_credit_drawer.js';
 import * as posPrinter from '../../db/migrations/0017_pos_printer.js';
+import * as invoiceDelivery from '../../db/migrations/0018_invoice_delivery.js';
 
 const provider: MigrationProvider = {
   async getMigrations() {
-    return { '0001_extensions': extensions, '0002_platform_branding': platformBranding, '0003_auth_rbac': authRbac, '0004_pin_failure_window': pinFailureWindow, '0005_crm': crm, '0006_inventory': inventory, '0007_work_orders': workOrders, '0008_procurement': procurement, '0009_otc_pos': otcPos, '0010_tax_invoices': taxInvoices, '0011_timeclock': timeclock, '0012_expenses_reports': expensesReports, '0013_online_orders': onlineOrders, '0014_backups': backups, '0015_pos_sales_tax': posSalesTax, '0016_pos_store_credit_drawer': posStoreCreditDrawer, '0017_pos_printer': posPrinter };
+    return { '0001_extensions': extensions, '0002_platform_branding': platformBranding, '0003_auth_rbac': authRbac, '0004_pin_failure_window': pinFailureWindow, '0005_crm': crm, '0006_inventory': inventory, '0007_work_orders': workOrders, '0008_procurement': procurement, '0009_otc_pos': otcPos, '0010_tax_invoices': taxInvoices, '0011_timeclock': timeclock, '0012_expenses_reports': expensesReports, '0013_online_orders': onlineOrders, '0014_backups': backups, '0015_pos_sales_tax': posSalesTax, '0016_pos_store_credit_drawer': posStoreCreditDrawer, '0017_pos_printer': posPrinter, '0018_invoice_delivery': invoiceDelivery };
   },
 };
 

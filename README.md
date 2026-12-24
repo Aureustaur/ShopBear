@@ -101,7 +101,7 @@ flowchart TD
 | Path | Responsibility |
 | :--- | :--- |
 | `assets/` | Bear Built logo, icon, raster derivatives, and dark/light footer badges |
-| `db/migrations/` | Versioned, reversible Kysely PostgreSQL migrations (`0001`–`0012`) |
+| `db/migrations/` | Versioned, reversible Kysely PostgreSQL migrations (`0001`–`0018`) |
 | `server/src/` | Fastify app, auth/RBAC, platform/branding, CRM, inventory, work order, procurement, POS, tax, invoicing, and time clock modules |
 | `server/test/` | Vitest integration and unit test suites |
 | `web/src/` | React 19 UI, CSS custom-property theme engine, and views |
@@ -121,7 +121,8 @@ flowchart TD
 * `server/src/procurement.ts` & `procurement-routes.ts` — Vendors, vendor products, reorder queue, purchase orders, goods receipts, and barcode receiving lookup.
 * `server/src/pos.ts` & `pos-routes.ts` — OTC POS registers, sessions, sales, tenders, returns, and Z-reports.
 * `server/src/tax.ts` & `tax-routes.ts` — Multi-jurisdiction tax engine, per-location rules, item taxability, and customer exemption.
-* `server/src/invoices.ts` & `invoices-routes.ts` — Immutable invoices with frozen line and tax snapshots, payments, voids, and balance due.
+* `server/src/invoices.ts`, `invoices-routes.ts`, `invoice-pdf.ts`, `invoice-delivery.ts` & `invoice-delivery-routes.ts` — Immutable invoices with frozen line and tax snapshots, payments, voids, balance due, white-label PDF export, and queued SMTP email delivery with retries.
+* `server/src/backups.ts` & `backups-routes.ts` — Scheduled and manual local backups, retention, encrypted offsite upload with retries, and the admin console API.
 * `server/src/timeclock.ts` & `timeclock-routes.ts` — Shift clock with breaks and adjustments, payroll CSV export, job timers that add work-order labor lines, and tech efficiency summary.
 * `server/src/expenses.ts` & `expenses-routes.ts` — Append-only expense ledger with vendor, category, and manager-only voids.
 * `server/src/reports.ts` & `reports-routes.ts` — Read-only P&L summary, tax liability by jurisdiction from invoice snapshots, and inventory valuation at weighted average cost.
@@ -262,6 +263,23 @@ pg_restore --clean --if-exists --no-owner --dbname $DATABASE_URL shopbear-YYYYMM
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>
 
+## Invoice PDFs and Email Delivery
+
+Each invoice downloads as a white-label PDF rendered from its frozen snapshot using the branding header, footer, primary color, tax ID, support contacts, and the location address. The invoice page adds a **Download PDF** link, an **Email invoice** form (optional recipient and note; the customer email is used when no recipient is entered), and email history.
+
+Queued emails are stored in `invoice_deliveries` and sent by a background worker with up to five attempts and exponential backoff. Email delivery is optional. Configure the API server with:
+
+* `SMTP_HOST` — SMTP server host name or address. Required to send email.
+* `SMTP_FROM` — sender address, for example `Shop Name <billing@example.com>`. Required to send email.
+* `SMTP_PORT` — SMTP server port. Default `587`.
+* `SMTP_SECURE` — set to `true` for implicit TLS (port 465). Default `false`.
+* `SMTP_TLS` — set to `false` to skip STARTTLS on a local relay without TLS. Default `true`.
+* `SMTP_USER` and `SMTP_PASSWORD` — optional SMTP sign-in using AUTH PLAIN.
+
+When `SMTP_HOST` or `SMTP_FROM` is missing, queueing an email returns a clear 409 error.
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
 ## Roadmap
 
 See [ROADMAP.md](ROADMAP.md) for the full phased plan derived from [SPEC.md](SPEC.md) and [CHANGELOG.md](CHANGELOG.md) for completed slices.
@@ -270,7 +288,7 @@ See [ROADMAP.md](ROADMAP.md) for the full phased plan derived from [SPEC.md](SPE
 | :--- | :--- | :--- |
 | **Phase 1 Core** | Multi-location platform, branding/themes, auth/RBAC/PINs, CRM & assets, inventory & barcodes | In progress (`v0.1.0`) |
 | **Phase 1 Finish** | Work orders, job lifecycle, quotes, and estimates | Work orders, quotes, and sales tasks complete |
-| **Phase 2** | Procurement & receiving complete; OTC POS complete including store credit, logged cash-drawer kick, printable 40-column receipts with a print stylesheet, and network ESC/POS receipt printer settings with test print (USB/serial printers and printer discovery pending); tax engine, immutable invoice snapshots, and POS sales tax with refund tax reversal complete (PDF/email delivery pending); time clock and job timers complete (live sync, scheduling, and payroll processing pending) | In progress |
+| **Phase 2** | Procurement & receiving complete; OTC POS complete including store credit, logged cash-drawer kick, printable 40-column receipts with a print stylesheet, and network ESC/POS receipt printer settings with test print (USB/serial printers and printer discovery pending); tax engine, immutable invoice snapshots, POS sales tax with refund tax reversal, and white-label PDF/email invoice delivery complete (print support, deposits, and tax filing forms pending); time clock and job timers complete (live sync, scheduling, and payroll processing pending) | In progress |
 | **Phase 3** | Expense ledger, P&L, tax liability and inventory valuation reports complete (receipt uploads, recurring expenses, and CSV export pending); sales tasks; e-commerce inbound order webhook and fulfillment queue with stock deduction at ship (store connectors, outbound sync, retry queue, and shipping labels pending); automated backups and admin console (media backups, setup wizard, restore from the UI, and failure alerts pending) | In progress |
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>

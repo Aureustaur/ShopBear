@@ -15,6 +15,10 @@ type TaxLine = {
   id: string; jurisdiction_level: Level; jurisdiction_name: string; rate: string; taxable_amount: string; tax_amount: string;
 };
 type Payment = { id: string; amount: string; method: string; reference: string | null; created_at: string };
+type Delivery = {
+  id: string; to_email: string; subject: string; status: 'pending' | 'sending' | 'sent' | 'failed'; attempts: number;
+  last_error: string | null; note: string | null; created_at: string; sent_at: string | null;
+};
 type Invoice = Omit<InvoiceSummary, 'voided'> & {
   customer_id: string | null; customer_tax_exempt: boolean; location_name: string;
   location_jurisdiction: { state: string | null; county: string | null; city: string | null };
@@ -22,7 +26,7 @@ type Invoice = Omit<InvoiceSummary, 'voided'> & {
   voided: { reason: string | null; created_at: string } | boolean | null;
 };
 type Product = { id: string; name: string; sku: string; product_type: ProductType; default_sale_price: string; default_cost: string };
-type Customer = { id: string; display_name: string; tax_exempt: boolean };
+type Customer = { id: string; display_name: string; tax_exempt: boolean; email: string | null };
 type RuleRow = { level: Level; name: string; rate: string; effective_from: string; effective_to: string };
 type TaxRuleApi = { level: Level; name: string; rate: string; effective_from: string; effective_to: string | null };
 type Taxability = { product_type: ProductType; taxable: boolean }[];
@@ -46,6 +50,9 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
   const [payMethod, setPayMethod] = useState('cash');
   const [payReference, setPayReference] = useState('');
   const [voidReason, setVoidReason] = useState('');
+  const [emailTo, setEmailTo] = useState('');
+  const [emailNote, setEmailNote] = useState('');
+  const [deliveries, setDeliveries] = useState<Delivery[]>([]);
   const [rules, setRules] = useState<RuleRow[]>([]);
   const [taxability, setTaxability] = useState<Taxability>([]);
   const [busy, setBusy] = useState(false);
@@ -95,13 +102,23 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
     } catch (err) { setError(msg(err)); } finally { setBusy(false); }
   }
 
+  async function loadDeliveries(id: string): Promise<Delivery[]> {
+    return request<Delivery[]>(`/api/v1/invoices/${encodeURIComponent(id)}/deliveries`);
+  }
+
   async function openInvoice(id: string) {
     setError(null); setMessage(null);
     try {
-      const invoice = await request<Invoice>(`/api/v1/invoices/${encodeURIComponent(id)}`);
+      const [invoice, history] = await Promise.all([
+        request<Invoice>(`/api/v1/invoices/${encodeURIComponent(id)}`),
+        loadDeliveries(id),
+      ]);
       setSelected(invoice);
       setPayAmount(invoice.balance_due);
       setVoidReason('');
+      setEmailTo(customers.find(customer => customer.id === invoice.customer_id)?.email ?? '');
+      setEmailNote('');
+      setDeliveries(history);
     } catch (err) { setError(msg(err)); }
   }
 
@@ -148,6 +165,8 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
           const created = await request<Invoice>('/api/v1/invoices', json('POST', payload));
           setLines([emptyLine()]); setCustomerId('');
           setSelected(created); setPayAmount(created.balance_due);
+          setEmailTo(customers.find(customer => customer.id === created.customer_id)?.email ?? '');
+          setEmailNote(''); setDeliveries([]);
         }, 'Invoice created.'); }}>
           <label>Customer<select value={customerId} onChange={(e) => setCustomerId(e.target.value)}>
             <option value="">Walk-in customer</option>
@@ -201,6 +220,33 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
           <dt>Total</dt><dd>{selected.total}</dd>
           <dt>Balance due</dt><dd>{selected.balance_due}</dd>
         </dl>
+        <div className="row-actions">
+          <a href={`/api/v1/invoices/${encodeURIComponent(selected.id)}/pdf`}>Download PDF</a>
+        </div>
+        {canWrite && <form onSubmit={(event) => { event.preventDefault(); void run(async () => {
+          await request<Delivery>(`/api/v1/invoices/${encodeURIComponent(selected.id)}/email`, json('POST', {
+            ...(emailTo.trim() ? { to: emailTo.trim() } : {}),
+            ...(emailNote.trim() ? { note: emailNote.trim() } : {}),
+          }));
+          setDeliveries(await loadDeliveries(selected.id));
+          setEmailNote('');
+        }, 'Email queued.'); }}>
+          <h3>Email invoice</h3>
+          <label>Recipient<input type="email" value={emailTo} placeholder="Customer email" onChange={(e) => setEmailTo(e.target.value)} /></label>
+          <label>Note<input value={emailNote} maxLength={2000} onChange={(e) => setEmailNote(e.target.value)} /></label>
+          <button type="submit" disabled={busy}>Email invoice</button>
+        </form>}
+        <h3>Email history</h3>
+        {deliveries.length === 0 ? <p>No emails queued yet.</p> :
+          <table><thead><tr><th>To</th><th>Status</th><th>Attempts</th><th>Created</th><th>Sent</th><th>Last error</th></tr></thead><tbody>
+            {deliveries.map(delivery => <tr key={delivery.id}>
+              <td>{delivery.to_email}</td><td>{delivery.status}</td><td>{delivery.attempts}</td>
+              <td>{new Date(delivery.created_at).toLocaleString()}</td>
+              <td>{delivery.sent_at ? new Date(delivery.sent_at).toLocaleString() : '-'}</td>
+              <td>{delivery.last_error ?? '-'}</td>
+            </tr>)}
+          </tbody></table>}
+        <button type="button" className="secondary" onClick={() => { void loadDeliveries(selected.id).then(setDeliveries).catch(err => setError(msg(err))); }}>Refresh email history</button>
         <h3>Payments</h3>
         {selected.payments.length === 0 ? <p>No payments yet.</p> :
           <table><thead><tr><th>Amount</th><th>Method</th><th>Reference</th></tr></thead><tbody>

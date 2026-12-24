@@ -12,6 +12,7 @@ import { registerProcurementRoutes } from './procurement-routes.js';
 import { registerPosRoutes } from './pos-routes.js';
 import { registerTaxRoutes } from './tax-routes.js';
 import { registerInvoiceRoutes } from './invoices-routes.js';
+import { registerInvoiceDeliveryRoutes } from './invoice-delivery-routes.js';
 import { registerTimeclockRoutes } from './timeclock-routes.js';
 import { registerExpenseRoutes } from './expenses-routes.js';
 import { registerReportRoutes } from './reports-routes.js';
@@ -65,6 +66,7 @@ export async function buildApp(db: Kysely<unknown>) {
   await registerPosRoutes(app, db);
   await registerTaxRoutes(app, db);
   await registerInvoiceRoutes(app, db);
+  await registerInvoiceDeliveryRoutes(app, db);
   await registerTimeclockRoutes(app, db);
   await registerExpenseRoutes(app, db);
   await registerReportRoutes(app, db);

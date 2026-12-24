@@ -15,6 +15,14 @@ type TaxLine = {
   id: string; jurisdiction_level: Level; jurisdiction_name: string; rate: string; taxable_amount: string; tax_amount: string;
 };
 type Payment = { id: string; amount: string; method: string; reference: string | null; created_at: string };
+type DepositApplication = {
+  id: string; deposit_id: string; invoice_id: string; amount: string; method: string; reference: string | null;
+  deposit_created_at: string; created_at: string;
+};
+type Deposit = {
+  id: string; customer_id: string | null; amount: string; method: string; reference: string | null;
+  applied: string; remaining: string; created_at: string;
+};
 type Delivery = {
   id: string; to_email: string; subject: string; status: 'pending' | 'sending' | 'sent' | 'failed'; attempts: number;
   last_error: string | null; note: string | null; created_at: string; sent_at: string | null;
@@ -22,7 +30,7 @@ type Delivery = {
 type Invoice = Omit<InvoiceSummary, 'voided'> & {
   customer_id: string | null; customer_tax_exempt: boolean; location_name: string;
   location_jurisdiction: { state: string | null; county: string | null; city: string | null };
-  subtotal: string; tax_total: string; lines: InvoiceLine[]; tax_lines: TaxLine[]; payments: Payment[];
+  subtotal: string; tax_total: string; lines: InvoiceLine[]; tax_lines: TaxLine[]; payments: Payment[]; deposits: DepositApplication[];
   voided: { reason: string | null; created_at: string } | boolean | null;
 };
 type Product = { id: string; name: string; sku: string; product_type: ProductType; default_sale_price: string; default_cost: string };
@@ -49,6 +57,13 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
   const [payAmount, setPayAmount] = useState('');
   const [payMethod, setPayMethod] = useState('cash');
   const [payReference, setPayReference] = useState('');
+  const [deposits, setDeposits] = useState<Deposit[]>([]);
+  const [depositCustomerId, setDepositCustomerId] = useState('');
+  const [depositAmount, setDepositAmount] = useState('');
+  const [depositMethod, setDepositMethod] = useState('cash');
+  const [depositReference, setDepositReference] = useState('');
+  const [applyDepositId, setApplyDepositId] = useState('');
+  const [applyDepositAmount, setApplyDepositAmount] = useState('');
   const [voidReason, setVoidReason] = useState('');
   const [emailTo, setEmailTo] = useState('');
   const [emailNote, setEmailNote] = useState('');
@@ -63,14 +78,16 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
 
   async function reload(signal?: AbortSignal) {
     if (!locationId) return;
-    const [inv, p, c] = await Promise.all([
+    const [inv, p, c, d] = await Promise.all([
       request<InvoiceSummary[]>(`/api/v1/invoices?${location}`, { signal }),
       request<Product[]>(`/api/v1/inventory/products?${location}`, { signal }),
       request<Customer[]>(`/api/v1/customers?${location}`, { signal }),
+      request<Deposit[]>(`/api/v1/invoice-deposits?${location}`, { signal }),
     ]);
     setInvoices(inv);
     setProducts(p);
     setCustomers(c);
+    setDeposits(d);
     if (canTax) {
       const [ruleRows, taxabilityRows] = await Promise.all([
         request<TaxRuleApi[]>(`/api/v1/tax/rules?${location}`, { signal }),
@@ -87,6 +104,9 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
     const controller = new AbortController();
     setError(null);
     setSelected(null);
+    setDepositCustomerId('');
+    setDepositAmount('');
+    setDepositReference('');
     reload(controller.signal).catch(err => { if (!controller.signal.aborted) setError(msg(err)); });
     return () => controller.abort();
   }, [locationId, canTax]);
@@ -115,6 +135,8 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
       ]);
       setSelected(invoice);
       setPayAmount(invoice.balance_due);
+      setApplyDepositId('');
+      setApplyDepositAmount('');
       setVoidReason('');
       setEmailTo(customers.find(customer => customer.id === invoice.customer_id)?.email ?? '');
       setEmailNote('');
@@ -136,6 +158,13 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
 
   const tabButton = (name: Tab, label: string) =>
     <button type="button" className={tab === name ? '' : 'secondary'} aria-pressed={tab === name} onClick={() => setTab(name)}>{label}</button>;
+  const customerName = (id: string | null) => id ? customers.find(customer => customer.id === id)?.display_name ?? 'Customer' : 'Walk-in customer';
+  const applicableDeposits = selected
+    ? deposits.filter(deposit => Number(deposit.remaining) > 0 && (deposit.customer_id === null || deposit.customer_id === selected.customer_id))
+    : [];
+  const appliedDepositTotal = selected
+    ? (selected.deposits.reduce((sum, deposit) => sum + Math.round(Number(deposit.amount) * 100), 0) / 100).toFixed(2)
+    : '0.00';
 
   return <main className="page">
     <h1>Invoices and tax</h1>
@@ -165,6 +194,7 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
           const created = await request<Invoice>('/api/v1/invoices', json('POST', payload));
           setLines([emptyLine()]); setCustomerId('');
           setSelected(created); setPayAmount(created.balance_due);
+          setApplyDepositId(''); setApplyDepositAmount('');
           setEmailTo(customers.find(customer => customer.id === created.customer_id)?.email ?? '');
           setEmailNote(''); setDeliveries([]);
         }, 'Invoice created.'); }}>
@@ -218,6 +248,7 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
           <dt>Subtotal</dt><dd>{selected.subtotal}</dd>
           <dt>Tax</dt><dd>{selected.tax_total}</dd>
           <dt>Total</dt><dd>{selected.total}</dd>
+          <dt>Deposits applied</dt><dd>{appliedDepositTotal}</dd>
           <dt>Balance due</dt><dd>{selected.balance_due}</dd>
         </dl>
         <div className="row-actions">
@@ -253,6 +284,42 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
           <table><thead><tr><th>Amount</th><th>Method</th><th>Reference</th></tr></thead><tbody>
             {selected.payments.map(payment => <tr key={payment.id}><td>{payment.amount}</td><td>{payment.method}</td><td>{payment.reference ?? '-'}</td></tr>)}
           </tbody></table>}
+        <h3>Deposits applied</h3>
+        {selected.deposits.length === 0 ? <p>No deposits applied.</p> :
+          <table><thead><tr><th>Deposit date</th><th>Method</th><th>Reference</th><th>Amount</th></tr></thead><tbody>
+            {selected.deposits.map(deposit => <tr key={deposit.id}>
+              <td>{new Date(deposit.deposit_created_at).toLocaleDateString()}</td><td>{deposit.method}</td>
+              <td>{deposit.reference ?? '-'}</td><td>{deposit.amount}</td>
+            </tr>)}
+          </tbody></table>}
+        {canWrite && !selected.voided && <>
+          <h3>Apply deposit</h3>
+          {applicableDeposits.length === 0 ? <p>No deposits with a remaining balance for this customer.</p> :
+            <form onSubmit={(event) => { event.preventDefault(); void run(async () => {
+              const updated = await request<Invoice>(`/api/v1/invoices/${encodeURIComponent(selected.id)}/deposits`, json('POST', {
+                deposit_id: applyDepositId, amount: applyDepositAmount,
+              }));
+              setSelected(updated); setApplyDepositId(''); setApplyDepositAmount('');
+            }, 'Deposit applied.'); }}>
+              <label>Deposit<select required value={applyDepositId} onChange={(e) => {
+                const id = e.target.value;
+                setApplyDepositId(id);
+                const chosen = deposits.find(deposit => deposit.id === id);
+                if (chosen) {
+                  const remainingCents = Math.round(Number(chosen.remaining) * 100);
+                  const balanceCents = Math.round(Number(selected.balance_due) * 100);
+                  setApplyDepositAmount((Math.min(remainingCents, balanceCents) / 100).toFixed(2));
+                }
+              }}>
+                <option value="" disabled>Choose a deposit</option>
+                {applicableDeposits.map(deposit => <option key={deposit.id} value={deposit.id}>
+                  {customerName(deposit.customer_id)} - {deposit.method} {deposit.amount} ({deposit.remaining} remaining)
+                </option>)}
+              </select></label>
+              <label>Amount<input inputMode="decimal" value={applyDepositAmount} onChange={(e) => setApplyDepositAmount(e.target.value)} required /></label>
+              <button type="submit" disabled={busy || !applyDepositId || Number(selected.balance_due) <= 0}>Apply deposit</button>
+            </form>}
+        </>}
         {canWrite && !selected.voided && <form onSubmit={(event) => { event.preventDefault(); void run(async () => {
           const updated = await request<Invoice>(`/api/v1/invoices/${encodeURIComponent(selected.id)}/payments`, json('POST', {
             amount: payAmount, method: payMethod, ...(payReference ? { reference: payReference } : {}),
@@ -275,6 +342,38 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
           <button type="submit" className="secondary" disabled={busy}>Void invoice</button>
         </form>}
       </section>}
+
+      <section>
+        <h2>Deposits</h2>
+        <p>Record a deposit before or after an invoice. Apply it on an invoice to reduce the balance due.</p>
+        {canWrite && <form onSubmit={(event) => { event.preventDefault(); if (!locationId) return; void run(async () => {
+          await request<Deposit>('/api/v1/invoice-deposits', json('POST', {
+            location_id: locationId, amount: depositAmount, method: depositMethod,
+            ...(depositCustomerId ? { customer_id: depositCustomerId } : {}),
+            ...(depositReference ? { reference: depositReference } : {}),
+          }));
+          setDepositCustomerId(''); setDepositAmount(''); setDepositReference('');
+        }, 'Deposit recorded.'); }}>
+          <label>Customer<select value={depositCustomerId} onChange={(e) => setDepositCustomerId(e.target.value)}>
+            <option value="">Walk-in customer</option>
+            {customers.map(customer => <option key={customer.id} value={customer.id}>{customer.display_name}</option>)}
+          </select></label>
+          <label>Amount<input inputMode="decimal" value={depositAmount} onChange={(e) => setDepositAmount(e.target.value)} required /></label>
+          <label>Method<select value={depositMethod} onChange={(e) => setDepositMethod(e.target.value)}>
+            <option value="cash">Cash</option><option value="card">Card</option><option value="check">Check</option>
+            <option value="bank_transfer">Bank transfer</option><option value="other">Other</option>
+          </select></label>
+          <label>Reference<input value={depositReference} onChange={(e) => setDepositReference(e.target.value)} /></label>
+          <button type="submit" disabled={busy}>Record deposit</button>
+        </form>}
+        {deposits.length === 0 ? <p>No deposits at this location.</p> :
+          <table><thead><tr><th>Customer</th><th>Amount</th><th>Applied</th><th>Remaining</th><th>Method</th><th>Reference</th><th>Created</th></tr></thead><tbody>
+            {deposits.map(deposit => <tr key={deposit.id}>
+              <td>{customerName(deposit.customer_id)}</td><td>{deposit.amount}</td><td>{deposit.applied}</td><td>{deposit.remaining}</td>
+              <td>{deposit.method}</td><td>{deposit.reference ?? '-'}</td><td>{new Date(deposit.created_at).toLocaleString()}</td>
+            </tr>)}
+          </tbody></table>}
+      </section>
 
       <section>
         <h2>Recent invoices</h2>

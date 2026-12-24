@@ -171,7 +171,7 @@ describe('invoice PDF generation and email delivery', () => {
       if (app) await app.close();
       if (db) {
         try {
-          for (let i = 0; i < 19; i++) {
+          for (let i = 0; i < 20; i++) {
             try { await migrate(db, 'down'); } catch { break; }
           }
         } finally { await db.destroy(); }

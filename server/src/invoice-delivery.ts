@@ -152,6 +152,9 @@ export function invoiceEmailContent(invoice: InvoiceView, branding: Row, note: s
   const payments = (invoice.payments ?? []).map(row => ({
     created_at: dateOnly(row.created_at), method: oneLine(row.method), reference: oneLine(row.reference), amount: oneLine(row.amount),
   }));
+  const deposits = (invoice.deposits ?? []).map(row => ({
+    created_at: dateOnly(row.deposit_created_at ?? row.created_at), method: oneLine(row.method), reference: oneLine(row.reference), amount: oneLine(row.amount),
+  }));
   const voided = invoice.voided && typeof invoice.voided === 'object' ? invoice.voided : null;
   const footer = footerParts(branding);
   const balanceDue = oneLine(invoice.balance_due);
@@ -169,6 +172,7 @@ export function invoiceEmailContent(invoice: InvoiceView, branding: Row, note: s
   }
   textLines.push('', `Subtotal: ${oneLine(invoice.subtotal)}`, `Tax: ${oneLine(invoice.tax_total)}`, `Total: ${oneLine(invoice.total)}`);
   if (payments.length > 0) textLines.push(`Payments: ${sumMoney(payments.map(payment => payment.amount))}`);
+  if (deposits.length > 0) textLines.push(`Deposits: ${sumMoney(deposits.map(deposit => deposit.amount))}`);
   textLines.push(`Balance due: ${balanceDue}`);
   if (taxLines.length > 0) {
     textLines.push('', 'Tax breakdown:');
@@ -180,6 +184,12 @@ export function invoiceEmailContent(invoice: InvoiceView, branding: Row, note: s
     textLines.push('', 'Payments:');
     for (const payment of payments) {
       textLines.push(`  ${payment.created_at}  ${payment.method}${payment.reference ? `  ${payment.reference}` : ''}  ${payment.amount}`);
+    }
+  }
+  if (deposits.length > 0) {
+    textLines.push('', 'Deposits:');
+    for (const deposit of deposits) {
+      textLines.push(`  ${deposit.created_at}  ${deposit.method}${deposit.reference ? `  ${deposit.reference}` : ''}  ${deposit.amount}`);
     }
   }
   if (footer.length) textLines.push('', ...footer);
@@ -201,6 +211,9 @@ export function invoiceEmailContent(invoice: InvoiceView, branding: Row, note: s
   const paymentRows = payments.map(payment =>
     `<tr><td style="padding:2px 6px">${esc(payment.created_at)}</td><td style="padding:2px 6px">${esc(payment.method)}</td>` +
     `<td style="padding:2px 6px">${esc(payment.reference)}</td><td style="padding:2px 6px;text-align:right">${esc(payment.amount)}</td></tr>`).join('');
+  const depositRows = deposits.map(deposit =>
+    `<tr><td style="padding:2px 6px">${esc(deposit.created_at)}</td><td style="padding:2px 6px">${esc(deposit.method)}</td>` +
+    `<td style="padding:2px 6px">${esc(deposit.reference)}</td><td style="padding:2px 6px;text-align:right">${esc(deposit.amount)}</td></tr>`).join('');
   const footerHtml = footer.length ? `<div style="margin-top:20px;color:#6b7280;font-size:12px;line-height:1.5">${footer.map(part => esc(part).replace(/\n/g, '<br>')).join('<br>')}</div>` : '';
   const html = `<!doctype html><html><body style="margin:0;padding:0;background:#ffffff;color:#111827;font-family:Arial,Helvetica,sans-serif">` +
     `<div style="max-width:640px;margin:0 auto;padding:24px;border-top:4px solid ${esc(primary)}">` +
@@ -220,6 +233,7 @@ export function invoiceEmailContent(invoice: InvoiceView, branding: Row, note: s
     `<tr><td style="padding:2px 6px;color:#4b5563">Tax</td><td style="padding:2px 6px;text-align:right">${esc(oneLine(invoice.tax_total))}</td></tr>` +
     `<tr><td style="padding:2px 6px"><strong>Total</strong></td><td style="padding:2px 6px;text-align:right"><strong>${esc(oneLine(invoice.total))}</strong></td></tr>` +
     (payments.length > 0 ? `<tr><td style="padding:2px 6px;color:#4b5563">Payments</td><td style="padding:2px 6px;text-align:right">${esc(sumMoney(payments.map(payment => payment.amount)))}</td></tr>` : '') +
+    (deposits.length > 0 ? `<tr><td style="padding:2px 6px;color:#4b5563">Deposits</td><td style="padding:2px 6px;text-align:right">${esc(sumMoney(deposits.map(deposit => deposit.amount)))}</td></tr>` : '') +
     `<tr><td style="padding:2px 6px"><strong>Balance due</strong></td><td style="padding:2px 6px;text-align:right"><strong>${esc(balanceDue)}</strong></td></tr></table>` +
     (taxLines.length > 0 ? `<h2 style="font-size:14px;margin:18px 0 6px">Tax breakdown</h2><table style="width:100%;border-collapse:collapse;font-size:13px">` +
       `<thead><tr><th style="text-align:left;padding:2px 6px">Jurisdiction</th><th style="text-align:right;padding:2px 6px">Rate</th>` +
@@ -227,6 +241,9 @@ export function invoiceEmailContent(invoice: InvoiceView, branding: Row, note: s
     (payments.length > 0 ? `<h2 style="font-size:14px;margin:18px 0 6px">Payments</h2><table style="width:100%;border-collapse:collapse;font-size:13px">` +
       `<thead><tr><th style="text-align:left;padding:2px 6px">Date</th><th style="text-align:left;padding:2px 6px">Method</th>` +
       `<th style="text-align:left;padding:2px 6px">Reference</th><th style="text-align:right;padding:2px 6px">Amount</th></tr></thead><tbody>${paymentRows}</tbody></table>` : '') +
+    (deposits.length > 0 ? `<h2 style="font-size:14px;margin:18px 0 6px">Deposits</h2><table style="width:100%;border-collapse:collapse;font-size:13px">` +
+      `<thead><tr><th style="text-align:left;padding:2px 6px">Date</th><th style="text-align:left;padding:2px 6px">Method</th>` +
+      `<th style="text-align:left;padding:2px 6px">Reference</th><th style="text-align:right;padding:2px 6px">Amount</th></tr></thead><tbody>${depositRows}</tbody></table>` : '') +
     footerHtml +
     `</div></body></html>`;
   return { subject, text, html };

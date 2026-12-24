@@ -32,11 +32,20 @@ export const createPaymentInput = z.object({
   amount: money, method: z.enum(['cash', 'card', 'check', 'bank_transfer', 'other']), reference: optionalText,
 }).strict();
 export type CreatePaymentInput = z.infer<typeof createPaymentInput>;
+const paymentMethods = ['cash', 'card', 'check', 'bank_transfer', 'other'] as const;
+const positiveMoney = money.refine(value => parseCents(value) > 0n, 'Amount must be greater than zero');
+export const createDepositInput = z.object({
+  location_id: uuid, customer_id: uuid.optional(), amount: positiveMoney,
+  method: z.enum(paymentMethods), reference: optionalText,
+}).strict();
+export type CreateDepositInput = z.infer<typeof createDepositInput>;
+export const applyDepositInput = z.object({ deposit_id: uuid, amount: positiveMoney }).strict();
+export type ApplyDepositInput = z.infer<typeof applyDepositInput>;
 export const voidInvoiceInput = z.object({ reason: optionalText }).strict();
 export type VoidInvoiceInput = z.infer<typeof voidInvoiceInput>;
 
 export type InvoiceView = Row & {
-  lines: Row[]; tax_lines: Row[]; payments: Row[]; voided: Row | null; balance_due: string;
+  lines: Row[]; tax_lines: Row[]; payments: Row[]; deposits: Row[]; voided: Row | null; balance_due: string;
 };
 
 async function access(db: DB, p: Principal | null, permission: string, location: string | null): Promise<Principal> {
@@ -68,11 +77,16 @@ export async function invoiceView(db: DB, orgId: string, id: string): Promise<In
     ORDER BY CASE jurisdiction_level WHEN 'state' THEN 1 WHEN 'county' THEN 2 ELSE 3 END, jurisdiction_name`.execute(db)).rows;
   const payments = (await sql<Row>`SELECT id, organization_id, location_id, invoice_id, amount::text AS amount, method, reference,
     created_by, created_at FROM invoice_payments WHERE organization_id=${orgId} AND invoice_id=${id} ORDER BY created_at, id`.execute(db)).rows;
+  const deposits = (await sql<Row>`SELECT a.id, a.organization_id, a.location_id, a.deposit_id, a.invoice_id, a.amount::text AS amount,
+    d.method, d.reference, d.created_at AS deposit_created_at, a.applied_by, a.created_at
+    FROM invoice_deposit_applications a JOIN invoice_deposits d ON d.id=a.deposit_id
+    WHERE a.organization_id=${orgId} AND a.invoice_id=${id} ORDER BY a.created_at, a.id`.execute(db)).rows;
   const voided = (await sql<Row>`SELECT id, organization_id, location_id, invoice_id, reason, voided_by, created_at
     FROM invoice_voids WHERE organization_id=${orgId} AND invoice_id=${id}`.execute(db)).rows[0] ?? null;
-  const paidCents = payments.reduce((sum, payment) => sum + parseCents(String(payment.amount)), 0n);
+  const paidCents = payments.reduce((sum, payment) => sum + parseCents(String(payment.amount)), 0n)
+    + deposits.reduce((sum, deposit) => sum + parseCents(String(deposit.amount)), 0n);
   const balance_due = formatCents(parseCents(String(invoice.total)) - paidCents);
-  return { ...invoice, lines, tax_lines: taxLines, payments, voided, balance_due };
+  return { ...invoice, lines, tax_lines: taxLines, payments, deposits, voided, balance_due };
 }
 
 export async function createInvoice(db: Kysely<unknown>, p: Principal, input: CreateInvoiceInput): Promise<InvoiceView> {
@@ -175,7 +189,8 @@ export async function listInvoices(db: DB, p: Principal | null, location: string
   const rows = (await sql<Row>`SELECT i.id, i.organization_id, i.location_id, i.customer_id, i.number::text AS number, i.customer_name,
     i.customer_tax_exempt, i.location_name, i.subtotal::text AS subtotal, i.tax_total::text AS tax_total, i.total::text AS total,
     i.created_by, i.created_at,
-    COALESCE((SELECT sum(pm.amount) FROM invoice_payments pm WHERE pm.invoice_id=i.id), 0)::text AS paid,
+    (COALESCE((SELECT sum(pm.amount) FROM invoice_payments pm WHERE pm.invoice_id=i.id), 0)
+      + COALESCE((SELECT sum(da.amount) FROM invoice_deposit_applications da WHERE da.invoice_id=i.id), 0))::text AS paid,
     EXISTS(SELECT 1 FROM invoice_voids v WHERE v.invoice_id=i.id) AS voided
     FROM invoices i WHERE i.organization_id=${actor.orgId} AND i.location_id=${location}
     ORDER BY i.created_at DESC, i.number DESC LIMIT 100`.execute(db)).rows;
@@ -199,7 +214,8 @@ export async function addInvoicePayment(db: Kysely<unknown>, p: Principal, id: s
     const voidRow = (await sql`SELECT id FROM invoice_voids WHERE organization_id=${p.orgId} AND invoice_id=${id}`.execute(trx)).rows[0];
     if (voidRow) throw new PlatformError('Invoice is void', 409);
     const amounts = (await sql<{ total: string; paid: string }>`SELECT i.total::text AS total,
-      COALESCE((SELECT sum(amount) FROM invoice_payments WHERE invoice_id=i.id), 0)::text AS paid
+      (COALESCE((SELECT sum(amount) FROM invoice_payments WHERE invoice_id=i.id), 0)
+        + COALESCE((SELECT sum(amount) FROM invoice_deposit_applications WHERE invoice_id=i.id), 0))::text AS paid
       FROM invoices i WHERE i.organization_id=${p.orgId} AND i.id=${id}`.execute(trx)).rows[0];
     if (!amounts) throw new PlatformError('Invoice not found', 404);
     const balance = parseCents(amounts.total) - parseCents(amounts.paid);
@@ -210,6 +226,88 @@ export async function addInvoicePayment(db: Kysely<unknown>, p: Principal, id: s
         ${p.kind === 'session' ? p.userId : null}) RETURNING id`.execute(trx)).rows[0];
     if (!payment) throw new Error('Payment creation failed');
     await auditAuth(trx, p, 'invoice.payment.create', 'invoice_payment', payment.id, invoice.location_id, { invoice_id: id, amount: input.amount, method: input.method });
+    return invoiceView(trx, p.orgId, id);
+  });
+}
+
+const depositColumns = sql`d.id, d.organization_id, d.location_id, d.customer_id, d.amount::text AS amount, d.method, d.reference,
+  COALESCE((SELECT sum(a.amount) FROM invoice_deposit_applications a
+    WHERE a.organization_id=d.organization_id AND a.deposit_id=d.id), 0)::text AS applied,
+  d.created_by, d.created_at`;
+
+function withDepositBalances(row: Row): Row {
+  const applied = formatCents(parseCents(String(row.applied)));
+  return { ...row, applied, remaining: formatCents(parseCents(String(row.amount)) - parseCents(applied)) };
+}
+
+async function depositView(db: DB, orgId: string, id: string): Promise<Row> {
+  const row = (await sql<Row>`SELECT ${depositColumns} FROM invoice_deposits d
+    WHERE d.organization_id=${orgId} AND d.id=${id}`.execute(db)).rows[0];
+  if (!row) throw new PlatformError('Deposit not found', 404);
+  return withDepositBalances(row);
+}
+
+export async function listInvoiceDeposits(db: DB, p: Principal | null, location: string): Promise<Row[]> {
+  const actor = await access(db, p, 'invoices.read', location);
+  const rows = (await sql<Row>`SELECT ${depositColumns} FROM invoice_deposits d
+    WHERE d.organization_id=${actor.orgId} AND d.location_id=${location}
+    ORDER BY d.created_at DESC, d.id DESC LIMIT 100`.execute(db)).rows;
+  return rows.map(withDepositBalances);
+}
+
+export async function createInvoiceDeposit(db: Kysely<unknown>, p: Principal, input: CreateDepositInput): Promise<Row> {
+  return db.transaction().execute(async trx => {
+    await access(trx, p, 'invoices.write', input.location_id);
+    const location = (await sql`SELECT id FROM locations WHERE organization_id=${p.orgId} AND id=${input.location_id}
+      AND is_active AND archived_at IS NULL`.execute(trx)).rows[0];
+    if (!location) throw new PlatformError('Location not found', 404);
+    if (input.customer_id) {
+      const customer = (await sql`SELECT id FROM customers WHERE organization_id=${p.orgId} AND id=${input.customer_id}
+        AND archived_at IS NULL`.execute(trx)).rows[0];
+      if (!customer) throw new PlatformError('Customer not found', 404);
+    }
+    const deposit = (await sql<{ id: string }>`INSERT INTO invoice_deposits(organization_id, location_id, customer_id, amount, method, reference, created_by)
+      VALUES (${p.orgId}, ${input.location_id}, ${input.customer_id ?? null}, ${input.amount}::numeric, ${input.method}, ${input.reference ?? null},
+        ${p.kind === 'session' ? p.userId : null}) RETURNING id`.execute(trx)).rows[0];
+    if (!deposit) throw new Error('Deposit creation failed');
+    await auditAuth(trx, p, 'invoice.deposit.create', 'invoice_deposit', deposit.id, input.location_id,
+      { amount: input.amount, method: input.method, customer_id: input.customer_id ?? null });
+    return depositView(trx, p.orgId, deposit.id);
+  });
+}
+
+export async function applyInvoiceDeposit(db: Kysely<unknown>, p: Principal, id: string, input: ApplyDepositInput): Promise<InvoiceView> {
+  return db.transaction().execute(async trx => {
+    const invoice = await invoiceLocation(trx, p, id, true);
+    await access(trx, p, 'invoices.write', invoice.location_id);
+    const voidRow = (await sql`SELECT id FROM invoice_voids WHERE organization_id=${p.orgId} AND invoice_id=${id}`.execute(trx)).rows[0];
+    if (voidRow) throw new PlatformError('Invoice is void', 409);
+    const invoiceRow = (await sql<{ customer_id: string | null; total: string }>`SELECT customer_id, total::text AS total
+      FROM invoices WHERE organization_id=${p.orgId} AND id=${id}`.execute(trx)).rows[0];
+    if (!invoiceRow) throw new PlatformError('Invoice not found', 404);
+    const deposit = (await sql<{ id: string; customer_id: string | null; amount: string }>`SELECT id, customer_id, amount::text AS amount
+      FROM invoice_deposits WHERE organization_id=${p.orgId} AND location_id=${invoice.location_id} AND id=${input.deposit_id} FOR UPDATE`.execute(trx)).rows[0];
+    if (!deposit) throw new PlatformError('Deposit not found', 404);
+    if (deposit.customer_id !== null && deposit.customer_id !== invoiceRow.customer_id) {
+      throw new PlatformError('Deposit belongs to another customer', 409);
+    }
+    const amounts = (await sql<{ deposit_applied: string; paid: string }>`SELECT
+      COALESCE((SELECT sum(amount) FROM invoice_deposit_applications
+        WHERE organization_id=${p.orgId} AND deposit_id=${deposit.id}), 0)::text AS deposit_applied,
+      (COALESCE((SELECT sum(amount) FROM invoice_payments WHERE organization_id=${p.orgId} AND invoice_id=${id}), 0)
+        + COALESCE((SELECT sum(amount) FROM invoice_deposit_applications WHERE organization_id=${p.orgId} AND invoice_id=${id}), 0))::text AS paid`.execute(trx)).rows[0];
+    if (!amounts) throw new PlatformError('Deposit application failed', 500);
+    const amountCents = parseCents(input.amount);
+    const depositRemaining = parseCents(deposit.amount) - parseCents(amounts.deposit_applied);
+    if (amountCents > depositRemaining) throw new PlatformError('Deposit does not have enough remaining balance', 409);
+    const balance = parseCents(invoiceRow.total) - parseCents(amounts.paid);
+    if (amountCents > balance) throw new PlatformError('Deposit exceeds the invoice balance due', 409);
+    const application = (await sql<{ id: string }>`INSERT INTO invoice_deposit_applications(organization_id, location_id, deposit_id, invoice_id, amount, applied_by)
+      VALUES (${p.orgId}, ${invoice.location_id}, ${deposit.id}, ${id}, ${input.amount}::numeric,
+        ${p.kind === 'session' ? p.userId : null}) RETURNING id`.execute(trx)).rows[0];
+    if (!application) throw new Error('Deposit application failed');
+    await auditAuth(trx, p, 'invoice.deposit.apply', 'invoice_deposit_application', application.id, invoice.location_id,
+      { invoice_id: id, deposit_id: deposit.id, amount: input.amount });
     return invoiceView(trx, p.orgId, id);
   });
 }

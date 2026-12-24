@@ -5,7 +5,8 @@ import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import { productTypes, taxLevels } from './tax.js';
 import {
-  createInvoiceInput, createPaymentInput, voidInvoiceInput, listInvoices, createInvoice, getInvoice, addInvoicePayment, voidInvoice,
+  createInvoiceInput, createPaymentInput, voidInvoiceInput, createDepositInput, applyDepositInput,
+  listInvoices, createInvoice, getInvoice, addInvoicePayment, voidInvoice, listInvoiceDeposits, createInvoiceDeposit, applyInvoiceDeposit,
 } from './invoices.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -40,6 +41,13 @@ const paymentBody = obj({
   reference: { type: ['string', 'null'], maxLength: 4000 },
 }, ['amount', 'method']);
 const voidBody = obj({ reason: { type: ['string', 'null'], maxLength: 4000 } });
+const paymentMethods = ['cash', 'card', 'check', 'bank_transfer', 'other'] as const;
+const positiveMoneySchema = { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', exclusiveMinimum: 0 }], description: 'Money amount greater than zero, up to two decimal places' };
+const depositBody = obj({
+  location_id: id, customer_id: id, amount: positiveMoneySchema, method: { type: 'string', enum: [...paymentMethods] },
+  reference: { type: ['string', 'null'], maxLength: 4000 },
+}, ['location_id', 'amount', 'method']);
+const depositApplicationBody = obj({ deposit_id: id, amount: positiveMoneySchema }, ['deposit_id', 'amount']);
 
 const invoiceLineResponse = obj({
   id, organization_id: id, location_id: id, invoice_id: id, line_no: { type: 'integer' }, product_id: nullableId,
@@ -56,14 +64,22 @@ const paymentResponse = obj({
 const voidResponse = obj({
   id, organization_id: id, location_id: id, invoice_id: id, reason: nullableString, voided_by: nullableId, created_at: timestamp,
 }, ['id', 'organization_id', 'location_id', 'invoice_id', 'reason', 'voided_by', 'created_at'], true);
+const depositResponse = obj({
+  id, organization_id: id, location_id: id, customer_id: nullableId, amount: numericString, method: str, reference: nullableString,
+  applied: numericString, remaining: numericString, created_by: nullableId, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'customer_id', 'amount', 'method', 'reference', 'applied', 'remaining', 'created_by', 'created_at'], true);
+const depositApplicationResponse = obj({
+  id, organization_id: id, location_id: id, deposit_id: id, invoice_id: id, amount: numericString, method: str, reference: nullableString,
+  deposit_created_at: timestamp, applied_by: nullableId, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'deposit_id', 'invoice_id', 'amount', 'method', 'reference', 'deposit_created_at', 'applied_by', 'created_at'], true);
 const invoiceResponse = obj({
   id, organization_id: id, location_id: id, customer_id: nullableId, number: str, customer_name: str, customer_tax_exempt: { type: 'boolean' },
   location_name: str, location_jurisdiction: { type: 'object', additionalProperties: true }, subtotal: numericString, tax_total: numericString,
   total: numericString, created_by: nullableId, created_at: timestamp, balance_due: numericString,
-  lines: arrayOf(invoiceLineResponse), tax_lines: arrayOf(taxLineResponse), payments: arrayOf(paymentResponse),
+  lines: arrayOf(invoiceLineResponse), tax_lines: arrayOf(taxLineResponse), payments: arrayOf(paymentResponse), deposits: arrayOf(depositApplicationResponse),
   voided: { anyOf: [voidResponse, { type: 'null' }] },
 }, ['id', 'organization_id', 'location_id', 'customer_id', 'number', 'customer_name', 'customer_tax_exempt', 'location_name', 'location_jurisdiction',
-  'subtotal', 'tax_total', 'total', 'created_by', 'created_at', 'balance_due', 'lines', 'tax_lines', 'payments', 'voided'], true);
+  'subtotal', 'tax_total', 'total', 'created_by', 'created_at', 'balance_due', 'lines', 'tax_lines', 'payments', 'deposits', 'voided'], true);
 const invoiceSummaryResponse = obj({
   id, organization_id: id, location_id: id, customer_id: nullableId, number: str, customer_name: str, customer_tax_exempt: { type: 'boolean' },
   location_name: str, subtotal: numericString, tax_total: numericString, total: numericString, paid: numericString, balance_due: numericString,
@@ -86,6 +102,12 @@ export async function registerInvoiceRoutes(app: FastifyInstance, db: Kysely<unk
     getInvoice(db, actorOf(request), parsedId(request)));
   app.post('/api/v1/invoices/:id/payments', { schema: { summary: 'Record an invoice payment', params, body: paymentBody, response: result(invoiceResponse) } }, async request =>
     addInvoicePayment(db, actorOf(request), parsedId(request), createPaymentInput.parse(request.body)));
+  app.post('/api/v1/invoices/:id/deposits', { schema: { summary: 'Apply a customer deposit to an invoice balance', params, body: depositApplicationBody, response: result(invoiceResponse) } }, async request =>
+    applyInvoiceDeposit(db, actorOf(request), parsedId(request), applyDepositInput.parse(request.body)));
+  app.get('/api/v1/invoice-deposits', { schema: { summary: 'List customer deposits at a location with applied and remaining amounts', querystring: locationQuery, response: result(arrayOf(depositResponse)) } }, async request =>
+    listInvoiceDeposits(db, actorOf(request), locationInput.parse(request.query).location_id));
+  app.post('/api/v1/invoice-deposits', { schema: { summary: 'Record a customer or walk-in deposit held for future invoices', body: depositBody, response: result(depositResponse, 201) } }, async (request, reply) =>
+    reply.code(201).send(await createInvoiceDeposit(db, actorOf(request), createDepositInput.parse(request.body))));
   app.post('/api/v1/invoices/:id/void', { schema: { summary: 'Void an invoice without changing its snapshot', params, body: voidBody, response: result(invoiceResponse) } }, async request =>
     voidInvoice(db, actorOf(request), parsedId(request), voidInvoiceInput.parse(request.body ?? {})));
 }

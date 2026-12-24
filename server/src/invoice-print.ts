@@ -74,6 +74,9 @@ export function invoicePrintHtml(invoice: InvoiceView, branding: Row, location: 
   const payments = (invoice.payments ?? []).map(row => ({
     created_at: dateOnly(row.created_at), method: oneLine(row.method), reference: oneLine(row.reference), amount: oneLine(row.amount),
   }));
+  const deposits = (invoice.deposits ?? []).map(row => ({
+    created_at: dateOnly(row.deposit_created_at ?? row.created_at), method: oneLine(row.method), reference: oneLine(row.reference), amount: oneLine(row.amount),
+  }));
   const voided = invoice.voided && typeof invoice.voided === 'object' ? invoice.voided : null;
   const footer = footerParts(branding);
 
@@ -92,6 +95,9 @@ export function invoicePrintHtml(invoice: InvoiceView, branding: Row, location: 
   const paymentRows = payments.map(payment =>
     `<tr><td>${esc(payment.created_at)}</td><td>${esc(payment.method)}</td><td>${esc(payment.reference)}</td>` +
     `<td class="num">${esc(payment.amount)}</td></tr>`).join('');
+  const depositRows = deposits.map(deposit =>
+    `<tr><td>${esc(deposit.created_at)}</td><td>${esc(deposit.method)}</td><td>${esc(deposit.reference)}</td>` +
+    `<td class="num">${esc(deposit.amount)}</td></tr>`).join('');
 
   const fromLines = [
     locationName ? `<div class="strong">${esc(locationName)}</div>` : '',
@@ -105,6 +111,7 @@ export function invoicePrintHtml(invoice: InvoiceView, branding: Row, location: 
     `<tr><td>Tax</td><td class="num">${esc(oneLine(invoice.tax_total))}</td></tr>`,
     `<tr class="strong"><td>Total</td><td class="num">${esc(oneLine(invoice.total))}</td></tr>`,
     payments.length > 0 ? `<tr><td>Payments</td><td class="num">${esc(sumMoney(payments.map(payment => payment.amount)))}</td></tr>` : '',
+    deposits.length > 0 ? `<tr><td>Deposits</td><td class="num">${esc(sumMoney(deposits.map(deposit => deposit.amount)))}</td></tr>` : '',
     `<tr class="strong"><td>Balance due</td><td class="num">${esc(oneLine(invoice.balance_due))}</td></tr>`,
   ].join('');
 
@@ -194,6 +201,9 @@ export function invoicePrintHtml(invoice: InvoiceView, branding: Row, location: 
   ${payments.length > 0 ? `<section class="section"><h2>Payments</h2><table>` +
     `<thead><tr><th>Date</th><th>Method</th><th>Reference</th><th class="num">Amount</th></tr></thead>` +
     `<tbody>${paymentRows}</tbody></table></section>` : ''}
+  ${deposits.length > 0 ? `<section class="section"><h2>Deposits</h2><table>` +
+    `<thead><tr><th>Date</th><th>Method</th><th>Reference</th><th class="num">Amount</th></tr></thead>` +
+    `<tbody>${depositRows}</tbody></table></section>` : ''}
   ${footer.length > 0 ? `<footer>${footer.map(part => escLines(part)).join('<br>')}</footer>` : ''}
 </article>
 <script>${PRINT_SCRIPT}</script>

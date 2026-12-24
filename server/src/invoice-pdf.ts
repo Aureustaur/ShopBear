@@ -144,6 +144,9 @@ export function invoicePdf(invoice: InvoiceView, branding: Row, location: Row): 
   const payments = (invoice.payments ?? []).map(row => ({
     created_at: dateOnly(row.created_at), method: oneLine(row.method), reference: oneLine(row.reference), amount: oneLine(row.amount),
   }));
+  const deposits = (invoice.deposits ?? []).map(row => ({
+    created_at: dateOnly(row.deposit_created_at ?? row.created_at), method: oneLine(row.method), reference: oneLine(row.reference), amount: oneLine(row.amount),
+  }));
   const voided = invoice.voided && typeof invoice.voided === 'object' ? invoice.voided : null;
 
   const pages: string[][] = [];
@@ -284,6 +287,7 @@ export function invoicePdf(invoice: InvoiceView, branding: Row, location: Row): 
   totalRow('Tax', oneLine(invoice.tax_total));
   totalRow('Total', oneLine(invoice.total), true);
   if (payments.length > 0) totalRow('Payments', sumMoney(payments.map(payment => payment.amount)));
+  if (deposits.length > 0) totalRow('Deposits', sumMoney(deposits.map(deposit => deposit.amount)));
   totalRow('Balance due', oneLine(invoice.balance_due), true);
   y -= 6;
 
@@ -337,6 +341,26 @@ export function invoicePdf(invoice: InvoiceView, branding: Row, location: Row): 
       drawText(140, y, payment.method, FONT, 9, DARK);
       drawText(260, y, wrapText(payment.reference, 220, 9)[0] ?? '', FONT, 9, DARK);
       drawRight(COL_AMOUNT_R, y, payment.amount, FONT, 9, DARK);
+      y -= 13;
+    }
+  }
+
+  // Deposits applied to the invoice.
+  if (deposits.length > 0) {
+    if (y - 30 < BOTTOM) newContentPage();
+    drawText(MARGIN, y, 'Deposits', BOLD, 10, DARK);
+    y -= 13;
+    drawText(MARGIN, y, 'Date', BOLD, 8, MUTED);
+    drawText(140, y, 'Method', BOLD, 8, MUTED);
+    drawText(260, y, 'Reference', BOLD, 8, MUTED);
+    drawRight(COL_AMOUNT_R, y, 'Amount', BOLD, 8, MUTED);
+    y -= 5; rule(LIGHT); y -= 11;
+    for (const deposit of deposits) {
+      if (y - 12 < BOTTOM) newContentPage();
+      drawText(MARGIN, y, deposit.created_at, FONT, 9, DARK);
+      drawText(140, y, deposit.method, FONT, 9, DARK);
+      drawText(260, y, wrapText(deposit.reference, 220, 9)[0] ?? '', FONT, 9, DARK);
+      drawRight(COL_AMOUNT_R, y, deposit.amount, FONT, 9, DARK);
       y -= 13;
     }
   }

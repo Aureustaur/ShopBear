@@ -1,0 +1,259 @@
+import { randomBytes } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { InjectOptions } from 'light-my-request';
+import pg from 'pg';
+import { sql, type Kysely } from 'kysely';
+import { buildApp } from '../src/app.js';
+import { createDatabase } from '../src/database.js';
+import { migrate } from '../src/migrations.js';
+import { seed } from '../src/seed.js';
+import { createFirstAdmin } from '../src/first-admin.js';
+
+// A new database on the dedicated test server keeps this file independent of other workers.
+const testUrl = process.env.TEST_DATABASE_URL;
+if (!testUrl) throw new Error('TEST_DATABASE_URL must point to a dedicated test database ending in _test');
+const base = new URL(testUrl);
+if (!decodeURIComponent(base.pathname.slice(1)).endsWith('_test') || process.env.DATABASE_URL === testUrl) {
+  throw new Error('TEST_DATABASE_URL must be a separate database ending in _test');
+}
+const databaseName = `invoice_deposits_${randomBytes(8).toString('hex')}_test`;
+const isolatedUrl = new URL(testUrl);
+isolatedUrl.pathname = `/${databaseName}`;
+let created = false;
+let db: Kysely<unknown> | undefined;
+let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+const password = 'invoice-deposit-test-password';
+
+describe('invoice deposits', () => {
+  beforeAll(async () => {
+    const admin = new pg.Client({ connectionString: testUrl });
+    try {
+      await admin.connect();
+      await admin.query(`CREATE DATABASE "${databaseName}"`);
+      created = true;
+    } finally { await admin.end(); }
+    process.env.AUTH_SECRET = 'test-only-auth-secret-at-least-32-bytes-long';
+    db = createDatabase(isolatedUrl.toString());
+    await migrate(db, 'up');
+    await seed(db);
+    await createFirstAdmin(db, 'Deposit Admin', 'deposit-admin@example.test', password);
+    app = await buildApp(db);
+  });
+
+  afterAll(async () => {
+    try {
+      if (app) await app.close();
+      if (db) {
+        try {
+          for (let i = 0; i < 20; i++) {
+            try { await migrate(db, 'down'); } catch { break; }
+          }
+        } finally { await db.destroy(); }
+      }
+    } finally {
+      if (created) {
+        const admin = new pg.Client({ connectionString: testUrl });
+        try { await admin.connect(); await admin.query(`DROP DATABASE "${databaseName}"`); }
+        finally { await admin.end(); }
+      }
+    }
+  });
+
+  it('records deposits, applies them under locks, and updates balances, documents, reports, and RBAC', async () => {
+    if (!app || !db) throw new Error('Invoice deposit test setup failed');
+    const server = app;
+    const database = db;
+    const login = await server.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { origin: 'http://localhost:80' }, payload: { email: 'deposit-admin@example.test', password } });
+    expect(login.statusCode).toBe(200);
+    const cookie = String(login.headers['set-cookie']).split(';')[0];
+    const inject = (options: InjectOptions) => server.inject({ ...options, headers: { ...options.headers, cookie, origin: 'http://localhost:80' } });
+    const loginAs = async (email: string) => {
+      const response = await server.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { origin: 'http://localhost:80' }, payload: { email, password } });
+      expect(response.statusCode).toBe(200);
+      const sessionCookie = String(response.headers['set-cookie']).split(';')[0];
+      return (options: InjectOptions) => server.inject({ ...options, headers: { ...options.headers, cookie: sessionCookie, origin: 'http://localhost:80' } });
+    };
+
+    const branchRes = await inject({ method: 'POST', url: '/api/v1/locations', payload: { name: 'Deposit Branch', code: 'DEPBR', region: 'CA' } });
+    expect(branchRes.statusCode).toBe(201);
+    const branch: string = branchRes.json().id;
+    const otherBranchRes = await inject({ method: 'POST', url: '/api/v1/locations', payload: { name: 'Other Deposit Branch', code: 'OTHBR', region: 'CA' } });
+    expect(otherBranchRes.statusCode).toBe(201);
+    const otherBranch: string = otherBranchRes.json().id;
+    for (const [name, email, role, location] of [
+      ['Deposit Tech', 'deposit-tech@example.test', 'Tech', branch],
+      ['Deposit Counter', 'deposit-counter@example.test', 'Counter', branch],
+      ['Other Counter', 'other-counter@example.test', 'Counter', otherBranch],
+    ] as const) {
+      expect((await inject({ method: 'POST', url: '/api/v1/users', payload: { display_name: name, email, password, role, location_id: location } })).statusCode).toBe(201);
+    }
+    const techInject = await loginAs('deposit-tech@example.test');
+    const counterInject = await loginAs('deposit-counter@example.test');
+    const otherCounterInject = await loginAs('other-counter@example.test');
+
+    const customerRes = await inject({ method: 'POST', url: '/api/v1/customers', payload: { location_id: branch, type: 'business', display_name: 'Deposit Customer' } });
+    expect(customerRes.statusCode).toBe(201);
+    const customerId: string = customerRes.json().id;
+    const otherCustomerRes = await inject({ method: 'POST', url: '/api/v1/customers', payload: { location_id: branch, type: 'business', display_name: 'Other Customer' } });
+    expect(otherCustomerRes.statusCode).toBe(201);
+    const otherCustomerId: string = otherCustomerRes.json().id;
+
+    // Deposit RBAC and validation.
+    expect((await server.inject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).statusCode).toBe(401);
+    expect((await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).statusCode).toBe(200);
+    expect((await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${otherBranch}` })).statusCode).toBe(403);
+    expect((await techInject({ method: 'POST', url: '/api/v1/invoice-deposits', payload: { location_id: branch, customer_id: customerId, amount: '10.00', method: 'cash' } })).statusCode).toBe(403);
+    expect((await counterInject({ method: 'POST', url: '/api/v1/invoice-deposits', payload: { location_id: branch, customer_id: customerId, amount: '0.00', method: 'cash' } })).statusCode).toBe(400);
+    expect((await counterInject({ method: 'POST', url: '/api/v1/invoice-deposits', payload: { location_id: branch, customer_id: customerId, amount: '-5.00', method: 'cash' } })).statusCode).toBe(400);
+    expect((await counterInject({ method: 'POST', url: '/api/v1/invoice-deposits', payload: { location_id: branch, customer_id: '00000000-0000-4000-8000-000000000000', amount: '10.00', method: 'cash' } })).statusCode).toBe(404);
+
+    const customerDepositRes = await counterInject({
+      method: 'POST', url: '/api/v1/invoice-deposits',
+      payload: { location_id: branch, customer_id: customerId, amount: '150.00', method: 'cash', reference: 'DEP-1' },
+    });
+    expect(customerDepositRes.statusCode).toBe(201);
+    const customerDeposit = customerDepositRes.json();
+    expect(customerDeposit).toMatchObject({
+      location_id: branch, customer_id: customerId, amount: '150.00', method: 'cash', reference: 'DEP-1', applied: '0.00', remaining: '150.00',
+    });
+    const customerDepositId: string = customerDeposit.id;
+    const listedDeposit = (await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).json()
+      .find((row: { id: string }) => row.id === customerDepositId);
+    expect(listedDeposit).toMatchObject({ applied: '0.00', remaining: '150.00' });
+
+    const otherDepositRes = await otherCounterInject({
+      method: 'POST', url: '/api/v1/invoice-deposits',
+      payload: { location_id: otherBranch, amount: '25.00', method: 'card', reference: 'OTHER-1' },
+    });
+    expect(otherDepositRes.statusCode).toBe(201);
+    const otherDepositId: string = otherDepositRes.json().id;
+
+    const invoiceRes = await counterInject({
+      method: 'POST', url: '/api/v1/invoices',
+      payload: { location_id: branch, customer_id: customerId, lines: [{ description: 'Repair labor', product_type: 'service', quantity: '1', unit_price: '100.00' }] },
+    });
+    expect(invoiceRes.statusCode).toBe(201);
+    const invoice = invoiceRes.json();
+    expect(invoice).toMatchObject({ total: '100.00', balance_due: '100.00', deposits: [] });
+    const invoiceId: string = invoice.id;
+
+    // Cross-location deposit cannot be applied; Tech cannot apply.
+    expect((await counterInject({ method: 'POST', url: `/api/v1/invoices/${invoiceId}/deposits`, payload: { deposit_id: otherDepositId, amount: '25.00' } })).statusCode).toBe(404);
+    expect((await techInject({ method: 'POST', url: `/api/v1/invoices/${invoiceId}/deposits`, payload: { deposit_id: customerDepositId, amount: '60.00' } })).statusCode).toBe(403);
+    expect((await counterInject({ method: 'POST', url: `/api/v1/invoices/${invoiceId}/deposits`, payload: { deposit_id: customerDepositId, amount: '0.00' } })).statusCode).toBe(400);
+
+    // Apply part of the deposit: balance due drops and the invoice list shows the paid amount.
+    const appliedRes = await counterInject({ method: 'POST', url: `/api/v1/invoices/${invoiceId}/deposits`, payload: { deposit_id: customerDepositId, amount: '60.00' } });
+    expect(appliedRes.statusCode).toBe(200);
+    const applied = appliedRes.json();
+    expect(applied).toMatchObject({ balance_due: '40.00' });
+    expect(applied.deposits).toHaveLength(1);
+    const applicationId: string = applied.deposits[0].id;
+    expect(applied.deposits[0]).toMatchObject({
+      deposit_id: customerDepositId, invoice_id: invoiceId, amount: '60.00', method: 'cash', reference: 'DEP-1',
+    });
+    const afterApplyDeposit = (await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).json()
+      .find((row: { id: string }) => row.id === customerDepositId);
+    expect(afterApplyDeposit).toMatchObject({ applied: '60.00', remaining: '90.00' });
+    const listedInvoice = (await techInject({ method: 'GET', url: `/api/v1/invoices?location_id=${branch}` })).json()
+      .find((row: { id: string }) => row.id === invoiceId);
+    expect(listedInvoice).toMatchObject({ paid: '60.00', balance_due: '40.00' });
+
+    // A deposit cannot exceed the invoice balance; a card payment cannot exceed the balance after deposits.
+    const overBalance = await counterInject({ method: 'POST', url: `/api/v1/invoices/${invoiceId}/deposits`, payload: { deposit_id: customerDepositId, amount: '40.01' } });
+    expect(overBalance.statusCode).toBe(409);
+    expect(overBalance.json().error).toContain('balance due');
+    const overPayment = await counterInject({ method: 'POST', url: `/api/v1/invoices/${invoiceId}/payments`, payload: { amount: '40.01', method: 'card' } });
+    expect(overPayment.statusCode).toBe(409);
+    expect((await counterInject({ method: 'POST', url: `/api/v1/invoices/${invoiceId}/payments`, payload: { amount: '10.00', method: 'cash' } })).statusCode).toBe(200);
+    const finished = await counterInject({ method: 'POST', url: `/api/v1/invoices/${invoiceId}/deposits`, payload: { deposit_id: customerDepositId, amount: '30.00' } });
+    expect(finished.statusCode).toBe(200);
+    expect(finished.json()).toMatchObject({ balance_due: '0.00' });
+    expect(finished.json().payments).toHaveLength(1);
+    expect(finished.json().deposits).toHaveLength(2);
+
+    // Documents include applied deposits.
+    const printRes = await techInject({ method: 'GET', url: `/api/v1/invoices/${invoiceId}/print` });
+    expect(printRes.statusCode).toBe(200);
+    expect(printRes.body).toContain('Deposits');
+    expect(printRes.body).toContain('DEP-1');
+    expect(printRes.body).toContain('90.00');
+    const pdfRes = await techInject({ method: 'GET', url: `/api/v1/invoices/${invoiceId}/pdf` });
+    expect(pdfRes.statusCode).toBe(200);
+    const pdfText = pdfRes.rawPayload.toString('latin1');
+    expect(pdfText).toContain('Deposits');
+    expect(pdfText).toContain('DEP-1');
+    expect(pdfText).toContain('90.00');
+
+    // Deposit remaining balance check, customer mismatch, and walk-in deposit application.
+    const secondInvoiceRes = await counterInject({
+      method: 'POST', url: '/api/v1/invoices',
+      payload: { location_id: branch, customer_id: customerId, lines: [{ description: 'Second repair', product_type: 'service', quantity: '1', unit_price: '200.00' }] },
+    });
+    expect(secondInvoiceRes.statusCode).toBe(201);
+    const secondInvoiceId: string = secondInvoiceRes.json().id;
+    const overDeposit = await counterInject({ method: 'POST', url: `/api/v1/invoices/${secondInvoiceId}/deposits`, payload: { deposit_id: customerDepositId, amount: '60.01' } });
+    expect(overDeposit.statusCode).toBe(409);
+    expect(overDeposit.json().error).toContain('remaining');
+    expect((await counterInject({ method: 'POST', url: `/api/v1/invoices/${secondInvoiceId}/deposits`, payload: { deposit_id: customerDepositId, amount: '60.00' } })).statusCode).toBe(200);
+    const remainingAfterSecond = (await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).json()
+      .find((row: { id: string }) => row.id === customerDepositId);
+    expect(remainingAfterSecond).toMatchObject({ applied: '150.00', remaining: '0.00' });
+
+    const otherInvoiceRes = await counterInject({
+      method: 'POST', url: '/api/v1/invoices',
+      payload: { location_id: branch, customer_id: otherCustomerId, lines: [{ description: 'Other customer repair', product_type: 'service', quantity: '1', unit_price: '50.00' }] },
+    });
+    expect(otherInvoiceRes.statusCode).toBe(201);
+    const otherInvoiceId: string = otherInvoiceRes.json().id;
+    const mismatch = await counterInject({ method: 'POST', url: `/api/v1/invoices/${otherInvoiceId}/deposits`, payload: { deposit_id: customerDepositId, amount: '1.00' } });
+    expect(mismatch.statusCode).toBe(409);
+    expect(mismatch.json().error).toContain('another customer');
+
+    const walkInDepositRes = await counterInject({
+      method: 'POST', url: '/api/v1/invoice-deposits',
+      payload: { location_id: branch, amount: '20.00', method: 'card', reference: 'WALK-1' },
+    });
+    expect(walkInDepositRes.statusCode).toBe(201);
+    expect(walkInDepositRes.json()).toMatchObject({ customer_id: null, amount: '20.00', remaining: '20.00' });
+    const walkInApplied = await counterInject({ method: 'POST', url: `/api/v1/invoices/${otherInvoiceId}/deposits`, payload: { deposit_id: walkInDepositRes.json().id, amount: '20.00' } });
+    expect(walkInApplied.statusCode).toBe(200);
+    expect(walkInApplied.json()).toMatchObject({ balance_due: '30.00' });
+
+    // A voided invoice rejects deposit applications.
+    const voidInvoiceRes = await counterInject({
+      method: 'POST', url: '/api/v1/invoices',
+      payload: { location_id: branch, customer_id: customerId, lines: [{ description: 'Voided repair', product_type: 'service', quantity: '1', unit_price: '16.00' }] },
+    });
+    expect(voidInvoiceRes.statusCode).toBe(201);
+    const voidInvoiceId: string = voidInvoiceRes.json().id;
+    expect((await counterInject({ method: 'POST', url: `/api/v1/invoices/${voidInvoiceId}/void`, payload: { reason: 'Cancelled' } })).statusCode).toBe(200);
+    const unappliedRes = await counterInject({
+      method: 'POST', url: '/api/v1/invoice-deposits',
+      payload: { location_id: branch, customer_id: customerId, amount: '10.00', method: 'check', reference: 'UNUSED-1' },
+    });
+    expect(unappliedRes.statusCode).toBe(201);
+    const voidApply = await counterInject({ method: 'POST', url: `/api/v1/invoices/${voidInvoiceId}/deposits`, payload: { deposit_id: unappliedRes.json().id, amount: '10.00' } });
+    expect(voidApply.statusCode).toBe(409);
+    expect(voidApply.json().error).toBe('Invoice is void');
+
+    // Deposits and applications are immutable in the database.
+    await expect(sql`UPDATE invoice_deposits SET amount=1 WHERE id=${customerDepositId}`.execute(database)).rejects.toThrow(/immutable/);
+    await expect(sql`DELETE FROM invoice_deposits WHERE id=${customerDepositId}`.execute(database)).rejects.toThrow(/immutable/);
+    await expect(sql`UPDATE invoice_deposit_applications SET amount=1 WHERE id=${applicationId}`.execute(database)).rejects.toThrow(/immutable/);
+    await expect(sql`DELETE FROM invoice_deposit_applications WHERE id=${applicationId}`.execute(database)).rejects.toThrow(/immutable/);
+
+    // P&L counts applied deposits as invoice receipts when applied and excludes unapplied deposits.
+    // Invoice1: 90.00 deposits + 10.00 payment. Invoice2: 60.00 deposit. Other invoice: 20.00 deposit. Voided invoice excluded.
+    const pnl = await inject({ method: 'GET', url: `/api/v1/reports/pnl?location_id=${branch}&from=2000-01-01&to=2100-01-01` });
+    expect(pnl.statusCode).toBe(200);
+    expect(pnl.json()).toMatchObject({
+      revenue: '180.00', cogs: '0.00', expenses: '0.00', net: '180.00',
+      detail: { invoice_payments_received: '180.00', invoice_revenue_ex_tax: '180.00' },
+    });
+
+    const audited = (await sql<{ action: string }>`SELECT action FROM audit_logs WHERE action LIKE 'invoice.deposit.%'`.execute(database)).rows.map(row => row.action);
+    expect(audited).toContain('invoice.deposit.create');
+    expect(audited).toContain('invoice.deposit.apply');
+  }, 60_000);
+});

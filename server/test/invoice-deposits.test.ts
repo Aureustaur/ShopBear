@@ -130,7 +130,7 @@ describe('invoice deposits', () => {
 
     const invoiceRes = await counterInject({
       method: 'POST', url: '/api/v1/invoices',
-      payload: { location_id: branch, customer_id: customerId, lines: [{ description: 'Repair labor', product_type: 'service', quantity: '1', unit_price: '100.00' }] },
+      payload: { location_id: branch, customer_id: customerId, apply_deposits: false, lines: [{ description: 'Repair labor', product_type: 'service', quantity: '1', unit_price: '100.00' }] },
     });
     expect(invoiceRes.statusCode).toBe(201);
     const invoice = invoiceRes.json();
@@ -188,7 +188,7 @@ describe('invoice deposits', () => {
     // Deposit remaining balance check, customer mismatch, and walk-in deposit application.
     const secondInvoiceRes = await counterInject({
       method: 'POST', url: '/api/v1/invoices',
-      payload: { location_id: branch, customer_id: customerId, lines: [{ description: 'Second repair', product_type: 'service', quantity: '1', unit_price: '200.00' }] },
+      payload: { location_id: branch, customer_id: customerId, apply_deposits: false, lines: [{ description: 'Second repair', product_type: 'service', quantity: '1', unit_price: '200.00' }] },
     });
     expect(secondInvoiceRes.statusCode).toBe(201);
     const secondInvoiceId: string = secondInvoiceRes.json().id;
@@ -202,7 +202,7 @@ describe('invoice deposits', () => {
 
     const otherInvoiceRes = await counterInject({
       method: 'POST', url: '/api/v1/invoices',
-      payload: { location_id: branch, customer_id: otherCustomerId, lines: [{ description: 'Other customer repair', product_type: 'service', quantity: '1', unit_price: '50.00' }] },
+      payload: { location_id: branch, customer_id: otherCustomerId, apply_deposits: false, lines: [{ description: 'Other customer repair', product_type: 'service', quantity: '1', unit_price: '50.00' }] },
     });
     expect(otherInvoiceRes.statusCode).toBe(201);
     const otherInvoiceId: string = otherInvoiceRes.json().id;
@@ -223,7 +223,7 @@ describe('invoice deposits', () => {
     // A voided invoice rejects deposit applications.
     const voidInvoiceRes = await counterInject({
       method: 'POST', url: '/api/v1/invoices',
-      payload: { location_id: branch, customer_id: customerId, lines: [{ description: 'Voided repair', product_type: 'service', quantity: '1', unit_price: '16.00' }] },
+      payload: { location_id: branch, customer_id: customerId, apply_deposits: false, lines: [{ description: 'Voided repair', product_type: 'service', quantity: '1', unit_price: '16.00' }] },
     });
     expect(voidInvoiceRes.statusCode).toBe(201);
     const voidInvoiceId: string = voidInvoiceRes.json().id;
@@ -329,5 +329,82 @@ describe('invoice deposits', () => {
     expect(audited).toContain('invoice.deposit.create');
     expect(audited).toContain('invoice.deposit.apply');
     expect(audited).toContain('invoice.deposit.refund');
+
+    // Automatic deposit application on new invoices.
+    const autoCustomerRes = await inject({ method: 'POST', url: '/api/v1/customers', payload: { location_id: branch, type: 'business', display_name: 'Auto Deposit Customer' } });
+    expect(autoCustomerRes.statusCode).toBe(201);
+    const autoCustomerId: string = autoCustomerRes.json().id;
+    const autoDeposit = async (payload: Record<string, unknown>) => {
+      const response = await counterInject({ method: 'POST', url: '/api/v1/invoice-deposits', payload: { location_id: branch, method: 'cash', ...payload } });
+      expect(response.statusCode).toBe(201);
+      return response.json() as { id: string };
+    };
+    const firstAutoDeposit = await autoDeposit({ customer_id: autoCustomerId, amount: '40.00', reference: 'AUTO-1' });
+    const secondAutoDeposit = await autoDeposit({ customer_id: autoCustomerId, amount: '100.00', reference: 'AUTO-2' });
+    const otherCustomerAutoDeposit = await autoDeposit({ customer_id: otherCustomerId, amount: '50.00', reference: 'AUTO-OTHER' });
+    const walkInAutoDeposit = await autoDeposit({ amount: '20.00', reference: 'AUTO-WALKIN' });
+    const otherBranchAutoDepositRes = await otherCounterInject({ method: 'POST', url: '/api/v1/invoice-deposits',
+      payload: { location_id: otherBranch, customer_id: autoCustomerId, amount: '30.00', method: 'cash', reference: 'AUTO-OTHER-BRANCH' } });
+    expect(otherBranchAutoDepositRes.statusCode).toBe(201);
+    const otherBranchAutoDeposit: string = otherBranchAutoDepositRes.json().id;
+
+    const autoInvoiceRes = await counterInject({ method: 'POST', url: '/api/v1/invoices',
+      payload: { location_id: branch, customer_id: autoCustomerId, lines: [{ description: 'Auto apply repair', product_type: 'service', quantity: '1', unit_price: '120.00' }] } });
+    expect(autoInvoiceRes.statusCode).toBe(201);
+    const autoInvoice = autoInvoiceRes.json();
+    expect(autoInvoice).toMatchObject({ total: '120.00', balance_due: '0.00' });
+    expect(autoInvoice.deposits).toHaveLength(2);
+    expect(autoInvoice.deposits).toEqual(expect.arrayContaining([
+      expect.objectContaining({ deposit_id: firstAutoDeposit.id, amount: '40.00' }),
+      expect.objectContaining({ deposit_id: secondAutoDeposit.id, amount: '80.00' }),
+    ]));
+    const depositListAfterAuto = (await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).json() as { id: string; applied: string; remaining: string }[];
+    const remainingFor = (id: string) => depositListAfterAuto.find(row => row.id === id);
+    expect(remainingFor(firstAutoDeposit.id)).toMatchObject({ applied: '40.00', remaining: '0.00' });
+    expect(remainingFor(secondAutoDeposit.id)).toMatchObject({ applied: '80.00', remaining: '20.00' });
+    expect(remainingFor(otherCustomerAutoDeposit.id)).toMatchObject({ applied: '0.00', remaining: '50.00' });
+    expect(remainingFor(walkInAutoDeposit.id)).toMatchObject({ applied: '0.00', remaining: '20.00' });
+    const otherBranchList = (await otherCounterInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${otherBranch}` })).json() as { id: string; applied: string; remaining: string }[];
+    expect(otherBranchList.find(row => row.id === otherBranchAutoDeposit)).toMatchObject({ applied: '0.00', remaining: '30.00' });
+    const autoListedInvoice = (await techInject({ method: 'GET', url: `/api/v1/invoices?location_id=${branch}` })).json()
+      .find((row: { id: string }) => row.id === autoInvoice.id);
+    expect(autoListedInvoice).toMatchObject({ paid: '120.00', balance_due: '0.00' });
+
+    // A partial auto application uses only the remaining balance of the oldest deposit.
+    const partialAutoRes = await counterInject({ method: 'POST', url: '/api/v1/invoices',
+      payload: { location_id: branch, customer_id: autoCustomerId, lines: [{ description: 'Small auto apply repair', product_type: 'service', quantity: '1', unit_price: '10.00' }] } });
+    expect(partialAutoRes.statusCode).toBe(201);
+    expect(partialAutoRes.json()).toMatchObject({ balance_due: '0.00' });
+    expect(partialAutoRes.json().deposits).toHaveLength(1);
+    expect(partialAutoRes.json().deposits[0]).toMatchObject({ deposit_id: secondAutoDeposit.id, amount: '10.00' });
+    const afterPartialAuto = (await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).json()
+      .find((row: { id: string }) => row.id === secondAutoDeposit.id);
+    expect(afterPartialAuto).toMatchObject({ applied: '90.00', remaining: '10.00' });
+
+    // Opting out leaves deposits unapplied and the full balance due.
+    const optOutRes = await counterInject({ method: 'POST', url: '/api/v1/invoices',
+      payload: { location_id: branch, customer_id: autoCustomerId, apply_deposits: false, lines: [{ description: 'Manual deposit invoice', product_type: 'service', quantity: '1', unit_price: '15.00' }] } });
+    expect(optOutRes.statusCode).toBe(201);
+    expect(optOutRes.json()).toMatchObject({ balance_due: '15.00', deposits: [] });
+    const afterOptOut = (await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).json()
+      .find((row: { id: string }) => row.id === secondAutoDeposit.id);
+    expect(afterOptOut).toMatchObject({ applied: '90.00', remaining: '10.00' });
+
+    // Walk-in deposits stay manual and are not applied to walk-in invoices automatically.
+    const walkInInvoiceRes = await counterInject({ method: 'POST', url: '/api/v1/invoices',
+      payload: { location_id: branch, lines: [{ description: 'Walk-in invoice', product_type: 'service', quantity: '1', unit_price: '5.00' }] } });
+    expect(walkInInvoiceRes.statusCode).toBe(201);
+    expect(walkInInvoiceRes.json()).toMatchObject({ customer_name: 'Walk-in customer', balance_due: '5.00', deposits: [] });
+    const afterWalkInAuto = (await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).json()
+      .find((row: { id: string }) => row.id === walkInAutoDeposit.id);
+    expect(afterWalkInAuto).toMatchObject({ applied: '0.00', remaining: '20.00' });
+
+    // Automatic applications count as invoice receipts and audit rows.
+    const pnlAfterAuto = await inject({ method: 'GET', url: `/api/v1/reports/pnl?location_id=${branch}&from=2000-01-01&to=2100-01-01` });
+    expect(pnlAfterAuto.json()).toMatchObject({ revenue: '330.00', detail: { invoice_payments_received: '330.00' } });
+    const autoAudit = (await sql<{ automatic: string | null }>`SELECT after->>'automatic' AS automatic FROM audit_logs
+      WHERE action='invoice.deposit.apply' AND entity_id IN (SELECT id FROM invoice_deposit_applications WHERE invoice_id=${autoInvoice.id})`.execute(database)).rows;
+    expect(autoAudit.length).toBeGreaterThan(0);
+    expect(autoAudit.every(row => row.automatic === 'true')).toBe(true);
   }, 60_000);
 });

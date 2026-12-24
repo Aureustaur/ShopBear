@@ -25,7 +25,7 @@ export const invoiceLineInput = z.object({
   quantity, unit_price: price, unit_cost: price.optional(),
 }).strict().refine(line => line.product_id !== undefined || line.description !== undefined, 'A line without a product needs a description');
 export const createInvoiceInput = z.object({
-  location_id: uuid, customer_id: uuid.optional(), lines: z.array(invoiceLineInput).min(1).max(200),
+  location_id: uuid, customer_id: uuid.optional(), apply_deposits: z.boolean().optional(), lines: z.array(invoiceLineInput).min(1).max(200),
 }).strict();
 export type CreateInvoiceInput = z.infer<typeof createInvoiceInput>;
 export const createPaymentInput = z.object({
@@ -184,6 +184,36 @@ export async function createInvoice(db: Kysely<unknown>, p: Principal, input: Cr
           ${item.taxable_amount}::numeric, ${item.tax}::numeric)`.execute(trx);
     }
     await auditAuth(trx, p, 'invoice.create', 'invoice', invoice.id, location.id, { number: next.n, total: formatCents(totalCents) });
+    if (customer && input.apply_deposits !== false) {
+      let balanceCents = totalCents;
+      const customerDeposits = (await sql<{ id: string; amount: string }>`SELECT id, amount::text AS amount
+        FROM invoice_deposits WHERE organization_id=${p.orgId} AND location_id=${location.id} AND customer_id=${customer.id}
+        ORDER BY created_at, id FOR UPDATE`.execute(trx)).rows;
+      if (customerDeposits.length > 0 && balanceCents > 0n) {
+        const balances = (await sql<{ deposit_id: string; applied: string; refunded: string }>`SELECT d.id AS deposit_id,
+          COALESCE((SELECT sum(a.amount) FROM invoice_deposit_applications a
+            WHERE a.organization_id=${p.orgId} AND a.deposit_id=d.id), 0)::text AS applied,
+          COALESCE((SELECT sum(r.amount) FROM invoice_deposit_refunds r
+            WHERE r.organization_id=${p.orgId} AND r.deposit_id=d.id), 0)::text AS refunded
+          FROM invoice_deposits d
+          WHERE d.organization_id=${p.orgId} AND d.id IN (${sql.join(customerDeposits.map(deposit => sql`${deposit.id}`))})`.execute(trx)).rows;
+        const used = new Map(balances.map(row => [row.deposit_id, parseCents(row.applied) + parseCents(row.refunded)]));
+        for (const deposit of customerDeposits) {
+          if (balanceCents <= 0n) break;
+          const remaining = parseCents(deposit.amount) - (used.get(deposit.id) ?? 0n);
+          if (remaining <= 0n) continue;
+          const applyCents = remaining < balanceCents ? remaining : balanceCents;
+          const amount = formatCents(applyCents);
+          const application = (await sql<{ id: string }>`INSERT INTO invoice_deposit_applications(organization_id, location_id, deposit_id, invoice_id, amount, applied_by)
+            VALUES (${p.orgId}, ${location.id}, ${deposit.id}, ${invoice.id}, ${amount}::numeric,
+              ${p.kind === 'session' ? p.userId : null}) RETURNING id`.execute(trx)).rows[0];
+          if (!application) throw new Error('Deposit application failed');
+          await auditAuth(trx, p, 'invoice.deposit.apply', 'invoice_deposit_application', application.id, location.id,
+            { invoice_id: invoice.id, deposit_id: deposit.id, amount, automatic: true });
+          balanceCents -= applyCents;
+        }
+      }
+    }
     return invoiceView(trx, p.orgId, invoice.id);
   });
 }

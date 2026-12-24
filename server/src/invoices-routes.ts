@@ -34,6 +34,7 @@ const lineBody = obj({
 }, ['quantity', 'unit_price']);
 const invoiceBody = obj({
   location_id: id, customer_id: id,
+  apply_deposits: { type: 'boolean', default: true, description: 'Apply available customer deposits for this customer and location automatically; set false to apply manually' },
   lines: { type: 'array', minItems: 1, maxItems: 200, items: lineBody },
 }, ['location_id', 'lines']);
 const paymentBody = obj({

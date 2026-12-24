@@ -56,6 +56,7 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
   const [products, setProducts] = useState<Product[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [customerId, setCustomerId] = useState('');
+  const [applyDeposits, setApplyDeposits] = useState(true);
   const [lines, setLines] = useState<LineDraft[]>([emptyLine()]);
   const [payAmount, setPayAmount] = useState('');
   const [payMethod, setPayMethod] = useState('cash');
@@ -111,6 +112,7 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
     const controller = new AbortController();
     setError(null);
     setSelected(null);
+    setApplyDeposits(true);
     setDepositCustomerId('');
     setDepositAmount('');
     setDepositReference('');
@@ -193,6 +195,7 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
         {canWrite && <form onSubmit={(event) => { event.preventDefault(); if (!locationId) return; void run(async () => {
           const payload = {
             location_id: locationId,
+            apply_deposits: applyDeposits,
             ...(customerId ? { customer_id: customerId } : {}),
             lines: lines.map(line => line.product_id
               ? {
@@ -206,7 +209,7 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
                 }),
           };
           const created = await request<Invoice>('/api/v1/invoices', json('POST', payload));
-          setLines([emptyLine()]); setCustomerId('');
+          setLines([emptyLine()]); setCustomerId(''); setApplyDeposits(true);
           setSelected(created); setPayAmount(created.balance_due);
           setApplyDepositId(''); setApplyDepositAmount('');
           setEmailTo(customers.find(customer => customer.id === created.customer_id)?.email ?? '');
@@ -216,6 +219,8 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
             <option value="">Walk-in customer</option>
             {customers.map(customer => <option key={customer.id} value={customer.id}>{customer.display_name}{customer.tax_exempt ? ' (tax exempt)' : ''}</option>)}
           </select></label>
+          <label><input type="checkbox" checked={applyDeposits} onChange={(e) => setApplyDeposits(e.target.checked)} /> Apply available customer deposits automatically</label>
+          <p>Uses this customer's deposits at this location, oldest first. Walk-in deposits are applied manually.</p>
           <table><thead><tr><th>Product</th><th>Type</th><th>Description</th><th>Qty</th><th>Unit price</th><th>Unit cost</th><th /></tr></thead><tbody>
             {lines.map((line, index) => <tr key={index}>
               <td><select aria-label="Product" value={line.product_id} onChange={(e) => pickProduct(index, e.target.value)}>

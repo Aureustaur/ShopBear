@@ -57,14 +57,16 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
 
   async function reload(signal?: AbortSignal) {
     if (!locationId) return;
-    const [shiftResult, timerResult, shiftList] = await Promise.all([
+    const [shiftResult, timerResult, shiftList, scheduleRows] = await Promise.all([
       request<CurrentShift>('/api/v1/timeclock/shifts/current', { signal }),
       request<{ timer: Timer | null }>('/api/v1/timeclock/timers/current', { signal }),
       request<Shift[]>(`/api/v1/timeclock/shifts?${range}`, { signal }),
+      request<Schedule[]>(`/api/v1/timeclock/schedules?${location}`, { signal }),
     ]);
     setCurrent(shiftResult);
     setCurrentTimer(timerResult.timer);
     setShifts(shiftList);
+    setSchedules(scheduleRows);
     // Work order access is optional here, so the timer form falls back to a typed work order id.
     try {
       const orders = await request<WorkOrder[]>(`/api/v1/work-orders?${location}`, { signal });
@@ -73,17 +75,14 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
       if (!signal?.aborted) setWorkOrders([]);
     }
     if (canManage) {
-      const [summary, scheduleRows, userRows] = await Promise.all([
+      const [summary, userRows] = await Promise.all([
         request<Efficiency[]>(`/api/v1/timeclock/efficiency?${range}`, { signal }),
-        request<Schedule[]>(`/api/v1/timeclock/schedules?${location}`, { signal }),
         request<User[]>('/api/v1/users', { signal }),
       ]);
       setEfficiency(summary);
-      setSchedules(scheduleRows);
       setUsers(userRows);
     } else {
       setEfficiency([]);
-      setSchedules([]);
       setUsers([]);
     }
   }
@@ -214,14 +213,10 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
       </tbody></table>
     </section>
 
-    {canManage && <section>
-      <h2>Payroll and adjustments</h2>
-      <p><button type="button" disabled={busy || !locationId} onClick={() => void downloadCsv()}>Download payroll CSV</button></p>
-      <p>The payroll CSV splits each user's minutes by Monday-to-Sunday week in the location timezone. Minutes above the weekly overtime threshold are overtime.</p>
-
-      <h3>Weekly schedules</h3>
+    <section>
+      <h2>Weekly schedules</h2>
       <p>Schedules are a weekly plan only. They do not create shifts or change payroll until a user clocks in.</p>
-      <form onSubmit={(event) => { event.preventDefault(); if (!scheduleUserId) return; void run(async () => {
+      {canManage && <form onSubmit={(event) => { event.preventDefault(); if (!scheduleUserId) return; void run(async () => {
         await request('/api/v1/timeclock/schedules', json('POST', {
           location_id: locationId, user_id: scheduleUserId, day_of_week: Number(scheduleDay),
           start_time: scheduleStart, end_time: scheduleEnd, ...(scheduleNote.trim() ? { note: scheduleNote } : {}),
@@ -239,20 +234,26 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
         <label>End<input type="time" value={scheduleEnd} onChange={(e) => setScheduleEnd(e.target.value)} required /></label>
         <label>Note<input value={scheduleNote} onChange={(e) => setScheduleNote(e.target.value)} /></label>
         <button type="submit" disabled={busy || !locationId || !scheduleUserId || !scheduleStart || !scheduleEnd}>Add schedule</button>
-      </form>
+      </form>}
       {!schedules.length && <p>No weekly schedules for this location.</p>}
-      {!!schedules.length && <table><thead><tr><th>Day</th><th>User</th><th>Start</th><th>End</th><th>Note</th><th>Actions</th></tr></thead><tbody>
+      {!!schedules.length && <table><thead><tr><th>Day</th><th>User</th><th>Start</th><th>End</th><th>Note</th>{canManage && <th>Actions</th>}</tr></thead><tbody>
         {schedules.map(schedule => <tr key={schedule.id}>
           <td>{weekdays[schedule.day_of_week - 1] ?? schedule.day_of_week}</td>
           <td>{schedule.user_name}</td>
           <td>{schedule.start_time}</td>
           <td>{schedule.end_time}</td>
           <td>{schedule.note ?? '-'}</td>
-          <td><button type="button" className="secondary" disabled={busy} aria-label={`Remove schedule: ${schedule.user_name} ${weekdays[schedule.day_of_week - 1] ?? ''} ${schedule.start_time}`} onClick={() => void run(async () => {
+          {canManage && <td><button type="button" className="secondary" disabled={busy} aria-label={`Remove schedule: ${schedule.user_name} ${weekdays[schedule.day_of_week - 1] ?? ''} ${schedule.start_time}`} onClick={() => void run(async () => {
             await request(`/api/v1/timeclock/schedules/${encodeURIComponent(schedule.id)}`, json('DELETE'));
-          }, 'Schedule removed.')}>Remove</button></td>
+          }, 'Schedule removed.')}>Remove</button></td>}
         </tr>)}
       </tbody></table>}
+    </section>
+
+    {canManage && <section>
+      <h2>Payroll and adjustments</h2>
+      <p><button type="button" disabled={busy || !locationId} onClick={() => void downloadCsv()}>Download payroll CSV</button></p>
+      <p>The payroll CSV splits each user's minutes by Monday-to-Sunday week in the location timezone. Minutes above the weekly overtime threshold are overtime.</p>
 
       <h3>Weekly overtime</h3>
       <form onSubmit={(event) => { event.preventDefault(); const minutes = Math.round(Number(overtimeHours) * 60); if (!Number.isFinite(minutes)) return; void run(async () => {

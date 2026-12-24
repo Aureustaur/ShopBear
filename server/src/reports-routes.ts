@@ -1,8 +1,11 @@
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Kysely } from 'kysely';
 import { principal } from './auth-routes.js';
 import { PlatformError } from './platform.js';
-import { filingQuery, inventoryValuation, pnlCsv, pnlReport, periodQuery, taxFilingForms, taxFilingPacket, taxLiabilityCsv, taxLiabilityReport, valuationQuery } from './reports.js';
+import {
+  filingQuery, inventoryValuation, inventoryValuationPdf, pnlCsv, pnlPdf, pnlReport, periodQuery,
+  taxFilingForms, taxFilingPacket, taxFilingsPdf, taxLiabilityCsv, taxLiabilityPdf, taxLiabilityReport, valuationQuery,
+} from './reports.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
 const str = { type: 'string' };
@@ -84,5 +87,39 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   }, async (request, reply) => {
     const csv = await taxLiabilityCsv(db, actorOf(request), periodQuery.parse(request.query));
     return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="tax-liability.csv"').send(csv);
+  });
+
+  const pdfErrors = errors as Record<number, object>;
+  const pdfResponse = { 200: { type: 'string', format: 'binary', description: 'White-label PDF report document' }, ...pdfErrors };
+  const sendPdf = (reply: FastifyReply, pdf: Buffer, filename: string) => reply
+    .header('Content-Type', 'application/pdf')
+    .header('Content-Disposition', `attachment; filename="${filename}"`)
+    .header('Content-Length', String(pdf.length))
+    .header('X-Content-Type-Options', 'nosniff')
+    .header('Cache-Control', 'private, no-store')
+    .send(pdf);
+  app.get('/api/v1/reports/pnl.pdf', {
+    schema: { summary: 'Download the profit and loss summary as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await pnlPdf(db, actorOf(request), periodQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
+  app.get('/api/v1/reports/tax-liability.pdf', {
+    schema: { summary: 'Download the tax liability report as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await taxLiabilityPdf(db, actorOf(request), periodQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
+  app.get('/api/v1/reports/inventory-valuation.pdf', {
+    schema: { summary: 'Download the inventory valuation report as a white-label PDF', querystring: valuationQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await inventoryValuationPdf(db, actorOf(request), valuationQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
+  app.get('/api/v1/reports/tax-filings.pdf', {
+    schema: { summary: 'Download the sales tax filing forms as a white-label PDF', querystring: filingQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await taxFilingsPdf(db, actorOf(request), filingQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
   });
 }

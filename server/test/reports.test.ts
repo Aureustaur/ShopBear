@@ -108,9 +108,9 @@ describe('expenses and financial reports integration', () => {
     const afterVoid = await managerInject({ method: 'GET', url: `/api/v1/expenses?location_id=${location}` });
     expect(afterVoid.json().find((row: { id: string }) => row.id === expenseId)).toMatchObject({ voided: true, void_reason: 'Entered twice' });
 
-    // Trigger: expense rows cannot be updated or deleted.
-    await expect(sql`UPDATE expenses SET amount=1 WHERE id=${expenseId}`.execute(db)).rejects.toThrow(/immutable/);
-    await expect(sql`DELETE FROM expenses WHERE id=${expenseId}`.execute(db)).rejects.toThrow(/immutable/);
+    // Trigger: voided expenses cannot be updated, and expense rows cannot be deleted.
+    await expect(sql`UPDATE expenses SET amount=1 WHERE id=${expenseId}`.execute(db)).rejects.toThrow(/Voided expenses cannot be changed/);
+    await expect(sql`DELETE FROM expenses WHERE id=${expenseId}`.execute(db)).rejects.toThrow(/Expenses cannot be deleted/);
 
     // Known dataset, December 2026:
     // POS: sell 2 belts at 20.00 (cost 5.00 each) = 40.00 revenue, 10.00 cost.
@@ -160,6 +160,56 @@ describe('expenses and financial reports integration', () => {
     expect((await counterInject({ method: 'GET', url: `/api/v1/reports/pnl?location_id=${location}` })).statusCode).toBe(403);
     expect((await techInject({ method: 'GET', url: `/api/v1/reports/tax-liability?location_id=${location}` })).statusCode).toBe(403);
     expect((await counterInject({ method: 'GET', url: `/api/v1/reports/inventory-valuation?location_id=${location}` })).statusCode).toBe(403);
+
+    // White-label PDF exports for every report.
+    const brandingRes = await inject({ method: 'PUT', url: '/api/v1/settings/branding', payload: { location_id: location, brand_name: 'Harbor Repair', invoice_footer: 'Thank you from Harbor Repair' } });
+    expect(brandingRes.statusCode).toBe(200);
+    const pnlPdfRes = await managerInject({ method: 'GET', url: `/api/v1/reports/pnl.pdf?location_id=${location}&from=2000-01-01&to=2100-01-01` });
+    expect(pnlPdfRes.statusCode).toBe(200);
+    expect(pnlPdfRes.headers['content-type']).toContain('application/pdf');
+    expect(pnlPdfRes.headers['content-disposition']).toBe('attachment; filename="pnl-2000-01-01-2100-01-01.pdf"');
+    expect(pnlPdfRes.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    const pnlPdfText = pnlPdfRes.rawPayload.toString('latin1');
+    expect(pnlPdfText).toContain('PROFIT AND LOSS');
+    expect(pnlPdfText).toContain('Harbor Repair');
+    expect(pnlPdfText).toContain('Thank you from Harbor Repair');
+    expect(pnlPdfText).not.toContain('ShopBear');
+    expect(pnlPdfText).toContain('120.00');
+    expect(pnlPdfText).toContain('45.00');
+    expect(pnlPdfText).toContain('utilities');
+    expect(pnlPdfText).toContain('Page 1 of 1');
+
+    const taxPdfRes = await managerInject({ method: 'GET', url: `/api/v1/reports/tax-liability.pdf?location_id=${location}&from=2000-01-01&to=2100-01-01` });
+    expect(taxPdfRes.statusCode).toBe(200);
+    expect(taxPdfRes.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect(taxPdfRes.headers['content-disposition']).toBe('attachment; filename="tax-liability-2000-01-01-2100-01-01.pdf"');
+    const taxPdfText = taxPdfRes.rawPayload.toString('latin1');
+    expect(taxPdfText).toContain('TAX LIABILITY');
+    expect(taxPdfText).toContain('Total tax collected');
+    expect(taxPdfText).toContain('0.00');
+
+    const valuationPdfRes = await managerInject({ method: 'GET', url: `/api/v1/reports/inventory-valuation.pdf?location_id=${location}` });
+    expect(valuationPdfRes.statusCode).toBe(200);
+    expect(valuationPdfRes.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    const valuationPdfText = valuationPdfRes.rawPayload.toString('latin1');
+    expect(valuationPdfText).toContain('INVENTORY VALUATION');
+    expect(valuationPdfText).toContain('RPT-BELT');
+    expect(valuationPdfText).toContain('20.00');
+    expect(valuationPdfText).toContain('Total value');
+
+    const filingPdfRes = await managerInject({ method: 'GET', url: `/api/v1/reports/tax-filings.pdf?location_id=${location}&from=2000-01-01&to=2100-01-01` });
+    expect(filingPdfRes.statusCode).toBe(200);
+    expect(filingPdfRes.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect(filingPdfRes.headers['content-disposition']).toBe('attachment; filename="tax-filing-2000-01-01-2100-01-01.pdf"');
+    const filingPdfText = filingPdfRes.rawPayload.toString('latin1');
+    expect(filingPdfText).toContain('SALES TAX FILING FORMS');
+    expect(filingPdfText).toContain('No tax collected for this period');
+
+    // PDF exports need reports.read, a valid filing range, and a known location.
+    expect((await counterInject({ method: 'GET', url: `/api/v1/reports/pnl.pdf?location_id=${location}` })).statusCode).toBe(403);
+    expect((await techInject({ method: 'GET', url: `/api/v1/reports/inventory-valuation.pdf?location_id=${location}` })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'GET', url: `/api/v1/reports/tax-filings.pdf?location_id=${location}&from=2026-12-31&to=2026-12-01` })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'GET', url: '/api/v1/reports/pnl.pdf?location_id=00000000-0000-4000-8000-000000000000' })).statusCode).toBe(403);
 
     // Audit rows exist for expense writes.
     const audit = (await sql<{ action: string }>`SELECT action FROM audit_logs WHERE action IN ('expense.create','expense.void')`.execute(db)).rows.map(row => row.action);

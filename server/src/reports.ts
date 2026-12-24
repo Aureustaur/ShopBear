@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { requirePermission, type Principal } from './auth.js';
 import { PlatformError, getBranding, uuid } from './platform.js';
 import { taxFilingCsp, taxFilingHtml } from './tax-filing.js';
+import { reportPdf, type PdfSection } from './report-pdf.js';
 
 type Row = Record<string, unknown>;
 
@@ -254,6 +255,158 @@ export async function taxLiabilityCsv(db: Kysely<unknown>, p: Principal | null, 
   }
   lines.push(['TOTAL', '', '', (taxableBaseCents / 100).toFixed(2), report.total_tax_collected ?? '0.00', '', '', '', '', '', ''].map(csvCell).join(','));
   return `${lines.join('\n')}\n`;
+}
+
+async function pdfIdentity(db: Kysely<unknown>, orgId: string, location: string): Promise<{ branding: Row; location: Row }> {
+  const branding = await getBranding(db, location);
+  const loc = (await sql<Row>`SELECT name, address_line1, address_line2, city, region, county, postal_code, country, phone, email
+    FROM locations WHERE organization_id=${orgId} AND id=${location}`.execute(db)).rows[0] ?? {};
+  return { branding, location: loc };
+}
+
+function percentLabel(rate: unknown): string {
+  const number = Number(oneLineValue(rate));
+  if (!Number.isFinite(number)) return oneLineValue(rate);
+  return `${Number((number * 100).toFixed(4))}%`;
+}
+
+function oneLineValue(value: unknown): string {
+  return value === null || value === undefined ? '' : String(value).replace(/\s+/g, ' ').trim();
+}
+
+function rangeLabel(from: unknown, to: unknown, fallback: string): string {
+  const start = oneLineValue(from);
+  const end = oneLineValue(to);
+  return start || end ? `${start || 'start'} to ${end || 'end'}` : fallback;
+}
+
+const pnlDetailLabels: Record<string, string> = {
+  pos_gross_sales: 'POS gross sales', pos_refunds: 'POS refunds',
+  pos_sales_tax_excluded: 'POS sales tax excluded from revenue', pos_refund_tax_excluded: 'POS refund tax excluded from revenue',
+  invoice_payments_received: 'Invoice payments and applied deposits received', invoice_revenue_ex_tax: 'Invoice revenue excluding tax',
+  pos_sold_cost: 'POS cost of goods sold', pos_restocked_cost: 'POS cost of restocked returns', invoice_cost: 'Invoice cost of goods sold',
+};
+
+export async function pnlPdf(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await pnlReport(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const detail = typeof report.detail === 'object' && report.detail !== null ? report.detail as Row : {};
+  const categories = Array.isArray(report.expenses_by_category) ? report.expenses_by_category as Row[] : [];
+  const notes = Array.isArray(report.notes) ? report.notes.map(note => ({ kind: 'note' as const, text: String(note) })) : [];
+  const sections: PdfSection[] = [
+    { kind: 'heading', text: 'Summary' },
+    { kind: 'summary', rows: [
+      { label: 'Revenue', value: oneLineValue(report.revenue) },
+      { label: 'Cost of goods sold', value: oneLineValue(report.cogs) },
+      { label: 'Expenses', value: oneLineValue(report.expenses) },
+      { label: 'Net', value: oneLineValue(report.net), strong: true },
+    ] },
+    { kind: 'heading', text: 'Breakdown' },
+    { kind: 'table', table: {
+      columns: [{ label: 'Item', width: 392 }, { label: 'Amount', width: 140, align: 'right' }],
+      rows: Object.entries(detail).map(([key, value]) => [pnlDetailLabels[key] ?? key, oneLineValue(value)]),
+    } },
+    { kind: 'heading', text: 'Expenses by category' },
+    { kind: 'table', table: {
+      columns: [{ label: 'Category', width: 352 }, { label: 'Amount', width: 110, align: 'right' }, { label: 'Count', width: 70, align: 'right' }],
+      rows: categories.map(row => [oneLineValue(row.category), oneLineValue(row.amount), oneLineValue(row.count)]),
+    } },
+    ...notes,
+  ];
+  const fromTag = q.from ?? 'all';
+  const toTag = q.to ?? 'all';
+  return {
+    pdf: reportPdf({ title: 'Profit and Loss', subtitle: `Period ${rangeLabel(q.from, q.to, 'All dates')}`, sections }, branding, location),
+    filename: `pnl-${fromTag}-${toTag}.pdf`,
+  };
+}
+
+export async function taxLiabilityPdf(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await taxLiabilityReport(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const rows = Array.isArray(report.rows) ? report.rows as Row[] : [];
+  const sections: PdfSection[] = [
+    { kind: 'heading', text: 'Tax collected by jurisdiction' },
+    { kind: 'table', table: {
+      columns: [
+        { label: 'Jurisdiction', width: 180 }, { label: 'Level', width: 66 }, { label: 'Rate', width: 64, align: 'right' },
+        { label: 'Taxable base', width: 111, align: 'right' }, { label: 'Tax collected', width: 111, align: 'right' },
+      ],
+      rows: rows.map(row => [oneLineValue(row.jurisdiction_name), oneLineValue(row.jurisdiction_level), percentLabel(row.rate),
+        oneLineValue(row.taxable_base), oneLineValue(row.tax_collected)]),
+    } },
+    { kind: 'summary', rows: [{ label: 'Total tax collected', value: oneLineValue(report.total_tax_collected), strong: true }] },
+    { kind: 'note', text: oneLineValue(report.note) },
+  ];
+  const fromTag = q.from ?? 'all';
+  const toTag = q.to ?? 'all';
+  return {
+    pdf: reportPdf({ title: 'Tax Liability', subtitle: `Period ${rangeLabel(q.from, q.to, 'All dates')}`, sections }, branding, location),
+    filename: `tax-liability-${fromTag}-${toTag}.pdf`,
+  };
+}
+
+export async function inventoryValuationPdf(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await inventoryValuation(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const rows = Array.isArray(report.rows) ? report.rows as Row[] : [];
+  const asOf = oneLineValue(report.as_of);
+  const sections: PdfSection[] = [
+    { kind: 'heading', text: 'Inventory by product' },
+    { kind: 'table', table: {
+      columns: [
+        { label: 'SKU', width: 72 }, { label: 'Product', width: 208 }, { label: 'Bulk qty', width: 55, align: 'right' },
+        { label: 'Avg cost', width: 65, align: 'right' }, { label: 'Serialized', width: 60, align: 'right' }, { label: 'Value', width: 72, align: 'right' },
+      ],
+      rows: rows.map(row => [oneLineValue(row.sku), oneLineValue(row.name), oneLineValue(row.bulk_quantity),
+        oneLineValue(row.average_cost), oneLineValue(row.serialized_units), oneLineValue(row.value)]),
+    } },
+    { kind: 'summary', rows: [{ label: 'Total value', value: oneLineValue(report.total_value), strong: true }] },
+    { kind: 'note', text: oneLineValue(report.method) },
+  ];
+  return {
+    pdf: reportPdf({ title: 'Inventory Valuation', subtitle: `As of ${asOf}`, sections }, branding, location),
+    filename: `inventory-valuation-${asOf}.pdf`,
+  };
+}
+
+export async function taxFilingsPdf(db: Kysely<unknown>, p: Principal | null, q: FilingQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const packet = await taxFilingForms(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const forms = Array.isArray(packet.forms) ? packet.forms as Row[] : [];
+  const sections: PdfSection[] = [{ kind: 'heading', text: 'Filing summary' },
+    { kind: 'summary', rows: [
+      { label: 'Jurisdiction forms', value: oneLineValue(packet.form_count) },
+      { label: 'Total tax due', value: oneLineValue(packet.total_tax_collected), strong: true },
+    ] },
+  ];
+  if (forms.length === 0) {
+    sections.push({ kind: 'note', text: `No tax collected for this period (${q.from} to ${q.to}).` });
+  }
+  for (const form of forms) {
+    const level = oneLineValue(form.jurisdiction_level);
+    const levelTitle = level ? `${level.charAt(0).toUpperCase()}${level.slice(1)}` : '';
+    sections.push(
+      { kind: 'heading', text: `${oneLineValue(form.jurisdiction_name)} (${levelTitle}) - rate ${percentLabel(form.rate)}` },
+      { kind: 'summary', rows: [
+        { label: 'Invoice taxable sales', value: oneLineValue(form.invoice_taxable_base) },
+        { label: `Invoice tax collected (${oneLineValue(form.invoice_count ?? 0)} invoice(s))`, value: oneLineValue(form.invoice_tax_collected) },
+        { label: `POS taxable sales, net of refunds (${oneLineValue(form.pos_sale_count ?? 0)} sale(s))`, value: oneLineValue(form.pos_taxable_base) },
+        { label: 'POS tax collected, net of refunds', value: oneLineValue(form.pos_tax_collected) },
+        { label: 'Total taxable sales', value: oneLineValue(form.taxable_base) },
+        { label: 'Total tax due', value: oneLineValue(form.tax_collected), strong: true },
+      ] },
+    );
+  }
+  sections.push({ kind: 'note', text: oneLineValue(packet.note) });
+  return {
+    pdf: reportPdf({ title: 'Sales Tax Filing Forms', subtitle: `Filing period ${q.from} to ${q.to}`, sections }, branding, location),
+    filename: `tax-filing-${q.from}-${q.to}.pdf`,
+  };
 }
 
 // Inventory valuation at weighted average cost (inventory_costs), for quantity on hand at the as-of date.

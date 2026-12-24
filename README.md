@@ -101,7 +101,7 @@ flowchart TD
 | Path | Responsibility |
 | :--- | :--- |
 | `assets/` | Bear Built logo, icon, raster derivatives, and dark/light footer badges |
-| `db/migrations/` | Versioned, reversible Kysely PostgreSQL migrations (`0001`–`0024`) |
+| `db/migrations/` | Versioned, reversible Kysely PostgreSQL migrations (`0001`–`0025`) |
 | `server/src/` | Fastify app, auth/RBAC, platform/branding, CRM, inventory, work order, procurement, POS, tax, invoicing, and time clock modules |
 | `server/test/` | Vitest integration and unit test suites |
 | `web/src/` | React 19 UI, CSS custom-property theme engine, and views |

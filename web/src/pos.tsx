@@ -19,7 +19,11 @@ type RefundSummary = {
   id: string; sale_id: string; sale_number: string; total: string; tax_amount: string; tender_type: string | null;
   store_credit_code: string | null; created_at: string;
 };
-type PrinterSettings = { location_id: string; host: string | null; port: number; is_enabled: boolean; configured: boolean };
+type PrinterSettings = {
+  location_id: string; host: string | null; port: number; is_enabled: boolean;
+  connection_type: 'network' | 'usb' | 'serial'; device_path: string | null; code_page: 'PC437' | 'PC850' | 'PC858' | 'CP1252'; configured: boolean;
+};
+type PrinterDevice = { path: string; connection_type: 'usb' | 'serial'; label: string };
 type Draft = { product_id: string; description: string; quantity: string; unit_price: string };
 type SalePreview = {
   subtotal: string; tax_amount: string; total: string;
@@ -54,10 +58,14 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [refundReceipt, setRefundReceipt] = useState<RefundReceipt | null>(null);
   const [refunds, setRefunds] = useState<RefundSummary[]>([]);
-  const [printer, setPrinter] = useState<PrinterSettings>({ location_id: '', host: null, port: 9100, is_enabled: true, configured: false });
+  const [printer, setPrinter] = useState<PrinterSettings>({ location_id: '', host: null, port: 9100, is_enabled: true, connection_type: 'network', device_path: null, code_page: 'PC437', configured: false });
   const [printerHost, setPrinterHost] = useState('');
   const [printerPort, setPrinterPort] = useState('9100');
   const [printerEnabled, setPrinterEnabled] = useState(true);
+  const [printerConnection, setPrinterConnection] = useState<'network' | 'usb' | 'serial'>('network');
+  const [printerDevice, setPrinterDevice] = useState('');
+  const [printerCodePage, setPrinterCodePage] = useState<'PC437' | 'PC850' | 'PC858' | 'CP1252'>('PC437');
+  const [printerDevices, setPrinterDevices] = useState<PrinterDevice[]>([]);
   const [openSession, setOpenSession] = useState<Session | null>(null);
   const [registerId, setRegisterId] = useState('');
   const [openingCash, setOpeningCash] = useState('0.00');
@@ -96,7 +104,7 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
       request<Sale[]>(`/api/v1/pos/sales?${location}`, { signal }),
       request<Product[]>(`/api/v1/inventory/products`, { signal }),
       request<StoreCredit[]>(`/api/v1/pos/store-credits?${location}`, { signal }).catch(() => []),
-      request<PrinterSettings>(`/api/v1/pos/printer?${location}`, { signal }).catch(() => ({ location_id: locationId, host: null, port: 9100, is_enabled: true, configured: false })),
+      request<PrinterSettings>(`/api/v1/pos/printer?${location}`, { signal }).catch(() => ({ location_id: locationId, host: null, port: 9100, is_enabled: true, connection_type: 'network' as const, device_path: null, code_page: 'PC437' as const, configured: false })),
       request<RefundSummary[]>(`/api/v1/pos/refunds?${location}`, { signal }).catch(() => []),
     ]);
     setRegisters(r);
@@ -108,6 +116,9 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
     setPrinterHost(pr.host ?? '');
     setPrinterPort(String(pr.port));
     setPrinterEnabled(pr.is_enabled);
+    setPrinterConnection(pr.connection_type ?? 'network');
+    setPrinterDevice(pr.device_path ?? '');
+    setPrinterCodePage(pr.code_page ?? 'PC437');
     setProducts(p.filter(item => item.product_type === 'part_bulk' || item.product_type === 'part_serialized'));
     setOpenSession(s.find(item => item.status === 'open') ?? null);
   }
@@ -288,19 +299,41 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
       <p>Receipts print automatically after each sale when the printer is enabled.</p>
       {canRegisters ? <form onSubmit={(event) => { event.preventDefault(); if (!locationId) return; void run(async () => {
         const trimmed = printerHost.trim();
+        const device = printerDevice.trim();
         await request('/api/v1/pos/printer', json('PUT', {
           location_id: locationId, host: trimmed === '' ? null : trimmed, port: Number(printerPort), is_enabled: printerEnabled,
+          connection_type: printerConnection, device_path: device === '' ? null : device, code_page: printerCodePage,
         }));
       }, 'Printer settings saved.'); }}>
-        <label>Host<input value={printerHost} placeholder="192.168.1.50" onChange={(e) => setPrinterHost(e.target.value)} /></label>
-        <label>Port<input type="number" min="1" max="65535" value={printerPort} onChange={(e) => setPrinterPort(e.target.value)} /></label>
+        <label>Connection<select value={printerConnection} onChange={(e) => setPrinterConnection(e.target.value as 'network' | 'usb' | 'serial')}>
+          <option value="network">Network</option><option value="usb">USB</option><option value="serial">Serial</option>
+        </select></label>
+        {printerConnection === 'network' ? <>
+          <label>Host<input value={printerHost} placeholder="192.168.1.50" onChange={(e) => setPrinterHost(e.target.value)} /></label>
+          <label>Port<input type="number" min="1" max="65535" value={printerPort} onChange={(e) => setPrinterPort(e.target.value)} /></label>
+        </> : <>
+          <label>Device path<input value={printerDevice} placeholder="/dev/usb/lp0" onChange={(e) => setPrinterDevice(e.target.value)} /></label>
+          <button type="button" className="secondary" disabled={busy || !locationId} onClick={() => void run(async () => {
+            if (!locationId) return;
+            const found = await request<{ devices: PrinterDevice[] }>(`/api/v1/pos/printers/discover?${location}`);
+            setPrinterDevices(found.devices);
+            if (found.devices.length && !printerDevice.trim()) setPrinterDevice(found.devices[0]?.path ?? '');
+          }, 'Device scan finished.')}>Find printers</button>
+          {printerDevices.length > 0 && <label>Found devices<select value={printerDevice} onChange={(e) => setPrinterDevice(e.target.value)}>
+            <option value="">Choose a device</option>
+            {printerDevices.map(device => <option key={device.path} value={device.path}>{device.label} ({device.path})</option>)}
+          </select></label>}
+        </>}
+        <label>Code page<select value={printerCodePage} onChange={(e) => setPrinterCodePage(e.target.value as 'PC437' | 'PC850' | 'PC858' | 'CP1252')}>
+          <option value="PC437">PC437</option><option value="PC850">PC850</option><option value="PC858">PC858</option><option value="CP1252">CP1252</option>
+        </select></label>
         <label><input type="checkbox" checked={printerEnabled} onChange={(e) => setPrinterEnabled(e.target.checked)} /> Enabled</label>
         <button type="submit" disabled={busy}>Save printer settings</button>
         <button type="button" className="secondary" disabled={busy || !printer.configured} onClick={() => void run(async () => {
           if (!locationId) return;
           await request('/api/v1/pos/printer/test', json('POST', { location_id: locationId }));
         }, 'Test print sent.')}>Test print</button>
-      </form> : <p>{printer.configured && printer.host ? `Printer: ${printer.host}:${printer.port} ${printer.is_enabled ? 'enabled' : 'disabled'}.` : 'Receipt printer is not configured.'}</p>}
+      </form> : <p>{printer.configured ? (printer.connection_type === 'network' && printer.host ? `Printer: ${printer.host}:${printer.port} ${printer.is_enabled ? 'enabled' : 'disabled'}.` : printer.connection_type !== 'network' && printer.device_path ? `Printer: ${printer.device_path} ${printer.is_enabled ? 'enabled' : 'disabled'}.` : 'Receipt printer is not configured.') : 'Receipt printer is not configured.'}</p>}
     </section>
 
     <section>

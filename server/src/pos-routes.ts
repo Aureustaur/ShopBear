@@ -6,7 +6,7 @@ import { PlatformError, uuid } from './platform.js';
 import {
   createRegisterInput, openSessionInput, closeSessionInput, createSaleInput, salePreviewInput, createRefundInput, refundPreviewInput, drawerKickInput,
   listRegisters, createRegister, listSessions, openRegisterSession, closeRegisterSession, listSales, createSale, previewSale, createRefund, previewRefund, zReport,
-  listStoreCredits, drawerKick, saleReceipt, getPrinterSettings, setPrinterSettings, testPrinter, printReceipt, printerSettingsInput,
+  listStoreCredits, drawerKick, saleReceipt, getPrinterSettings, setPrinterSettings, testPrinter, printReceipt, printerSettingsInput, discoverPrinters,
   listRefunds, refundReceipt, printRefundReceipt,
 } from './pos.js';
 
@@ -66,8 +66,13 @@ const drawerKickResponse = obj({
   print_error: nullableString,
 }, ['id', 'organization_id', 'location_id', 'session_id', 'reason', 'created_by', 'created_at', 'escpos_command', 'print_status', 'print_error'], true);
 const printerSettingsResponse = obj({
-  location_id: id, host: nullableString, port: { type: 'integer' }, is_enabled: { type: 'boolean' }, configured: { type: 'boolean' }, updated_at: nullableTimestamp,
-}, ['location_id', 'host', 'port', 'is_enabled', 'configured', 'updated_at'], true);
+  location_id: id, host: nullableString, port: { type: 'integer' }, is_enabled: { type: 'boolean' },
+  connection_type: { type: 'string', enum: ['network', 'usb', 'serial'] }, device_path: nullableString,
+  code_page: { type: 'string', enum: ['PC437', 'PC850', 'PC858', 'CP1252'] }, configured: { type: 'boolean' }, updated_at: nullableTimestamp,
+}, ['location_id', 'host', 'port', 'is_enabled', 'connection_type', 'device_path', 'code_page', 'configured', 'updated_at'], true);
+const printerDiscoveryResponse = obj({
+  devices: arrayOf(obj({ path: str, connection_type: { type: 'string', enum: ['usb', 'serial'] }, label: str }, ['path', 'connection_type', 'label'], true)),
+}, ['devices'], true);
 const printerTestResponse = obj({ sent: { type: 'boolean' } }, ['sent'], true);
 const printReceiptResponse = obj({ printed: { type: 'boolean' }, sale_id: id, number: str }, ['printed', 'sale_id', 'number'], true);
 const refundPrintResponse = obj({ printed: { type: 'boolean' }, refund_id: id, sale_id: id, number: str }, ['printed', 'refund_id', 'sale_id', 'number'], true);
@@ -79,7 +84,9 @@ const refundListResponse = obj({
   id, organization_id: id, location_id: id, session_id: id, sale_id: id, sale_number: str, total: numericString, tax_amount: numericString,
   tender_type: nullableString, store_credit_code: nullableString, created_by: nullableId, created_at: timestamp, lines: arrayOf(refundLineItemResponse),
 }, ['id', 'organization_id', 'location_id', 'session_id', 'sale_id', 'sale_number', 'total', 'tax_amount', 'tender_type', 'store_credit_code', 'created_by', 'created_at', 'lines'], true);
-const printerBody = obj({ location_id: id, host: { type: ['string', 'null'], maxLength: 255 }, port: { type: 'integer', minimum: 1, maximum: 65535 }, is_enabled: { type: 'boolean' } },
+const printerBody = obj({ location_id: id, host: { type: ['string', 'null'], maxLength: 255 }, port: { type: 'integer', minimum: 1, maximum: 65535 }, is_enabled: { type: 'boolean' },
+  connection_type: { type: 'string', enum: ['network', 'usb', 'serial'] }, device_path: { type: ['string', 'null'], maxLength: 255 },
+  code_page: { type: 'string', enum: ['PC437', 'PC850', 'PC858', 'CP1252'] } },
   ['location_id', 'host', 'port', 'is_enabled']);
 const receiptPaymentResponse = obj({
   tender_type: { type: 'string', enum: ['cash', 'card', 'store_credit'] }, amount: numericString, card_reference: nullableString, store_credit_code: nullableString,
@@ -207,8 +214,11 @@ export async function registerPosRoutes(app: FastifyInstance, db: Kysely<unknown
   app.get('/api/v1/pos/printer', { schema: { summary: 'Get receipt printer settings for a location', querystring: locationQuery, response: result(printerSettingsResponse) } }, async request => {
     return getPrinterSettings(db, actorOf(request), locationInput.parse(request.query).location_id);
   });
-  app.put('/api/v1/pos/printer', { schema: { summary: 'Save receipt printer host, port, and enabled flag for a location (pos.registers.manage)', body: printerBody, response: result(printerSettingsResponse) } }, async request => {
+  app.put('/api/v1/pos/printer', { schema: { summary: 'Save receipt printer connection, target, code page, and enabled flag for a location (pos.registers.manage)', body: printerBody, response: result(printerSettingsResponse) } }, async request => {
     return setPrinterSettings(db, actorOf(request), printerSettingsInput.parse(request.body));
+  });
+  app.get('/api/v1/pos/printers/discover', { schema: { summary: 'List local USB and serial printer devices found by the server (pos.registers.manage)', querystring: locationQuery, response: result(printerDiscoveryResponse) } }, async request => {
+    return discoverPrinters(db, actorOf(request), locationInput.parse(request.query).location_id);
   });
   app.post('/api/v1/pos/printer/test', { schema: { summary: 'Send a short test print to the configured receipt printer (pos.registers.manage)', body: obj({ location_id: id }, ['location_id']), response: result(printerTestResponse) } }, async request => {
     return testPrinter(db, actorOf(request), z.object({ location_id: uuid }).strict().parse(request.body).location_id);

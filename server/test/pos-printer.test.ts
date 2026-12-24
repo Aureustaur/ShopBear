@@ -1,4 +1,7 @@
 import { randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer, type Server, type Socket } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { InjectOptions } from 'light-my-request';
@@ -9,6 +12,7 @@ import { createDatabase } from '../src/database.js';
 import { migrate } from '../src/migrations.js';
 import { seed } from '../src/seed.js';
 import { createFirstAdmin } from '../src/first-admin.js';
+import { discoverPrinterDevices, encodePrinterText, receiptEscpos, sendDevice } from '../src/printer.js';
 
 // A new database on the dedicated test server keeps this file independent of other workers.
 const testUrl = process.env.TEST_DATABASE_URL;
@@ -68,6 +72,44 @@ async function waitForNewBuffer(printer: FakePrinter, previousCount: number, tim
 }
 const CUT = Buffer.from([0x1d, 0x56, 0x42, 0x00]);
 const PULSE = Buffer.from([0x1b, 0x70, 0x00, 0x19, 0xfa]);
+
+describe('receipt printer encoding and local devices', () => {
+  it('encodes latin characters in each code page and selects the code page', () => {
+    expect([...encodePrinterText('Café', 'PC437')]).toEqual([0x43, 0x61, 0x66, 0x82]);
+    expect([...encodePrinterText('Café', 'CP1252')]).toEqual([0x43, 0x61, 0x66, 0xe9]);
+    expect([...encodePrinterText('5€', 'PC858')]).toEqual([0x35, 0xd5]);
+    expect([...encodePrinterText('5€', 'PC850')]).toEqual([0x35, 0x3f]);
+    expect([...encodePrinterText('Å', 'PC850')]).toEqual([0x8f]);
+    expect([...encodePrinterText('ö', 'PC437')]).toEqual([0x94]);
+    const receipt = receiptEscpos('Hi', 'PC858');
+    expect([...receipt.subarray(0, 5)]).toEqual([0x1b, 0x40, 0x1b, 0x74, 19]);
+  });
+
+  it('writes to a device path, reports missing devices, and discovers local devices', async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'shopbear-printer-'));
+    try {
+      const file = join(temp, 'device');
+      await writeFile(file, '');
+      await sendDevice(file, Buffer.from([1, 2, 3]));
+      expect([...(await readFile(file))]).toEqual([1, 2, 3]);
+      await expect(sendDevice(join(temp, 'missing'), Buffer.from([1]))).rejects.toMatchObject({ status: 502 });
+      await mkdir(join(temp, 'usb'));
+      await mkdir(join(temp, 'serial', 'by-id'), { recursive: true });
+      await writeFile(join(temp, 'usb', 'lp0'), '');
+      await writeFile(join(temp, 'ttyUSB0'), '');
+      await writeFile(join(temp, 'ttyACM0'), '');
+      await writeFile(join(temp, 'serial', 'by-id', 'usb-printer-1'), '');
+      expect(await discoverPrinterDevices(temp)).toEqual([
+        { path: '/dev/serial/by-id/usb-printer-1', connection_type: 'serial', label: 'Serial printer usb-printer-1' },
+        { path: '/dev/ttyACM0', connection_type: 'serial', label: 'Serial printer ttyACM0' },
+        { path: '/dev/ttyUSB0', connection_type: 'serial', label: 'Serial printer ttyUSB0' },
+        { path: '/dev/usb/lp0', connection_type: 'usb', label: 'USB printer lp0' },
+      ]);
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('POS receipt printer integration', () => {
   beforeAll(async () => {
@@ -130,7 +172,12 @@ describe('POS receipt printer integration', () => {
       // RBAC and defaults: anyone with pos.read can view, only pos.registers.manage can change.
       const defaults = await counterInject({ method: 'GET', url: `/api/v1/pos/printer?location_id=${location}` });
       expect(defaults.statusCode).toBe(200);
-      expect(defaults.json()).toMatchObject({ location_id: location, host: null, port: 9100, is_enabled: true, configured: false });
+      expect(defaults.json()).toMatchObject({ location_id: location, host: null, port: 9100, is_enabled: true, connection_type: 'network', device_path: null, code_page: 'PC437', configured: false });
+      const discovered = await managerInject({ method: 'GET', url: `/api/v1/pos/printers/discover?location_id=${location}` });
+      expect(discovered.statusCode).toBe(200);
+      expect(Array.isArray(discovered.json().devices)).toBe(true);
+      expect((await counterInject({ method: 'GET', url: `/api/v1/pos/printers/discover?location_id=${location}` })).statusCode).toBe(403);
+      expect((await techInject({ method: 'GET', url: `/api/v1/pos/printers/discover?location_id=${location}` })).statusCode).toBe(403);
       expect((await techInject({ method: 'GET', url: `/api/v1/pos/printer?location_id=${location}` })).statusCode).toBe(200);
       expect((await counterInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: '127.0.0.1', port: fake.port, is_enabled: true } })).statusCode).toBe(403);
       expect((await counterInject({ method: 'POST', url: '/api/v1/pos/printer/test', payload: { location_id: location } })).statusCode).toBe(403);
@@ -139,7 +186,16 @@ describe('POS receipt printer integration', () => {
 
       const saved = await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: '127.0.0.1', port: fake.port, is_enabled: true } });
       expect(saved.statusCode).toBe(200);
-      expect(saved.json()).toMatchObject({ location_id: location, host: '127.0.0.1', port: fake.port, is_enabled: true, configured: true });
+      expect(saved.json()).toMatchObject({ location_id: location, host: '127.0.0.1', port: fake.port, is_enabled: true, connection_type: 'network', device_path: null, code_page: 'PC437', configured: true });
+
+      // The selected code page is sent with ESC t before the receipt text.
+      const cpSaved = await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: '127.0.0.1', port: fake.port, is_enabled: true, code_page: 'CP1252' } });
+      expect(cpSaved.statusCode).toBe(200);
+      expect(cpSaved.json()).toMatchObject({ connection_type: 'network', code_page: 'CP1252', configured: true });
+      const beforeCp = fake.buffers.length;
+      expect((await managerInject({ method: 'POST', url: '/api/v1/pos/printer/test', payload: { location_id: location } })).statusCode).toBe(200);
+      const cpBytes = await waitForNewBuffer(fake, beforeCp);
+      expect([...cpBytes.subarray(0, 5)]).toEqual([0x1b, 0x40, 0x1b, 0x74, 0x10]);
 
       // Test print sends ESC/POS init, text, and cut.
       const beforeTest = fake.buffers.length;
@@ -297,6 +353,21 @@ describe('POS receipt printer integration', () => {
       const clearedSale = await counterInject({ method: 'POST', url: '/api/v1/pos/sales', payload: { session_id: sessionId, lines: [{ product_id: beltId, quantity: '1', unit_price: '25.00' }], tenders: [{ type: 'cash', amount: '25.00' }] } });
       expect(clearedSale.statusCode).toBe(201);
       expect(clearedSale.json()).toMatchObject({ print_status: 'not_configured', print_error: null });
+
+      // Serial and USB connections use a local device path; bad paths are rejected.
+      expect((await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: null, port: 9100, is_enabled: true, connection_type: 'usb', device_path: '/etc/passwd' } })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: null, port: 9100, is_enabled: true, connection_type: 'serial', device_path: '/dev/ttyUSB0/../etc' } })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: null, port: 9100, is_enabled: true, connection_type: 'serial', device_path: '/dev/ttyUSB99', code_page: 'PC858' } })).statusCode).toBe(200);
+      const serialSaved = await managerInject({ method: 'GET', url: `/api/v1/pos/printer?location_id=${location}` });
+      expect(serialSaved.json()).toMatchObject({ connection_type: 'serial', device_path: '/dev/ttyUSB99', code_page: 'PC858', configured: true });
+      expect((await counterInject({ method: 'POST', url: `/api/v1/pos/sales/${saleId}/print` })).statusCode).toBe(502);
+      const serialKick = await counterInject({ method: 'POST', url: `/api/v1/pos/sessions/${sessionId}/drawer-kick`, payload: { reason: 'Serial offline' } });
+      expect(serialKick.statusCode).toBe(201);
+      expect(serialKick.json().print_status).toBe('failed');
+      expect(serialKick.json().print_error.length).toBeGreaterThan(0);
+      const usbNull = await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: null, port: 9100, is_enabled: true, connection_type: 'usb', device_path: null } });
+      expect(usbNull.json()).toMatchObject({ connection_type: 'usb', device_path: null, configured: false });
+      expect((await counterInject({ method: 'POST', url: `/api/v1/pos/sales/${saleId}/print` })).statusCode).toBe(409);
     } finally {
       await fake.close();
     }

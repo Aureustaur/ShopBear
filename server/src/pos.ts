@@ -1,9 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { sql, type Kysely, type Transaction } from 'kysely';
 import { z } from 'zod';
 import { auditAuth, requirePermission, type Principal } from './auth.js';
 import { posDefectiveUnit, posRestockStock, posSaleStock } from './inventory.js';
-import { PlatformError, uuid } from './platform.js';
+import { getBranding, PlatformError, uuid } from './platform.js';
 import {
   computeTax, defaultTaxability, formatCents, parseCents, taxShareCents,
   type LocationJurisdiction, type ProductType, type TaxRuleRecord,
@@ -28,7 +28,8 @@ export const closeSessionInput = z.object({ counted_cash: money }).strict();
 const saleLineInput = z.object({
   product_id: uuid, quantity, unit_price: price, bin_id: uuid.nullable().optional(), inventory_unit_id: uuid.nullable().optional(),
 }).strict();
-const tenderInput = z.object({ type: z.enum(['cash', 'card']), amount: money, card_reference: optionalText }).strict();
+const tenderInput = z.object({ type: z.enum(['cash', 'card', 'store_credit']), amount: money, card_reference: optionalText, store_credit_code: short.optional() }).strict();
+export const drawerKickInput = z.object({ reason: optionalText }).strict();
 export const salePreviewInput = z.object({
   session_id: uuid, lines: z.array(saleLineInput).min(1).max(200),
 }).strict();
@@ -179,12 +180,15 @@ async function priceSale(trx: Transaction<unknown>, p: Principal, location: stri
     subtotalCents, taxCents, totalCents: subtotalCents + taxCents, tax,
   };
 }
-// Splits the sale into cash kept and card. Cash may be overpaid; the difference is change.
+// Splits the sale into cash kept, card, and store credit. Cash may be overpaid; the difference is change.
+// Card and store credit do not give change and cannot exceed the sale total.
 export function tenderSplit(totalCents: number, tenders: TenderInput[]): { cashKept: number; cardTotal: number; change: number } {
   const cashTendered = tenders.filter(t => t.type === 'cash').reduce((sum, t) => sum + cents(t.amount), 0);
   const cardTotal = tenders.filter(t => t.type === 'card').reduce((sum, t) => sum + cents(t.amount), 0);
+  const storeCreditTotal = tenders.filter(t => t.type === 'store_credit').reduce((sum, t) => sum + cents(t.amount), 0);
   if (cardTotal > totalCents) throw new PlatformError('Card tenders cannot exceed the sale total');
-  const cashKept = totalCents - cardTotal;
+  if (cardTotal + storeCreditTotal > totalCents) throw new PlatformError('Card and store credit tenders cannot exceed the sale total');
+  const cashKept = totalCents - cardTotal - storeCreditTotal;
   if (cashTendered < cashKept) throw new PlatformError('Tenders do not cover the sale total');
   return { cashKept, cardTotal, change: cashTendered - cashKept };
 }
@@ -220,6 +224,22 @@ export async function createSale(db: Kysely<unknown>, p: Principal, input: z.inf
     if (totalCents <= 0) throw new PlatformError('Sale total must be positive');
     const split = tenderSplit(totalCents, input.tenders);
     for (const t of input.tenders) if (t.type === 'card' && !t.card_reference) throw new PlatformError('Card tenders need a card reference');
+    const storeCreditTenders = input.tenders.filter(t => t.type === 'store_credit');
+    if (storeCreditTenders.length > 1) throw new PlatformError('Only one store credit tender is allowed', 400);
+    const storeCreditTender = storeCreditTenders[0];
+    let storeCredit: { id: string; code: string } | null = null;
+    if (storeCreditTender) {
+      const creditCode = storeCreditTender.store_credit_code;
+      if (!creditCode) throw new PlatformError('Store credit tenders need a store credit code', 400);
+      const amountCents = cents(storeCreditTender.amount);
+      if (amountCents <= 0) throw new PlatformError('Store credit amount must be positive', 400);
+      const credit = (await sql<{ id: string; code: string; balance: string; is_active: boolean }>`SELECT id, code, balance::text AS balance, is_active FROM store_credits
+        WHERE organization_id=${p.orgId} AND location_id=${session.location_id} AND code=${creditCode} FOR UPDATE`.execute(trx)).rows[0];
+      if (!credit) throw new PlatformError('Store credit not found', 404);
+      if (!credit.is_active) throw new PlatformError('Store credit is not active', 409);
+      if (cents(credit.balance) < amountCents) throw new PlatformError('Store credit balance is too low', 409);
+      storeCredit = { id: credit.id, code: credit.code };
+    }
     const sale = (await sql<Row>`INSERT INTO pos_sales(organization_id,location_id,session_id,subtotal,tax_amount,total,change_due,created_by)
       VALUES (${p.orgId},${session.location_id},${session.id},${formatCents(priced.subtotalCents)}::numeric,${priced.tax.total}::numeric,${formatCents(priced.totalCents)}::numeric,${fromCents(split.change)}::numeric,${p.kind === 'session' ? p.userId : null}) RETURNING *`.execute(trx)).rows[0];
     if (!sale || typeof sale.id !== 'string') throw new Error('Sale creation failed');
@@ -237,6 +257,15 @@ export async function createSale(db: Kysely<unknown>, p: Principal, input: z.inf
     for (const t of input.tenders.filter(t => t.type === 'card')) {
       await sql`INSERT INTO pos_payments(organization_id,location_id,session_id,sale_id,tender_type,amount,card_reference) VALUES (${p.orgId},${session.location_id},${session.id},${sale.id},'card',${t.amount}::numeric,${t.card_reference ?? null})`.execute(trx);
     }
+    if (storeCreditTender && storeCredit) {
+      await sql`UPDATE store_credits SET balance=balance-${storeCreditTender.amount}::numeric, updated_at=now()
+        WHERE organization_id=${p.orgId} AND location_id=${session.location_id} AND id=${storeCredit.id}`.execute(trx);
+      await sql`INSERT INTO pos_payments(organization_id,location_id,session_id,sale_id,tender_type,amount,store_credit_id)
+        VALUES (${p.orgId},${session.location_id},${session.id},${sale.id},'store_credit',${storeCreditTender.amount}::numeric,${storeCredit.id})`.execute(trx);
+      await sql`INSERT INTO store_credit_transactions(organization_id,location_id,credit_id,kind,amount,sale_id,created_by)
+        VALUES (${p.orgId},${session.location_id},${storeCredit.id},'redeem',${storeCreditTender.amount}::numeric,${sale.id},${p.kind === 'session' ? p.userId : null})`.execute(trx);
+      await audit(trx, p, 'pos.store_credit.redeem', 'store_credit', storeCredit.id, session.location_id, { code: storeCredit.code, amount: storeCreditTender.amount, sale_id: sale.id });
+    }
     await audit(trx, p, 'pos.sale.create', 'pos_sale', sale.id, session.location_id, { sale, lines: priced.lines.length });
     return (await loadSale(trx, p, sale.id)) ?? sale;
   });
@@ -253,6 +282,15 @@ export async function listSales(db: DB, p: Principal, location: string, session:
   return (await sql<Row>`SELECT s.*, (SELECT coalesce(json_agg(l ORDER BY l.created_at,l.id),'[]'::json) FROM pos_sale_lines l WHERE l.sale_id=s.id) AS lines, ${taxLinesJson}
     FROM pos_sales s WHERE s.organization_id=${p.orgId} AND s.location_id=${location} AND (${session ?? null}::uuid IS NULL OR s.session_id=${session ?? null}::uuid)
     ORDER BY s.created_at DESC, s.id LIMIT 100`.execute(db)).rows;
+}
+
+async function newStoreCreditCode(db: DB, p: Principal, location: string): Promise<string> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const code = `SC-${randomBytes(4).toString('hex').toUpperCase()}`;
+    const taken = (await sql`SELECT 1 FROM store_credits WHERE organization_id=${p.orgId} AND location_id=${location} AND code=${code}`.execute(db)).rows[0];
+    if (!taken) return code;
+  }
+  throw new Error('Store credit code generation failed');
 }
 
 // Tax rows for one refund: tax is the difference of the cumulative share before and after this refund,
@@ -337,6 +375,14 @@ export async function createRefund(db: Kysely<unknown>, p: Principal, saleId: st
     if (cents(input.tender.amount) !== totalCents) throw new PlatformError('Refund tender must equal the refund total');
     if (input.tender.type === 'card' && !input.tender.card_reference) throw new PlatformError('Card refunds need a card reference');
     const refundId = randomUUID();
+    let storeCredit: { id: string; code: string } | null = null;
+    if (input.tender.type === 'store_credit') {
+      const code = await newStoreCreditCode(trx, p, sale.location_id);
+      const created = (await sql<{ id: string; code: string }>`INSERT INTO store_credits(organization_id,location_id,code,original_amount,balance,created_by)
+        VALUES (${p.orgId},${sale.location_id},${code},${fromCents(totalCents)}::numeric,${fromCents(totalCents)}::numeric,${p.kind === 'session' ? p.userId : null}) RETURNING id, code`.execute(trx)).rows[0];
+      if (!created) throw new Error('Store credit creation failed');
+      storeCredit = created;
+    }
     const refund = (await sql<Row>`INSERT INTO pos_refunds(id,organization_id,location_id,session_id,sale_id,total,tax_amount,created_by)
       VALUES (${refundId},${p.orgId},${sale.location_id},${session.id},${sale.id},${fromCents(totalCents)}::numeric,${fromCents(prepared.taxCents)}::numeric,${p.kind === 'session' ? p.userId : null}) RETURNING *`.execute(trx)).rows[0];
     if (!refund) throw new Error('Refund creation failed');
@@ -351,10 +397,15 @@ export async function createRefund(db: Kysely<unknown>, p: Principal, saleId: st
           VALUES (${p.orgId},${sale.location_id},${refundId},${line.saleLine.id},${row.jurisdiction_level},${row.jurisdiction_name},${row.rate}::numeric,${row.taxable_amount}::numeric,${row.tax_amount}::numeric)`.execute(trx);
       }
     }
-    await sql`INSERT INTO pos_payments(organization_id,location_id,session_id,refund_id,tender_type,amount,card_reference)
-      VALUES (${p.orgId},${sale.location_id},${session.id},${refundId},${input.tender.type},${fromCents(totalCents)}::numeric,${input.tender.card_reference ?? null})`.execute(trx);
+    await sql`INSERT INTO pos_payments(organization_id,location_id,session_id,refund_id,tender_type,amount,card_reference,store_credit_id)
+      VALUES (${p.orgId},${sale.location_id},${session.id},${refundId},${input.tender.type},${fromCents(totalCents)}::numeric,${input.tender.card_reference ?? null},${storeCredit?.id ?? null})`.execute(trx);
+    if (storeCredit) {
+      await sql`INSERT INTO store_credit_transactions(organization_id,location_id,credit_id,kind,amount,refund_id,created_by)
+        VALUES (${p.orgId},${sale.location_id},${storeCredit.id},'issue',${fromCents(totalCents)}::numeric,${refundId},${p.kind === 'session' ? p.userId : null})`.execute(trx);
+      await audit(trx, p, 'pos.store_credit.issue', 'store_credit', storeCredit.id, sale.location_id, { code: storeCredit.code, amount: fromCents(totalCents), refund_id: refundId });
+    }
     await audit(trx, p, 'pos.refund.create', 'pos_refund', refundId, sale.location_id, { refund, lines: prepared.lines.length });
-    return refund;
+    return { ...refund, store_credit_code: storeCredit?.code ?? null };
   });
 }
 type CheckedRefundLine = { saleLine: SaleLine; quantity: string; amount: string; disposition: 'restock' | 'defective' };
@@ -389,13 +440,121 @@ export async function zReport(db: DB, p: Principal, sessionId: string): Promise<
       (SELECT COALESCE(sum(amount),0)::text FROM pos_payments WHERE session_id=${sessionId} AND sale_id IS NOT NULL AND tender_type='cash') AS cash_sales,
       (SELECT COALESCE(sum(amount),0)::text FROM pos_payments WHERE session_id=${sessionId} AND sale_id IS NOT NULL AND tender_type='card') AS card_sales,
       (SELECT COALESCE(sum(amount),0)::text FROM pos_payments WHERE session_id=${sessionId} AND refund_id IS NOT NULL AND tender_type='cash') AS cash_refunds,
-      (SELECT COALESCE(sum(amount),0)::text FROM pos_payments WHERE session_id=${sessionId} AND refund_id IS NOT NULL AND tender_type='card') AS card_refunds`.execute(db)).rows[0];
+      (SELECT COALESCE(sum(amount),0)::text FROM pos_payments WHERE session_id=${sessionId} AND refund_id IS NOT NULL AND tender_type='card') AS card_refunds,
+      (SELECT COALESCE(sum(amount),0)::text FROM pos_payments WHERE session_id=${sessionId} AND sale_id IS NOT NULL AND tender_type='store_credit') AS store_credit_sales,
+      (SELECT COALESCE(sum(amount),0)::text FROM pos_payments WHERE session_id=${sessionId} AND refund_id IS NOT NULL AND tender_type='store_credit') AS store_credit_refunds,
+      (SELECT count(*) FROM pos_drawer_kicks WHERE session_id=${sessionId})::int AS drawer_kicks`.execute(db)).rows[0];
   const detail = (await sql<Row>`SELECT id,status,opening_cash::text,expected_cash::text,counted_cash::text,variance::text,opened_at,closed_at FROM pos_sessions WHERE id=${sessionId}`.execute(db)).rows[0] ?? {};
   const net = cents(String(totals?.gross_sales)) - cents(String(totals?.refunds));
   return {
     session: detail, sales_count: totals?.sales_count ?? 0, gross_sales: totals?.gross_sales ?? '0.00', tax_amount: totals?.tax_amount ?? '0.00',
     refunds: totals?.refunds ?? '0.00', net_sales: fromCents(net),
-    tenders: { cash_sales: totals?.cash_sales, card_sales: totals?.card_sales, cash_refunds: totals?.cash_refunds, card_refunds: totals?.card_refunds },
+    tenders: {
+      cash_sales: totals?.cash_sales, card_sales: totals?.card_sales, cash_refunds: totals?.cash_refunds, card_refunds: totals?.card_refunds,
+      store_credit_sales: totals?.store_credit_sales, store_credit_refunds: totals?.store_credit_refunds,
+    },
+    drawer_kicks: totals?.drawer_kicks ?? 0,
     expected_cash: detail.expected_cash ?? null, counted_cash: detail.counted_cash ?? null, variance: detail.variance ?? null,
+  };
+}
+
+// Store credits
+export async function listStoreCredits(db: DB, p: Principal, location: string): Promise<Row[]> {
+  await access(db, p, 'pos.read', location);
+  return (await sql<Row>`SELECT id, organization_id, location_id, code, original_amount::text AS original_amount, balance::text AS balance,
+      is_active, created_by, created_at, updated_at
+    FROM store_credits WHERE organization_id=${p.orgId} AND location_id=${location} ORDER BY created_at DESC, id DESC LIMIT 100`.execute(db)).rows;
+}
+
+// ESC/POS drawer pulse bytes for a printer bridge. The server records the kick and never sends bytes to hardware.
+const escposDrawerPulse = Buffer.from([0x1b, 0x70, 0x00, 0x19, 0xfa]).toString('base64');
+
+export async function drawerKick(db: Kysely<unknown>, p: Principal, sessionId: string, input: z.infer<typeof drawerKickInput>): Promise<Row> {
+  return db.transaction().execute(async trx => {
+    const session = await loadSession(trx, p, sessionId, true);
+    await access(trx, p, 'pos.write', session.location_id);
+    if (session.status !== 'open') throw new PlatformError('Session is closed', 409);
+    const row = (await sql<Row>`INSERT INTO pos_drawer_kicks(organization_id,location_id,session_id,reason,created_by)
+      VALUES (${p.orgId},${session.location_id},${sessionId},${input.reason ?? null},${p.kind === 'session' ? p.userId : null}) RETURNING *`.execute(trx)).rows[0];
+    if (!row) throw new Error('Drawer kick failed');
+    await audit(trx, p, 'pos.drawer.kick', 'pos_drawer_kick', String(row.id), session.location_id, row);
+    return { ...row, escpos_command: escposDrawerPulse };
+  });
+}
+
+// Printable receipt built from stored sale rows and effective branding only.
+const RECEIPT_WIDTH = 40;
+const receiptCentre = (value: string): string => {
+  const line = value.slice(0, RECEIPT_WIDTH);
+  return ' '.repeat(Math.max(0, Math.floor((RECEIPT_WIDTH - line.length) / 2))) + line;
+};
+const receiptRow = (left: string, right: string): string => {
+  const rightSize = right.length;
+  const text = left.slice(0, Math.max(0, RECEIPT_WIDTH - rightSize - 1)).padEnd(Math.max(0, RECEIPT_WIDTH - rightSize));
+  return text + right;
+};
+export async function saleReceipt(db: DB, p: Principal, saleId: string): Promise<Row> {
+  const located = (await sql<{ id: string; location_id: string }>`SELECT id, location_id FROM pos_sales WHERE organization_id=${p.orgId} AND id=${saleId}`.execute(db)).rows[0];
+  if (!located) throw new PlatformError('Sale not found', 404);
+  await access(db, p, 'pos.read', located.location_id);
+  const sale = (await sql<Row>`SELECT s.id, s.number::text AS number, s.subtotal::text AS subtotal, s.tax_amount::text AS tax_amount, s.total::text AS total,
+      s.change_due::text AS change_due, s.created_at, to_char(s.created_at, 'YYYY-MM-DD HH24:MI') AS created_label,
+      l.name AS location_name, l.address_line1, l.address_line2, l.city, l.region, l.postal_code, l.phone,
+      r.code AS register_code, r.name AS register_name, u.display_name AS cashier_name
+    FROM pos_sales s JOIN locations l ON l.id=s.location_id JOIN pos_sessions ps ON ps.id=s.session_id JOIN pos_registers r ON r.id=ps.register_id
+    LEFT JOIN users u ON u.id=s.created_by
+    WHERE s.organization_id=${p.orgId} AND s.id=${saleId}`.execute(db)).rows[0];
+  if (!sale) throw new PlatformError('Sale not found', 404);
+  const lines = (await sql<Row>`SELECT description, sku, quantity::text AS quantity, unit_price::text AS unit_price, line_total::text AS line_total, tax_amount::text AS tax_amount
+    FROM pos_sale_lines WHERE organization_id=${p.orgId} AND sale_id=${saleId} ORDER BY created_at, id`.execute(db)).rows;
+  const taxLines = (await sql<Row>`SELECT jurisdiction_level, jurisdiction_name, rate::text AS rate, taxable_amount::text AS taxable_amount, tax_amount::text AS tax_amount
+    FROM pos_sale_tax_lines WHERE organization_id=${p.orgId} AND sale_id=${saleId}
+    ORDER BY CASE jurisdiction_level WHEN 'state' THEN 1 WHEN 'county' THEN 2 ELSE 3 END, jurisdiction_name, id`.execute(db)).rows;
+  const payments = (await sql<Row>`SELECT pm.tender_type, pm.amount::text AS amount, pm.card_reference, sc.code AS store_credit_code
+    FROM pos_payments pm LEFT JOIN store_credits sc ON sc.id=pm.store_credit_id
+    WHERE pm.organization_id=${p.orgId} AND pm.sale_id=${saleId} ORDER BY pm.created_at, pm.id`.execute(db)).rows;
+  const branding = await getBranding(db, located.location_id);
+  const brandName = typeof branding.brand_name === 'string' ? branding.brand_name : 'ShopBear';
+  const header = typeof branding.receipt_header === 'string' ? branding.receipt_header : null;
+  const footer = typeof branding.receipt_footer === 'string' ? branding.receipt_footer : null;
+  const rule = '-'.repeat(RECEIPT_WIDTH);
+  const text: string[] = [receiptCentre(brandName)];
+  if (header) text.push(receiptCentre(header));
+  text.push(rule, receiptCentre(String(sale.location_name)));
+  for (const key of ['address_line1', 'address_line2'] as const) if (typeof sale[key] === 'string' && sale[key]) text.push(receiptCentre(String(sale[key])));
+  const cityLine = [sale.city, sale.region, sale.postal_code].filter(value => typeof value === 'string' && value).join(', ');
+  if (cityLine) text.push(receiptCentre(cityLine));
+  if (typeof sale.phone === 'string' && sale.phone) text.push(receiptCentre(sale.phone));
+  text.push(rule, receiptRow(`Sale #${String(sale.number)}`, String(sale.created_label)), `Register: ${String(sale.register_code)} ${String(sale.register_name)}`);
+  if (typeof sale.cashier_name === 'string' && sale.cashier_name) text.push(`Cashier: ${sale.cashier_name}`);
+  text.push(rule);
+  for (const line of lines) {
+    text.push(String(line.description).slice(0, RECEIPT_WIDTH));
+    text.push(receiptRow(`  ${String(line.quantity)} x ${String(line.unit_price)}`, String(line.line_total)));
+  }
+  text.push(rule, receiptRow('Subtotal', String(sale.subtotal)), receiptRow('Tax', String(sale.tax_amount)), receiptRow('Total', String(sale.total)));
+  for (const payment of payments) {
+    const label = payment.tender_type === 'store_credit' ? 'Store credit' : payment.tender_type === 'card' ? 'Card' : 'Cash';
+    const detail = payment.card_reference ? ` (${String(payment.card_reference)})` : payment.store_credit_code ? ` ${String(payment.store_credit_code)}` : '';
+    text.push(receiptRow(label + detail, String(payment.amount)));
+  }
+  if (Number(sale.change_due) > 0) text.push(receiptRow('Change', String(sale.change_due)));
+  if (taxLines.length > 0) {
+    text.push(rule);
+    for (const item of taxLines) text.push(receiptRow(`  ${String(item.jurisdiction_name)} (${String(item.rate)})`, String(item.tax_amount)));
+  }
+  text.push(rule);
+  if (footer) text.push(receiptCentre(footer));
+  return {
+    sale_id: located.id, number: sale.number, created_at: sale.created_at,
+    location: {
+      name: sale.location_name, address_line1: sale.address_line1 ?? null, address_line2: sale.address_line2 ?? null,
+      city: sale.city ?? null, region: sale.region ?? null, postal_code: sale.postal_code ?? null, phone: sale.phone ?? null,
+    },
+    register: { code: sale.register_code, name: sale.register_name },
+    cashier_name: sale.cashier_name ?? null, lines, tax_lines: taxLines,
+    subtotal: sale.subtotal, tax_amount: sale.tax_amount, total: sale.total, change_due: sale.change_due, payments,
+    branding: { brand_name: brandName, receipt_header: header, receipt_footer: footer },
+    text: text.join('\n'),
   };
 }

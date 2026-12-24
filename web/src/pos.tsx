@@ -12,6 +12,8 @@ type SaleLine = {
   inventory_unit_id: string | null;
 };
 type Sale = { id: string; number: string; subtotal: string; tax_amount: string; total: string; change_due: string; created_at: string; lines: SaleLine[] };
+type StoreCredit = { id: string; code: string; original_amount: string; balance: string; is_active: boolean; created_at: string };
+type Receipt = { sale_id: string; number: string; text: string };
 type Draft = { product_id: string; description: string; quantity: string; unit_price: string };
 type SalePreview = {
   subtotal: string; tax_amount: string; total: string;
@@ -23,7 +25,8 @@ type RefundPreview = {
 };
 type ZReport = {
   sales_count: number; gross_sales: string; tax_amount: string; refunds: string; net_sales: string;
-  tenders: { cash_sales: string; card_sales: string; cash_refunds: string; card_refunds: string };
+  tenders: { cash_sales: string; card_sales: string; cash_refunds: string; card_refunds: string; store_credit_sales: string; store_credit_refunds: string };
+  drawer_kicks: number;
   expected_cash: string | null; counted_cash: string | null; variance: string | null;
 };
 
@@ -38,6 +41,11 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sales, setSales] = useState<Sale[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
+  const [storeCredits, setStoreCredits] = useState<StoreCredit[]>([]);
+  const [storeCreditCode, setStoreCreditCode] = useState('');
+  const [storeCreditAmount, setStoreCreditAmount] = useState('');
+  const [drawerReason, setDrawerReason] = useState('');
+  const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [openSession, setOpenSession] = useState<Session | null>(null);
   const [registerId, setRegisterId] = useState('');
   const [openingCash, setOpeningCash] = useState('0.00');
@@ -54,7 +62,7 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
   const [returnLine, setReturnLine] = useState('');
   const [returnQty, setReturnQty] = useState('1');
   const [returnAmount, setReturnAmount] = useState('');
-  const [returnTender, setReturnTender] = useState<'cash' | 'card'>('cash');
+  const [returnTender, setReturnTender] = useState<'cash' | 'card' | 'store_credit'>('cash');
   const [returnCardRef, setReturnCardRef] = useState('');
   const [returnDisposition, setReturnDisposition] = useState<'restock' | 'defective'>('restock');
   const returnSale = sales.find(s => s.id === returnSaleId) ?? null;
@@ -70,15 +78,17 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
 
   async function reload(signal?: AbortSignal) {
     if (!locationId) return;
-    const [r, s, sa, p] = await Promise.all([
+    const [r, s, sa, p, sc] = await Promise.all([
       request<Register[]>(`/api/v1/pos/registers?${location}`, { signal }),
       request<Session[]>(`/api/v1/pos/sessions?${location}`, { signal }),
       request<Sale[]>(`/api/v1/pos/sales?${location}`, { signal }),
       request<Product[]>(`/api/v1/inventory/products`, { signal }),
+      request<StoreCredit[]>(`/api/v1/pos/store-credits?${location}`, { signal }).catch(() => []),
     ]);
     setRegisters(r);
     setSessions(s);
     setSales(sa);
+    setStoreCredits(sc);
     setProducts(p.filter(item => item.product_type === 'part_bulk' || item.product_type === 'part_serialized'));
     setOpenSession(s.find(item => item.status === 'open') ?? null);
   }
@@ -118,12 +128,12 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
     return () => { clearTimeout(timer); controller.abort(); };
   }, [openSession?.id, returnSale?.id, returnLine, returnQty, returnAmount, returnDisposition]);
 
-  async function run(action: () => Promise<void>, done: string) {
+  async function run(action: () => Promise<void>, done: string | (() => string)) {
     setBusy(true); setError(null); setMessage(null);
     try {
       await action();
       await reload();
-      setMessage(done);
+      setMessage(typeof done === 'function' ? done() : done);
     } catch (err) { setError(msg(err)); } finally { setBusy(false); }
   }
 
@@ -140,7 +150,8 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
   const subtotal = lines.reduce((sum, line) => sum + Number(line.quantity || 0) * Number(line.unit_price || 0), 0);
   const total = salePreview ? Number(salePreview.total) : 0;
   const cardValue = Number(cardAmount || 0);
-  const cashKept = Math.max(0, total - cardValue);
+  const storeCreditValue = Number(storeCreditAmount || 0);
+  const cashKept = Math.max(0, total - cardValue - storeCreditValue);
   const change = Math.max(0, Number(cashTendered || 0) - cashKept);
 
   return <main className="page">
@@ -186,17 +197,20 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
       {previewError && <p className="error" role="alert">{previewError}</p>}
       <p>Subtotal {salePreview ? salePreview.subtotal : money(String(subtotal))}. Tax {salePreview ? salePreview.tax_amount : '-'}. Total {salePreview ? salePreview.total : '-'}. Cash kept {salePreview ? money(String(cashKept)) : '-'}. Change {salePreview ? money(String(change)) : '-'}.</p>
       <form onSubmit={(event) => { event.preventDefault(); if (!lines.length || !salePreview) return; void run(async () => {
-        const tenders: { type: string; amount: string; card_reference?: string }[] = [];
+        const tenders: { type: string; amount: string; card_reference?: string; store_credit_code?: string }[] = [];
         if (cardValue > 0) tenders.push({ type: 'card', amount: cardAmount, card_reference: cardRef });
+        if (storeCreditValue > 0) tenders.push({ type: 'store_credit', amount: storeCreditAmount, store_credit_code: storeCreditCode });
         if (Number(cashTendered || 0) > 0) tenders.push({ type: 'cash', amount: cashTendered });
         await request('/api/v1/pos/sales', json('POST', {
           session_id: openSession.id, lines: lines.map(l => ({ product_id: l.product_id, quantity: l.quantity, unit_price: l.unit_price })), tenders,
         }));
-        setLines([]); setCashTendered(''); setCardAmount(''); setCardRef('');
+        setLines([]); setCashTendered(''); setCardAmount(''); setCardRef(''); setStoreCreditCode(''); setStoreCreditAmount('');
       }, 'Sale completed.'); }}>
         <label>Cash tendered<input inputMode="decimal" value={cashTendered} onChange={(e) => setCashTendered(e.target.value)} /></label>
         <label>Card amount<input inputMode="decimal" value={cardAmount} onChange={(e) => setCardAmount(e.target.value)} /></label>
         <label>Card reference<input value={cardRef} onChange={(e) => setCardRef(e.target.value)} /></label>
+        <label>Store credit code<input value={storeCreditCode} onChange={(e) => setStoreCreditCode(e.target.value)} /></label>
+        <label>Store credit amount<input inputMode="decimal" value={storeCreditAmount} onChange={(e) => setStoreCreditAmount(e.target.value)} /></label>
         <button type="submit" disabled={busy || !canWrite || !lines.length || !salePreview}>Finish sale</button>
       </form>
     </section>}
@@ -224,24 +238,43 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
         <dt>Net sales</dt><dd>{zReport.net_sales}</dd>
         <dt>Cash sales</dt><dd>{zReport.tenders.cash_sales}</dd>
         <dt>Card sales</dt><dd>{zReport.tenders.card_sales}</dd>
+        <dt>Store credit sales</dt><dd>{zReport.tenders.store_credit_sales}</dd>
+        <dt>Store credit refunds</dt><dd>{zReport.tenders.store_credit_refunds}</dd>
+        <dt>Drawer kicks</dt><dd>{zReport.drawer_kicks}</dd>
         <dt>Expected cash</dt><dd>{zReport.expected_cash ?? '-'}</dd>
         <dt>Counted cash</dt><dd>{zReport.counted_cash ?? '-'}</dd>
         <dt>Variance</dt><dd>{zReport.variance ?? '-'}</dd>
       </dl>
     </section>}
 
+    {openSession && <section>
+      <h2>Cash drawer</h2>
+      <form onSubmit={(event) => { event.preventDefault(); void run(async () => {
+        await request(`/api/v1/pos/sessions/${encodeURIComponent(openSession.id)}/drawer-kick`, json('POST', { reason: drawerReason }));
+        setDrawerReason('');
+      }, 'Drawer kick logged.'); }}>
+        <label>Reason<input value={drawerReason} onChange={(e) => setDrawerReason(e.target.value)} /></label>
+        <button type="submit" disabled={busy || !canWrite}>Open cash drawer</button>
+      </form>
+    </section>}
+
     <section>
       <h2>Return or refund</h2>
-      <form onSubmit={(event) => { event.preventDefault(); if (!openSession || !returnSale || !returnLine || !refundPreview) return; void run(async () => {
-        await request(`/api/v1/pos/sales/${encodeURIComponent(returnSale.id)}/refunds`, json('POST', {
+      <form onSubmit={(event) => { event.preventDefault(); if (!openSession || !returnSale || !returnLine || !refundPreview) return;
+        let issuedCode: string | null = null;
+        void run(async () => {
+        const refund = await request<{ store_credit_code?: string | null }>(`/api/v1/pos/sales/${encodeURIComponent(returnSale.id)}/refunds`, json('POST', {
           session_id: openSession.id,
           lines: [{ sale_line_id: returnLine, quantity: returnQty, disposition: returnDisposition, amount: returnAmount }],
           tender: returnTender === 'card'
             ? { type: 'card', amount: refundPreview.total, card_reference: returnCardRef }
-            : { type: 'cash', amount: refundPreview.total },
+            : returnTender === 'store_credit'
+              ? { type: 'store_credit', amount: refundPreview.total }
+              : { type: 'cash', amount: refundPreview.total },
         }));
+        issuedCode = refund.store_credit_code ?? null;
         setReturnAmount(''); setReturnQty('1'); setReturnCardRef('');
-      }, 'Refund recorded.'); }}>
+      }, () => issuedCode ? `Refund recorded. Store credit ${issuedCode} issued.` : 'Refund recorded.'); }}>
         <label>Sale<select value={returnSale?.id ?? ''} onChange={(e) => { setReturnSaleId(e.target.value); setReturnLine(''); }} required><option value="" disabled>Choose a sale</option>{sales.map(s => <option key={s.id} value={s.id}>No. {s.number} ({s.total})</option>)}</select></label>
         <label>Line<select value={returnLine} onChange={(e) => setReturnLine(e.target.value)} required><option value="" disabled>Choose a line</option>{(returnSale?.lines ?? []).map(l => <option key={l.id} value={l.id}>{l.quantity} x {l.description} ({l.line_total})</option>)}</select></label>
         <label>Quantity<input inputMode="decimal" value={returnQty} onChange={(e) => setReturnQty(e.target.value)} required /></label>
@@ -249,18 +282,35 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
         <label>Refund amount before tax<input inputMode="decimal" value={returnAmount} onChange={(e) => setReturnAmount(e.target.value)} required /></label>
         {refundPreviewError && <p className="error" role="alert">{refundPreviewError}</p>}
         <p>Refund tax {refundPreview ? refundPreview.tax_amount : '-'}. Refund total {refundPreview ? refundPreview.total : '-'}.</p>
-        <label>Refund tender<select value={returnTender} onChange={(e) => setReturnTender(e.target.value as 'cash' | 'card')}><option value="cash">Cash</option><option value="card">Card</option></select></label>
+        <label>Refund tender<select value={returnTender} onChange={(e) => setReturnTender(e.target.value as 'cash' | 'card' | 'store_credit')}><option value="cash">Cash</option><option value="card">Card</option><option value="store_credit">Store credit</option></select></label>
         {returnTender === 'card' && <label>Card reference<input value={returnCardRef} onChange={(e) => setReturnCardRef(e.target.value)} required /></label>}
         <button type="submit" disabled={busy || !canWrite || !openSession || !returnLine || !refundPreview || (returnTender === 'card' && !returnCardRef)}>Refund {returnTender}</button>
       </form>
     </section>
 
     <section>
+      <h2>Store credits</h2>
+      {storeCredits.length ? <table><thead><tr><th>Code</th><th>Original</th><th>Balance</th><th>Status</th></tr></thead><tbody>
+        {storeCredits.map(credit => <tr key={credit.id}><td>{credit.code}</td><td>{credit.original_amount}</td><td>{credit.balance}</td><td>{credit.is_active ? 'Active' : 'Inactive'}</td></tr>)}
+      </tbody></table> : <p>No store credits at this location.</p>}
+    </section>
+
+    <section>
       <h2>Recent sales</h2>
-      <table><thead><tr><th>No.</th><th>Subtotal</th><th>Tax</th><th>Total</th><th>Change</th><th>Lines</th></tr></thead><tbody>
-        {sales.map(sale => <tr key={sale.id}><td>{sale.number}</td><td>{sale.subtotal}</td><td>{sale.tax_amount}</td><td>{sale.total}</td><td>{sale.change_due}</td><td>{sale.lines.map(l => `${l.quantity} x ${l.description}`).join(', ')}</td></tr>)}
+      <table><thead><tr><th>No.</th><th>Subtotal</th><th>Tax</th><th>Total</th><th>Change</th><th>Lines</th><th /></tr></thead><tbody>
+        {sales.map(sale => <tr key={sale.id}><td>{sale.number}</td><td>{sale.subtotal}</td><td>{sale.tax_amount}</td><td>{sale.total}</td><td>{sale.change_due}</td><td>{sale.lines.map(l => `${l.quantity} x ${l.description}`).join(', ')}</td>
+          <td><button type="button" className="secondary" disabled={busy} onClick={() => void run(async () => {
+            setReceipt(await request<Receipt>(`/api/v1/pos/sales/${encodeURIComponent(sale.id)}/receipt`));
+          }, 'Receipt loaded.')}>Receipt</button></td>
+        </tr>)}
       </tbody></table>
       <p>{sessions.length} session(s) at this location.</p>
     </section>
+
+    {receipt && <section aria-label="Receipt">
+      <h2>Receipt for sale #{receipt.number}</h2>
+      <pre className="receipt-text">{receipt.text}</pre>
+      <button type="button" onClick={() => window.print()}>Print receipt</button>
+    </section>}
   </main>;
 }

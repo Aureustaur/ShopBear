@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { for (let i = 0; i < 15; i++) await migrate(db, 'down'); }
+        if (migrated) { for (let i = 0; i < 16; i++) await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -612,7 +612,7 @@ describe('migration and health integration', () => {
       for (const path of ['/api/v1/admin/status', '/api/v1/admin/backups', '/api/v1/admin/backups/{id}/sync', '/api/v1/admin/backups/settings']) {
         expect(openapi.json().paths).toHaveProperty(path);
       }
-      for (const path of ['/api/v1/customers', '/api/v1/customers/{id}', '/api/v1/customers/{id}/assets', '/api/v1/assets/{id}', '/api/v1/customers/{id}/attachments', '/api/v1/assets/{id}/attachments', '/api/v1/attachments/{id}/content', '/api/v1/attachments/{id}', '/api/v1/procurement/vendors', '/api/v1/procurement/vendors/{id}/products', '/api/v1/procurement/vendor-products/{id}', '/api/v1/procurement/reorder', '/api/v1/procurement/reorder/purchase-orders', '/api/v1/procurement/purchase-orders', '/api/v1/procurement/purchase-orders/{id}', '/api/v1/procurement/purchase-orders/{id}/order', '/api/v1/procurement/purchase-orders/{id}/cancel', '/api/v1/procurement/purchase-orders/{id}/receive', '/api/v1/procurement/receiving/lookup', '/api/v1/pos/sales/preview', '/api/v1/pos/sales/{id}/refunds/preview', '/api/v1/tax/rules', '/api/v1/tax/taxability', '/api/v1/tax/customers/{id}/exempt', '/api/v1/invoices', '/api/v1/invoices/{id}', '/api/v1/invoices/{id}/payments', '/api/v1/invoices/{id}/void', '/api/v1/timeclock/shifts', '/api/v1/timeclock/shifts/current', '/api/v1/timeclock/shifts/clock-in', '/api/v1/timeclock/shifts/clock-out', '/api/v1/timeclock/shifts/{id}/breaks/start', '/api/v1/timeclock/shifts/{id}/breaks/end', '/api/v1/timeclock/shifts/{id}/adjustments', '/api/v1/timeclock/payroll.csv', '/api/v1/timeclock/efficiency', '/api/v1/timeclock/timers', '/api/v1/timeclock/timers/current', '/api/v1/timeclock/timers/start', '/api/v1/timeclock/timers/{id}/stop']) {
+      for (const path of ['/api/v1/customers', '/api/v1/customers/{id}', '/api/v1/customers/{id}/assets', '/api/v1/assets/{id}', '/api/v1/customers/{id}/attachments', '/api/v1/assets/{id}/attachments', '/api/v1/attachments/{id}/content', '/api/v1/attachments/{id}', '/api/v1/procurement/vendors', '/api/v1/procurement/vendors/{id}/products', '/api/v1/procurement/vendor-products/{id}', '/api/v1/procurement/reorder', '/api/v1/procurement/reorder/purchase-orders', '/api/v1/procurement/purchase-orders', '/api/v1/procurement/purchase-orders/{id}', '/api/v1/procurement/purchase-orders/{id}/order', '/api/v1/procurement/purchase-orders/{id}/cancel', '/api/v1/procurement/purchase-orders/{id}/receive', '/api/v1/procurement/receiving/lookup', '/api/v1/pos/sales/preview', '/api/v1/pos/sales/{id}/refunds/preview', '/api/v1/pos/store-credits', '/api/v1/pos/sessions/{id}/drawer-kick', '/api/v1/pos/sales/{id}/receipt', '/api/v1/tax/rules', '/api/v1/tax/taxability', '/api/v1/tax/customers/{id}/exempt', '/api/v1/invoices', '/api/v1/invoices/{id}', '/api/v1/invoices/{id}/payments', '/api/v1/invoices/{id}/void', '/api/v1/timeclock/shifts', '/api/v1/timeclock/shifts/current', '/api/v1/timeclock/shifts/clock-in', '/api/v1/timeclock/shifts/clock-out', '/api/v1/timeclock/shifts/{id}/breaks/start', '/api/v1/timeclock/shifts/{id}/breaks/end', '/api/v1/timeclock/shifts/{id}/adjustments', '/api/v1/timeclock/payroll.csv', '/api/v1/timeclock/efficiency', '/api/v1/timeclock/timers', '/api/v1/timeclock/timers/current', '/api/v1/timeclock/timers/start', '/api/v1/timeclock/timers/{id}/stop']) {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       const schemas = openapi.json().paths;
@@ -625,6 +625,9 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
+    const posCredit = await sql<{ drawer: string | null; credits: string | null; transactions: string | null }>`SELECT to_regclass('pos_drawer_kicks')::text AS drawer, to_regclass('store_credits')::text AS credits, to_regclass('store_credit_transactions')::text AS transactions`.execute(db);
+    expect(posCredit.rows[0]).toEqual({ drawer: null, credits: null, transactions: null });
     await migrate(db, 'down');
     const posTax = await sql<{ sale_tax: string | null; refund_tax: string | null }>`SELECT to_regclass('pos_sale_tax_lines')::text AS sale_tax, to_regclass('pos_refund_tax_lines')::text AS refund_tax`.execute(db);
     expect(posTax.rows[0]).toEqual({ sale_tax: null, refund_tax: null });

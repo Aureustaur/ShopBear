@@ -166,7 +166,7 @@ describe('automated backups and admin console', () => {
     expect(settings.json()).toMatchObject({ enabled: true, interval_hours: 24, keep_daily: 7, keep_weekly: 4, keep_monthly: 6, offsite_enabled: false, offsite_configured: true });
     const status = await asAdmin({ method: 'GET', url: '/api/v1/admin/status' });
     expect(status.statusCode).toBe(200);
-    expect(status.json()).toMatchObject({ status: 'ok', database: 'connected', migration_count: 15, backup_total: 0, last_successful_backup_at: null, last_backup_status: null, pending_offsite: 0 });
+    expect(status.json()).toMatchObject({ status: 'ok', database: 'connected', migration_count: 16, backup_total: 0, last_successful_backup_at: null, last_backup_status: null, pending_offsite: 0 });
   });
 
   it('runs a manual backup and uploads an encrypted copy offsite', async () => {

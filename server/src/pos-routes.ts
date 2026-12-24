@@ -4,8 +4,9 @@ import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import {
-  createRegisterInput, openSessionInput, closeSessionInput, createSaleInput, salePreviewInput, createRefundInput, refundPreviewInput,
+  createRegisterInput, openSessionInput, closeSessionInput, createSaleInput, salePreviewInput, createRefundInput, refundPreviewInput, drawerKickInput,
   listRegisters, createRegister, listSessions, openRegisterSession, closeRegisterSession, listSales, createSale, previewSale, createRefund, previewRefund, zReport,
+  listStoreCredits, drawerKick, saleReceipt,
 } from './pos.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -48,8 +49,35 @@ const saleResponse = obj({
   change_due: numericString, created_by: nullableId, created_at: timestamp, lines: arrayOf(saleLineResponse), tax_lines: arrayOf(saleTaxLineResponse),
 }, ['id', 'organization_id', 'location_id', 'session_id', 'number', 'subtotal', 'tax_amount', 'total', 'change_due', 'created_by', 'created_at', 'lines', 'tax_lines'], true);
 const refundResponse = obj({
-  id, organization_id: id, location_id: id, session_id: id, sale_id: id, total: numericString, tax_amount: numericString, created_by: nullableId, created_at: timestamp,
-}, ['id', 'organization_id', 'location_id', 'session_id', 'sale_id', 'total', 'tax_amount', 'created_by', 'created_at'], true);
+  id, organization_id: id, location_id: id, session_id: id, sale_id: id, total: numericString, tax_amount: numericString,
+  store_credit_code: nullableString, created_by: nullableId, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'session_id', 'sale_id', 'total', 'tax_amount', 'store_credit_code', 'created_by', 'created_at'], true);
+const storeCreditResponse = obj({
+  id, organization_id: id, location_id: id, code: str, original_amount: numericString, balance: numericString, is_active: { type: 'boolean' },
+  created_by: nullableId, created_at: timestamp, updated_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'code', 'original_amount', 'balance', 'is_active', 'created_by', 'created_at', 'updated_at'], true);
+const drawerKickResponse = obj({
+  id, organization_id: id, location_id: id, session_id: id, reason: nullableString, created_by: nullableId, created_at: timestamp,
+  escpos_command: { type: 'string', description: 'Base64 ESC/POS drawer pulse bytes for a printer bridge; the server does not send bytes to hardware' },
+}, ['id', 'organization_id', 'location_id', 'session_id', 'reason', 'created_by', 'created_at', 'escpos_command'], true);
+const receiptPaymentResponse = obj({
+  tender_type: { type: 'string', enum: ['cash', 'card', 'store_credit'] }, amount: numericString, card_reference: nullableString, store_credit_code: nullableString,
+}, ['tender_type', 'amount', 'card_reference', 'store_credit_code'], true);
+const receiptLineResponse = obj({ description: str, sku: str, quantity: numericString, unit_price: numericString, line_total: numericString, tax_amount: numericString },
+  ['description', 'sku', 'quantity', 'unit_price', 'line_total', 'tax_amount'], true);
+const receiptTaxLineResponse = obj({ jurisdiction_level: { type: 'string', enum: ['state', 'county', 'city'] }, jurisdiction_name: str, rate: numericString,
+  taxable_amount: numericString, tax_amount: numericString }, ['jurisdiction_level', 'jurisdiction_name', 'rate', 'taxable_amount', 'tax_amount'], true);
+const receiptResponse = obj({
+  sale_id: id, number: str, created_at: timestamp,
+  location: obj({ name: str, address_line1: nullableString, address_line2: nullableString, city: nullableString, region: nullableString, postal_code: nullableString, phone: nullableString },
+    ['name', 'address_line1', 'address_line2', 'city', 'region', 'postal_code', 'phone'], true),
+  register: obj({ code: str, name: str }, ['code', 'name'], true), cashier_name: nullableString,
+  lines: arrayOf(receiptLineResponse), tax_lines: arrayOf(receiptTaxLineResponse),
+  subtotal: numericString, tax_amount: numericString, total: numericString, change_due: numericString,
+  payments: arrayOf(receiptPaymentResponse),
+  branding: obj({ brand_name: nullableString, receipt_header: nullableString, receipt_footer: nullableString }, ['brand_name', 'receipt_header', 'receipt_footer'], true),
+  text: { type: 'string', description: 'Plain-text 40-column receipt' },
+}, ['sale_id', 'number', 'created_at', 'location', 'register', 'cashier_name', 'lines', 'tax_lines', 'subtotal', 'tax_amount', 'total', 'change_due', 'payments', 'branding', 'text'], true);
 const salePreviewResponse = obj({
   subtotal: numericString, tax_amount: numericString, total: numericString,
   lines: arrayOf(obj({ index: { type: 'integer' }, product_id: id, quantity: numericString, unit_price: numericString, line_total: numericString,
@@ -63,11 +91,15 @@ const refundPreviewResponse = obj({
 }, ['tax_amount', 'total', 'lines'], true);
 const zResponse = obj({
   session: obj({}, [], true), sales_count: { type: 'integer' }, gross_sales: numericString, tax_amount: numericString, refunds: numericString, net_sales: numericString,
-  tenders: obj({ cash_sales: numericString, card_sales: numericString, cash_refunds: numericString, card_refunds: numericString }, ['cash_sales', 'card_sales', 'cash_refunds', 'card_refunds']),
+  tenders: obj({ cash_sales: numericString, card_sales: numericString, cash_refunds: numericString, card_refunds: numericString,
+    store_credit_sales: numericString, store_credit_refunds: numericString },
+    ['cash_sales', 'card_sales', 'cash_refunds', 'card_refunds', 'store_credit_sales', 'store_credit_refunds']),
+  drawer_kicks: { type: 'integer' },
   expected_cash: nullableString, counted_cash: nullableString, variance: nullableString,
-}, ['session', 'sales_count', 'gross_sales', 'tax_amount', 'refunds', 'net_sales', 'tenders', 'expected_cash', 'counted_cash', 'variance'], true);
+}, ['session', 'sales_count', 'gross_sales', 'tax_amount', 'refunds', 'net_sales', 'tenders', 'drawer_kicks', 'expected_cash', 'counted_cash', 'variance'], true);
 
-const tenderBody = obj({ type: { type: 'string', enum: ['cash', 'card'] }, amount: moneySchema, card_reference: { type: ['string', 'null'], maxLength: 4000 } }, ['type', 'amount']);
+const tenderBody = obj({ type: { type: 'string', enum: ['cash', 'card', 'store_credit'] }, amount: moneySchema,
+  card_reference: { type: ['string', 'null'], maxLength: 4000 }, store_credit_code: { type: 'string', maxLength: 200 } }, ['type', 'amount']);
 const saleLinesSchema = { type: 'array', minItems: 1, maxItems: 200, items: obj({ product_id: id, quantity: quantitySchema, unit_price: priceSchema, bin_id: nullableId, inventory_unit_id: nullableId }, ['product_id', 'quantity', 'unit_price']) };
 const refundLinesSchema = { type: 'array', minItems: 1, maxItems: 200, items: obj({ sale_line_id: id, quantity: quantitySchema, disposition: { type: 'string', enum: ['restock', 'defective'] }, amount: moneySchema }, ['sale_line_id', 'quantity', 'disposition', 'amount']) };
 const saleBody = obj({
@@ -103,10 +135,16 @@ export async function registerPosRoutes(app: FastifyInstance, db: Kysely<unknown
   });
   app.post('/api/v1/pos/sessions/:id/close', { schema: { summary: 'Close a register session with a counted cash total', params, body: obj({ counted_cash: moneySchema }, ['counted_cash']), response: result(sessionResponse) } }, async request =>
     closeRegisterSession(db, actorOf(request), parsedId(request), closeSessionInput.parse(request.body)));
+  app.post('/api/v1/pos/sessions/:id/drawer-kick', { schema: { summary: 'Log a no-sale cash drawer kick on an open session and return the ESC/POS pulse command', params, body: obj({ reason: { type: ['string', 'null'], maxLength: 4000 } }), response: result(drawerKickResponse, 201) } }, async (request, reply) => {
+    return reply.code(201).send(await drawerKick(db, actorOf(request), parsedId(request), drawerKickInput.parse(request.body ?? {})));
+  });
   app.get('/api/v1/pos/sessions/:id/z-report', { schema: { summary: 'Z-report totals for one session', params, response: result(zResponse) } }, async request => {
     return zReport(db, actorOf(request), parsedId(request));
   });
 
+  app.get('/api/v1/pos/store-credits', { schema: { summary: 'List recent store credits at a location with balances', querystring: locationQuery, response: result(arrayOf(storeCreditResponse)) } }, async request => {
+    return listStoreCredits(db, actorOf(request), locationInput.parse(request.query).location_id);
+  });
   app.get('/api/v1/pos/sales', { schema: { summary: 'List recent walk-in sales', querystring: obj({ location_id: id, session_id: id }, ['location_id']), response: result(arrayOf(saleResponse)) } }, async request => {
     const q = salesQuery.parse(request.query);
     return listSales(db, actorOf(request), q.location_id, q.session_id);
@@ -122,5 +160,8 @@ export async function registerPosRoutes(app: FastifyInstance, db: Kysely<unknown
   });
   app.post('/api/v1/pos/sales/:id/refunds', { schema: { summary: 'Refund part of a sale with tax and restock or defective disposition', params, body: refundBody, response: result(refundResponse, 201) } }, async (request, reply) => {
     return reply.code(201).send(await createRefund(db, actorOf(request), parsedId(request), createRefundInput.parse(request.body)));
+  });
+  app.get('/api/v1/pos/sales/:id/receipt', { schema: { summary: 'Printable receipt for one sale built from stored rows and branding', params, response: result(receiptResponse) } }, async request => {
+    return saleReceipt(db, actorOf(request), parsedId(request));
   });
 }

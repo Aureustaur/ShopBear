@@ -270,7 +270,7 @@ See [ROADMAP.md](ROADMAP.md) for the full phased plan derived from [SPEC.md](SPE
 | :--- | :--- | :--- |
 | **Phase 1 Core** | Multi-location platform, branding/themes, auth/RBAC/PINs, CRM & assets, inventory & barcodes | In progress (`v0.1.0`) |
 | **Phase 1 Finish** | Work orders, job lifecycle, quotes, and estimates | Work orders, quotes, and sales tasks complete |
-| **Phase 2** | Procurement & receiving complete; OTC POS core complete (store credit, drawer kick, and thermal printing pending); tax engine, immutable invoice snapshots, and POS sales tax with refund tax reversal complete (PDF/email delivery pending); time clock and job timers complete (live sync, scheduling, and payroll processing pending) | In progress |
+| **Phase 2** | Procurement & receiving complete; OTC POS complete including store credit, logged cash-drawer kick, and printable 40-column receipts (printer hardware integration pending); tax engine, immutable invoice snapshots, and POS sales tax with refund tax reversal complete (PDF/email delivery pending); time clock and job timers complete (live sync, scheduling, and payroll processing pending) | In progress |
 | **Phase 3** | Expense ledger, P&L, tax liability and inventory valuation reports complete (receipt uploads, recurring expenses, and CSV export pending); sales tasks; e-commerce inbound order webhook and fulfillment queue with stock deduction at ship (store connectors, outbound sync, retry queue, and shipping labels pending); automated backups and admin console (media backups, setup wizard, restore from the UI, and failure alerts pending) | In progress |
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>

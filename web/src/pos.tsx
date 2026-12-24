@@ -14,6 +14,7 @@ type SaleLine = {
 type Sale = { id: string; number: string; subtotal: string; tax_amount: string; total: string; change_due: string; created_at: string; lines: SaleLine[] };
 type StoreCredit = { id: string; code: string; original_amount: string; balance: string; is_active: boolean; created_at: string };
 type Receipt = { sale_id: string; number: string; text: string };
+type PrinterSettings = { location_id: string; host: string | null; port: number; is_enabled: boolean; configured: boolean };
 type Draft = { product_id: string; description: string; quantity: string; unit_price: string };
 type SalePreview = {
   subtotal: string; tax_amount: string; total: string;
@@ -46,6 +47,10 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
   const [storeCreditAmount, setStoreCreditAmount] = useState('');
   const [drawerReason, setDrawerReason] = useState('');
   const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const [printer, setPrinter] = useState<PrinterSettings>({ location_id: '', host: null, port: 9100, is_enabled: true, configured: false });
+  const [printerHost, setPrinterHost] = useState('');
+  const [printerPort, setPrinterPort] = useState('9100');
+  const [printerEnabled, setPrinterEnabled] = useState(true);
   const [openSession, setOpenSession] = useState<Session | null>(null);
   const [registerId, setRegisterId] = useState('');
   const [openingCash, setOpeningCash] = useState('0.00');
@@ -78,17 +83,22 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
 
   async function reload(signal?: AbortSignal) {
     if (!locationId) return;
-    const [r, s, sa, p, sc] = await Promise.all([
+    const [r, s, sa, p, sc, pr] = await Promise.all([
       request<Register[]>(`/api/v1/pos/registers?${location}`, { signal }),
       request<Session[]>(`/api/v1/pos/sessions?${location}`, { signal }),
       request<Sale[]>(`/api/v1/pos/sales?${location}`, { signal }),
       request<Product[]>(`/api/v1/inventory/products`, { signal }),
       request<StoreCredit[]>(`/api/v1/pos/store-credits?${location}`, { signal }).catch(() => []),
+      request<PrinterSettings>(`/api/v1/pos/printer?${location}`, { signal }).catch(() => ({ location_id: locationId, host: null, port: 9100, is_enabled: true, configured: false })),
     ]);
     setRegisters(r);
     setSessions(s);
     setSales(sa);
     setStoreCredits(sc);
+    setPrinter(pr);
+    setPrinterHost(pr.host ?? '');
+    setPrinterPort(String(pr.port));
+    setPrinterEnabled(pr.is_enabled);
     setProducts(p.filter(item => item.product_type === 'part_bulk' || item.product_type === 'part_serialized'));
     setOpenSession(s.find(item => item.status === 'open') ?? null);
   }
@@ -249,14 +259,36 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
 
     {openSession && <section>
       <h2>Cash drawer</h2>
-      <form onSubmit={(event) => { event.preventDefault(); void run(async () => {
-        await request(`/api/v1/pos/sessions/${encodeURIComponent(openSession.id)}/drawer-kick`, json('POST', { reason: drawerReason }));
-        setDrawerReason('');
-      }, 'Drawer kick logged.'); }}>
+      <form onSubmit={(event) => { event.preventDefault();
+        let kickStatus: { print_status: string; print_error: string | null } = { print_status: 'not_configured', print_error: null };
+        void run(async () => {
+          kickStatus = await request<{ print_status: string; print_error: string | null }>(`/api/v1/pos/sessions/${encodeURIComponent(openSession.id)}/drawer-kick`, json('POST', { reason: drawerReason }));
+          setDrawerReason('');
+        }, () => kickStatus.print_status === 'sent' ? 'Drawer kicked and sent to printer.' : kickStatus.print_status === 'failed' ? `Drawer kick logged. Printer error: ${kickStatus.print_error ?? 'unknown'}.` : 'Drawer kick logged. Receipt printer is not configured.');
+      }}>
         <label>Reason<input value={drawerReason} onChange={(e) => setDrawerReason(e.target.value)} /></label>
         <button type="submit" disabled={busy || !canWrite}>Open cash drawer</button>
       </form>
     </section>}
+
+    <section>
+      <h2>Receipt printer</h2>
+      {canRegisters ? <form onSubmit={(event) => { event.preventDefault(); if (!locationId) return; void run(async () => {
+        const trimmed = printerHost.trim();
+        await request('/api/v1/pos/printer', json('PUT', {
+          location_id: locationId, host: trimmed === '' ? null : trimmed, port: Number(printerPort), is_enabled: printerEnabled,
+        }));
+      }, 'Printer settings saved.'); }}>
+        <label>Host<input value={printerHost} placeholder="192.168.1.50" onChange={(e) => setPrinterHost(e.target.value)} /></label>
+        <label>Port<input type="number" min="1" max="65535" value={printerPort} onChange={(e) => setPrinterPort(e.target.value)} /></label>
+        <label><input type="checkbox" checked={printerEnabled} onChange={(e) => setPrinterEnabled(e.target.checked)} /> Enabled</label>
+        <button type="submit" disabled={busy}>Save printer settings</button>
+        <button type="button" className="secondary" disabled={busy || !printer.configured} onClick={() => void run(async () => {
+          if (!locationId) return;
+          await request('/api/v1/pos/printer/test', json('POST', { location_id: locationId }));
+        }, 'Test print sent.')}>Test print</button>
+      </form> : <p>{printer.configured && printer.host ? `Printer: ${printer.host}:${printer.port} ${printer.is_enabled ? 'enabled' : 'disabled'}.` : 'Receipt printer is not configured.'}</p>}
+    </section>
 
     <section>
       <h2>Return or refund</h2>
@@ -307,10 +339,15 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
       <p>{sessions.length} session(s) at this location.</p>
     </section>
 
-    {receipt && <section aria-label="Receipt">
+    {receipt && <section aria-label="Receipt" className="receipt-print-area">
       <h2>Receipt for sale #{receipt.number}</h2>
       <pre className="receipt-text">{receipt.text}</pre>
-      <button type="button" onClick={() => window.print()}>Print receipt</button>
+      <div className="row-actions no-print">
+        <button type="button" onClick={() => window.print()}>Print receipt</button>
+        <button type="button" className="secondary" disabled={busy} onClick={() => void run(async () => {
+          await request(`/api/v1/pos/sales/${encodeURIComponent(receipt.sale_id)}/print`, json('POST'));
+        }, 'Receipt sent to printer.')}>Print to receipt printer</button>
+      </div>
     </section>}
   </main>;
 }

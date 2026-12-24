@@ -1,0 +1,228 @@
+import { randomBytes } from 'node:crypto';
+import { createServer, type Server, type Socket } from 'node:net';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { InjectOptions } from 'light-my-request';
+import pg from 'pg';
+import { sql, type Kysely } from 'kysely';
+import { buildApp } from '../src/app.js';
+import { createDatabase } from '../src/database.js';
+import { migrate } from '../src/migrations.js';
+import { seed } from '../src/seed.js';
+import { createFirstAdmin } from '../src/first-admin.js';
+
+// A new database on the dedicated test server keeps this file independent of other workers.
+const testUrl = process.env.TEST_DATABASE_URL;
+if (!testUrl) throw new Error('TEST_DATABASE_URL must point to a dedicated test database ending in _test');
+const base = new URL(testUrl);
+if (!decodeURIComponent(base.pathname.slice(1)).endsWith('_test') || process.env.DATABASE_URL === testUrl) {
+  throw new Error('TEST_DATABASE_URL must be a separate database ending in _test');
+}
+const databaseName = `pos_printer_${randomBytes(8).toString('hex')}_test`;
+const isolatedUrl = new URL(testUrl);
+isolatedUrl.pathname = `/${databaseName}`;
+let created = false;
+let db: Kysely<unknown> | undefined;
+let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+const password = 'printer-test-password';
+
+type FakePrinter = {
+  port: number;
+  buffers: Buffer[];
+  connectionCount: () => number;
+  close: () => Promise<void>;
+};
+async function startFakePrinter(): Promise<FakePrinter> {
+  const buffers: Buffer[] = [];
+  let connections = 0;
+  const sockets = new Set<Socket>();
+  const server: Server = createServer(socket => {
+    connections++;
+    sockets.add(socket);
+    const chunks: Buffer[] = [];
+    socket.on('data', chunk => chunks.push(chunk));
+    socket.on('end', () => {
+      buffers.push(Buffer.concat(chunks));
+      sockets.delete(socket);
+      socket.end();
+    });
+    socket.on('error', () => { sockets.delete(socket); });
+  });
+  await new Promise<void>(resolve => { server.listen(0, '127.0.0.1', () => resolve()); });
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  return {
+    port, buffers, connectionCount: () => connections,
+    close: () => new Promise<void>(resolve => {
+      for (const socket of sockets) socket.destroy();
+      server.close(() => resolve());
+    }),
+  };
+}
+async function waitForNewBuffer(printer: FakePrinter, previousCount: number, timeoutMs = 2500): Promise<Buffer> {
+  const start = Date.now();
+  while (printer.buffers.length <= previousCount) {
+    if (Date.now() - start > timeoutMs) throw new Error('Fake printer did not receive data');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  return printer.buffers[previousCount] ?? Buffer.alloc(0);
+}
+const CUT = Buffer.from([0x1d, 0x56, 0x42, 0x00]);
+const PULSE = Buffer.from([0x1b, 0x70, 0x00, 0x19, 0xfa]);
+
+describe('POS receipt printer integration', () => {
+  beforeAll(async () => {
+    const admin = new pg.Client({ connectionString: testUrl });
+    try {
+      await admin.connect();
+      await admin.query(`CREATE DATABASE "${databaseName}"`);
+      created = true;
+    } finally { await admin.end(); }
+    process.env.AUTH_SECRET = 'test-only-auth-secret-at-least-32-bytes-long';
+    db = createDatabase(isolatedUrl.toString());
+    await migrate(db, 'up');
+    await seed(db);
+    await createFirstAdmin(db, 'Printer Admin', 'printer-admin@example.test', password);
+    app = await buildApp(db);
+  });
+  afterAll(async () => {
+    try {
+      if (app) await app.close();
+      if (db) {
+        try {
+          for (let i = 0; i < 17; i++) {
+            try { await migrate(db, 'down'); } catch { break; }
+          }
+        } finally { await db.destroy(); }
+      }
+    } finally {
+      if (created) {
+        const admin = new pg.Client({ connectionString: testUrl });
+        try { await admin.connect(); await admin.query(`DROP DATABASE "${databaseName}"`); }
+        finally { await admin.end(); }
+      }
+    }
+  });
+
+  it('configures printers, sends drawer pulses and receipts, and reports failures', async () => {
+    if (!app || !db) throw new Error('Printer test setup failed');
+    const server = app;
+    const database = db;
+    const fake = await startFakePrinter();
+    try {
+      const login = await server.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { origin: 'http://localhost:80' }, payload: { email: 'printer-admin@example.test', password } });
+      expect(login.statusCode).toBe(200);
+      const cookie = String(login.headers['set-cookie']).split(';')[0];
+      const inject = (options: InjectOptions) => server.inject({ ...options, headers: { ...options.headers, cookie, origin: 'http://localhost:80' } });
+      const loginAs = async (email: string) => {
+        const response = await server.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { origin: 'http://localhost:80' }, payload: { email, password } });
+        expect(response.statusCode).toBe(200);
+        const sessionCookie = String(response.headers['set-cookie']).split(';')[0];
+        return (options: InjectOptions) => server.inject({ ...options, headers: { ...options.headers, cookie: sessionCookie, origin: 'http://localhost:80' } });
+      };
+      const location: string = login.json().active_location_id;
+      for (const [name, email, role] of [['Printer Manager', 'printer-manager@example.test', 'Manager'], ['Printer Counter', 'printer-counter@example.test', 'Counter'], ['Printer Tech', 'printer-tech@example.test', 'Tech']] as const) {
+        expect((await inject({ method: 'POST', url: '/api/v1/users', payload: { display_name: name, email, password, role, location_id: location } })).statusCode).toBe(201);
+      }
+      const managerInject = await loginAs('printer-manager@example.test');
+      const counterInject = await loginAs('printer-counter@example.test');
+      const techInject = await loginAs('printer-tech@example.test');
+
+      // RBAC and defaults: anyone with pos.read can view, only pos.registers.manage can change.
+      const defaults = await counterInject({ method: 'GET', url: `/api/v1/pos/printer?location_id=${location}` });
+      expect(defaults.statusCode).toBe(200);
+      expect(defaults.json()).toMatchObject({ location_id: location, host: null, port: 9100, is_enabled: true, configured: false });
+      expect((await techInject({ method: 'GET', url: `/api/v1/pos/printer?location_id=${location}` })).statusCode).toBe(200);
+      expect((await counterInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: '127.0.0.1', port: fake.port, is_enabled: true } })).statusCode).toBe(403);
+      expect((await counterInject({ method: 'POST', url: '/api/v1/pos/printer/test', payload: { location_id: location } })).statusCode).toBe(403);
+      expect((await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: 'bad host', port: fake.port, is_enabled: true } })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: '192.168.1.50/24', port: fake.port, is_enabled: true } })).statusCode).toBe(400);
+
+      const saved = await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: '127.0.0.1', port: fake.port, is_enabled: true } });
+      expect(saved.statusCode).toBe(200);
+      expect(saved.json()).toMatchObject({ location_id: location, host: '127.0.0.1', port: fake.port, is_enabled: true, configured: true });
+
+      // Test print sends ESC/POS init, text, and cut.
+      const beforeTest = fake.buffers.length;
+      const test = await managerInject({ method: 'POST', url: '/api/v1/pos/printer/test', payload: { location_id: location } });
+      expect(test.statusCode).toBe(200);
+      expect(test.json()).toMatchObject({ sent: true });
+      const testBytes = await waitForNewBuffer(fake, beforeTest);
+      expect([...testBytes.subarray(0, 2)]).toEqual([0x1b, 0x40]);
+      expect(testBytes.toString('latin1')).toContain('ShopBear printer test');
+      expect(testBytes.subarray(testBytes.length - CUT.length).equals(CUT)).toBe(true);
+
+      // Product, stock, register, session, and a simple sale with no tax rules.
+      const belt = await inject({ method: 'POST', url: '/api/v1/inventory/products', payload: { sku: 'PR-BELT', name: 'Print belt', product_type: 'part_bulk', default_sale_price: '25.00', default_cost: '5.0000' } });
+      expect(belt.statusCode).toBe(201);
+      const beltId: string = belt.json().id;
+      expect((await inject({ method: 'POST', url: '/api/v1/inventory/adjustments', payload: { location_id: location, product_id: beltId, quantity: '5', unit_cost: '5.0000', reason: 'opening' } })).statusCode).toBe(201);
+      const register = await inject({ method: 'POST', url: '/api/v1/pos/registers', payload: { location_id: location, code: 'PR1', name: 'Printer register' } });
+      expect(register.statusCode).toBe(201);
+      const session = await inject({ method: 'POST', url: '/api/v1/pos/sessions', payload: { location_id: location, register_id: register.json().id, opening_cash: '0.00' } });
+      expect(session.statusCode).toBe(201);
+      const sessionId: string = session.json().id;
+      const sale = await counterInject({ method: 'POST', url: '/api/v1/pos/sales', payload: { session_id: sessionId, lines: [{ product_id: beltId, quantity: '1', unit_price: '25.00' }], tenders: [{ type: 'cash', amount: '25.00' }] } });
+      expect(sale.statusCode).toBe(201);
+      const saleId: string = sale.json().id;
+
+      // Drawer kick sends exactly the pulse bytes when the printer is configured.
+      const beforeKick = fake.buffers.length;
+      const kick = await counterInject({ method: 'POST', url: `/api/v1/pos/sessions/${sessionId}/drawer-kick`, payload: { reason: 'Make change' } });
+      expect(kick.statusCode).toBe(201);
+      expect(kick.json()).toMatchObject({ print_status: 'sent', print_error: null, escpos_command: PULSE.toString('base64') });
+      const kickBytes = await waitForNewBuffer(fake, beforeKick);
+      expect(kickBytes.equals(PULSE)).toBe(true);
+
+      // Receipt print sends init, sale text, and cut; tech without pos.write is denied.
+      const beforePrint = fake.buffers.length;
+      const printed = await counterInject({ method: 'POST', url: `/api/v1/pos/sales/${saleId}/print` });
+      expect(printed.statusCode).toBe(200);
+      expect(printed.json()).toMatchObject({ printed: true, sale_id: saleId, number: sale.json().number });
+      const receiptBytes = await waitForNewBuffer(fake, beforePrint);
+      expect([...receiptBytes.subarray(0, 2)]).toEqual([0x1b, 0x40]);
+      const receiptText = receiptBytes.toString('latin1');
+      expect(receiptText).toContain('Print belt');
+      expect(receiptText).toContain('Sale #');
+      expect(receiptText).toContain('25.00');
+      expect(receiptBytes.subarray(receiptBytes.length - CUT.length).equals(CUT)).toBe(true);
+      expect((await techInject({ method: 'POST', url: `/api/v1/pos/sales/${saleId}/print` })).statusCode).toBe(403);
+      const printedAudit = (await sql<{ n: number }>`SELECT count(*)::int AS n FROM audit_logs WHERE action='pos.receipt.print' AND after->>'sent'='true'`.execute(database)).rows[0]?.n;
+      expect(printedAudit).toBe(1);
+
+      // Disabled printer: drawer kick is logged but not sent; receipt print is rejected.
+      expect((await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: '127.0.0.1', port: fake.port, is_enabled: false } })).statusCode).toBe(200);
+      const connectionsBefore = fake.connectionCount();
+      const disabledKick = await counterInject({ method: 'POST', url: `/api/v1/pos/sessions/${sessionId}/drawer-kick`, payload: { reason: 'Disabled printer' } });
+      expect(disabledKick.statusCode).toBe(201);
+      expect(disabledKick.json()).toMatchObject({ print_status: 'not_configured', print_error: null });
+      expect(fake.connectionCount()).toBe(connectionsBefore);
+      expect((await counterInject({ method: 'POST', url: `/api/v1/pos/sales/${saleId}/print` })).statusCode).toBe(409);
+
+      // Printer failure: point settings at a port with no listener.
+      const closedServer = createServer();
+      await new Promise<void>(resolve => { closedServer.listen(0, '127.0.0.1', () => resolve()); });
+      const closedAddress = closedServer.address();
+      const closedPort = typeof closedAddress === 'object' && closedAddress ? closedAddress.port : 0;
+      await new Promise<void>(resolve => { closedServer.close(() => resolve()); });
+      expect((await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: '127.0.0.1', port: closedPort, is_enabled: true } })).statusCode).toBe(200);
+      const failedPrint = await counterInject({ method: 'POST', url: `/api/v1/pos/sales/${saleId}/print` });
+      expect(failedPrint.statusCode).toBe(502);
+      const failedKick = await counterInject({ method: 'POST', url: `/api/v1/pos/sessions/${sessionId}/drawer-kick`, payload: { reason: 'Offline printer' } });
+      expect(failedKick.statusCode).toBe(201);
+      expect(failedKick.json().print_status).toBe('failed');
+      expect(typeof failedKick.json().print_error).toBe('string');
+      expect(failedKick.json().print_error.length).toBeGreaterThan(0);
+      const failedAudit = (await sql<{ n: number }>`SELECT count(*)::int AS n FROM audit_logs WHERE action='pos.receipt.print' AND after->>'sent'='false'`.execute(database)).rows[0]?.n;
+      expect(failedAudit).toBe(1);
+
+      // Cleared host: not configured.
+      expect((await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: null, port: 9100, is_enabled: true } })).statusCode).toBe(200);
+      expect((await counterInject({ method: 'POST', url: `/api/v1/pos/sales/${saleId}/print` })).statusCode).toBe(409);
+      const clearedKick = await counterInject({ method: 'POST', url: `/api/v1/pos/sessions/${sessionId}/drawer-kick`, payload: { reason: 'No printer' } });
+      expect(clearedKick.statusCode).toBe(201);
+      expect(clearedKick.json().print_status).toBe('not_configured');
+    } finally {
+      await fake.close();
+    }
+  }, 60_000);
+});

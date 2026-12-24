@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { for (let i = 0; i < 16; i++) await migrate(db, 'down'); }
+        if (migrated) { for (let i = 0; i < 17; i++) await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -625,6 +625,9 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
+    const posPrinter = await sql<{ printer: string | null }>`SELECT to_regclass('pos_printer_settings')::text AS printer`.execute(db);
+    expect(posPrinter.rows[0]).toEqual({ printer: null });
     await migrate(db, 'down');
     const posCredit = await sql<{ drawer: string | null; credits: string | null; transactions: string | null }>`SELECT to_regclass('pos_drawer_kicks')::text AS drawer, to_regclass('store_credits')::text AS credits, to_regclass('store_credit_transactions')::text AS transactions`.execute(db);
     expect(posCredit.rows[0]).toEqual({ drawer: null, credits: null, transactions: null });

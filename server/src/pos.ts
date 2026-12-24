@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { auditAuth, requirePermission, type Principal } from './auth.js';
 import { posDefectiveUnit, posRestockStock, posSaleStock } from './inventory.js';
 import { getBranding, PlatformError, uuid } from './platform.js';
+import { drawerPulseBuffer, receiptEscpos, sendEscpos } from './printer.js';
 import {
   computeTax, defaultTaxability, formatCents, parseCents, taxShareCents,
   type LocationJurisdiction, type ProductType, type TaxRuleRecord,
@@ -466,20 +467,99 @@ export async function listStoreCredits(db: DB, p: Principal, location: string): 
     FROM store_credits WHERE organization_id=${p.orgId} AND location_id=${location} ORDER BY created_at DESC, id DESC LIMIT 100`.execute(db)).rows;
 }
 
-// ESC/POS drawer pulse bytes for a printer bridge. The server records the kick and never sends bytes to hardware.
-const escposDrawerPulse = Buffer.from([0x1b, 0x70, 0x00, 0x19, 0xfa]).toString('base64');
+// Printer settings for one location. A host that is set and enabled means the printer is configured.
+export const printerSettingsInput = z.object({
+  location_id: uuid,
+  host: z.preprocess(value => typeof value === 'string' && value.trim() === '' ? null : value,
+    z.string().trim().max(255).regex(/^[A-Za-z0-9._:-]+$/, 'Use a host name or IP address').nullable()),
+  port: z.union([z.number().int(), z.string().regex(/^\d+$/).transform(Number)]).refine(value => value >= 1 && value <= 65535, 'Use a port from 1 to 65535'),
+  is_enabled: z.boolean(),
+}).strict();
+
+type PrinterRow = { location_id: string; host: string | null; port: number; is_enabled: boolean; updated_at: unknown };
+async function loadPrinterRow(db: DB, orgId: string, location: string): Promise<PrinterRow | null> {
+  return (await sql<PrinterRow>`SELECT location_id, host, port, is_enabled, updated_at FROM pos_printer_settings
+    WHERE organization_id=${orgId} AND location_id=${location}`.execute(db)).rows[0] ?? null;
+}
+function printerView(location: string, row: PrinterRow | null): Row {
+  const host = row?.host ?? null;
+  const port = row?.port ?? 9100;
+  const is_enabled = row?.is_enabled ?? true;
+  return { location_id: location, host, port, is_enabled, configured: host !== null && is_enabled, updated_at: row?.updated_at ?? null };
+}
+function printerConfigured(row: PrinterRow | null): row is PrinterRow & { host: string } {
+  return row !== null && row.host !== null && row.is_enabled;
+}
+async function sendToPrinter(db: DB, p: Principal, action: string, entity: string, id: string, location: string, row: PrinterRow | null, data: Buffer): Promise<void> {
+  if (!printerConfigured(row)) throw new PlatformError('Receipt printer is not configured', 409);
+  try {
+    await sendEscpos(row.host, row.port, data);
+    await auditAuth(db, p, action, entity, id, location, { sent: true });
+  } catch (error) {
+    await auditAuth(db, p, action, entity, id, location, { sent: false });
+    throw new PlatformError(error instanceof Error ? error.message : 'Receipt printer did not respond', 502);
+  }
+}
+
+export async function getPrinterSettings(db: DB, p: Principal, location: string): Promise<Row> {
+  await access(db, p, 'pos.read', location);
+  return printerView(location, await loadPrinterRow(db, p.orgId, location));
+}
+export async function setPrinterSettings(db: Kysely<unknown>, p: Principal, input: z.infer<typeof printerSettingsInput>): Promise<Row> {
+  return db.transaction().execute(async trx => {
+    await access(trx, p, 'pos.registers.manage', input.location_id);
+    const row = (await sql<PrinterRow>`INSERT INTO pos_printer_settings(organization_id,location_id,host,port,is_enabled,updated_by,updated_at)
+      VALUES (${p.orgId},${input.location_id},${input.host},${input.port},${input.is_enabled},${p.kind === 'session' ? p.userId : null},now())
+      ON CONFLICT (location_id) DO UPDATE SET organization_id=EXCLUDED.organization_id, host=EXCLUDED.host, port=EXCLUDED.port,
+        is_enabled=EXCLUDED.is_enabled, updated_by=EXCLUDED.updated_by, updated_at=now()
+      RETURNING location_id, host, port, is_enabled, updated_at`.execute(trx)).rows[0] ?? null;
+    await auditAuth(trx, p, 'pos.printer.update', 'pos_printer_settings', input.location_id, input.location_id, { host: input.host, port: input.port, is_enabled: input.is_enabled });
+    return printerView(input.location_id, row);
+  });
+}
+export async function testPrinter(db: Kysely<unknown>, p: Principal, location: string): Promise<{ sent: boolean }> {
+  await access(db, p, 'pos.registers.manage', location);
+  const row = await loadPrinterRow(db, p.orgId, location);
+  const place = (await sql<{ name: string }>`SELECT name FROM locations WHERE organization_id=${p.orgId} AND id=${location}`.execute(db)).rows[0];
+  const text = `ShopBear printer test\n${place?.name ?? location}\n${new Date().toISOString().slice(0, 19).replace('T', ' ')}`;
+  await sendToPrinter(db, p, 'pos.printer.test', 'pos_printer_settings', location, location, row, receiptEscpos(text));
+  return { sent: true };
+}
+export async function printReceipt(db: Kysely<unknown>, p: Principal, saleId: string): Promise<Row> {
+  const located = (await sql<{ id: string; location_id: string }>`SELECT id, location_id FROM pos_sales WHERE organization_id=${p.orgId} AND id=${saleId}`.execute(db)).rows[0];
+  if (!located) throw new PlatformError('Sale not found', 404);
+  await access(db, p, 'pos.write', located.location_id);
+  const row = await loadPrinterRow(db, p.orgId, located.location_id);
+  if (!printerConfigured(row)) throw new PlatformError('Receipt printer is not configured', 409);
+  const receipt = await saleReceipt(db, p, saleId);
+  await sendToPrinter(db, p, 'pos.receipt.print', 'pos_sale', saleId, located.location_id, row, receiptEscpos(String(receipt.text)));
+  return { printed: true, sale_id: saleId, number: receipt.number };
+}
 
 export async function drawerKick(db: Kysely<unknown>, p: Principal, sessionId: string, input: z.infer<typeof drawerKickInput>): Promise<Row> {
-  return db.transaction().execute(async trx => {
+  const logged = await db.transaction().execute(async trx => {
     const session = await loadSession(trx, p, sessionId, true);
     await access(trx, p, 'pos.write', session.location_id);
     if (session.status !== 'open') throw new PlatformError('Session is closed', 409);
     const row = (await sql<Row>`INSERT INTO pos_drawer_kicks(organization_id,location_id,session_id,reason,created_by)
       VALUES (${p.orgId},${session.location_id},${sessionId},${input.reason ?? null},${p.kind === 'session' ? p.userId : null}) RETURNING *`.execute(trx)).rows[0];
     if (!row) throw new Error('Drawer kick failed');
-    await audit(trx, p, 'pos.drawer.kick', 'pos_drawer_kick', String(row.id), session.location_id, row);
-    return { ...row, escpos_command: escposDrawerPulse };
+    return { row, location: session.location_id };
   });
+  const printer = await loadPrinterRow(db, p.orgId, logged.location);
+  let print_status: 'not_configured' | 'sent' | 'failed' = 'not_configured';
+  let print_error: string | null = null;
+  if (printerConfigured(printer)) {
+    try {
+      await sendEscpos(printer.host, printer.port, drawerPulseBuffer());
+      print_status = 'sent';
+    } catch (error) {
+      print_status = 'failed';
+      print_error = (error instanceof Error ? error.message : 'Printer error').slice(0, 200);
+    }
+  }
+  await auditAuth(db, p, 'pos.drawer.kick', 'pos_drawer_kick', String(logged.row.id), logged.location, { ...logged.row, print_status, print_error });
+  return { ...logged.row, escpos_command: drawerPulseBuffer().toString('base64'), print_status, print_error };
 }
 
 // Printable receipt built from stored sale rows and effective branding only.

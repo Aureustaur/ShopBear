@@ -6,7 +6,7 @@ import { PlatformError, uuid } from './platform.js';
 import {
   createRegisterInput, openSessionInput, closeSessionInput, createSaleInput, salePreviewInput, createRefundInput, refundPreviewInput, drawerKickInput,
   listRegisters, createRegister, listSessions, openRegisterSession, closeRegisterSession, listSales, createSale, previewSale, createRefund, previewRefund, zReport,
-  listStoreCredits, drawerKick, saleReceipt,
+  listStoreCredits, drawerKick, saleReceipt, getPrinterSettings, setPrinterSettings, testPrinter, printReceipt, printerSettingsInput,
 } from './pos.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -21,7 +21,7 @@ const moneySchema = { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2}
 const priceSchema = { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,4})?$' }, { type: 'number', minimum: 0 }], description: 'Unit price, up to four decimal places' };
 const quantitySchema = { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,3})?$' }, { type: 'number', exclusiveMinimum: 0 }], description: 'Positive decimal quantity, up to three decimal places' };
 const error = obj({ error: str }, ['error']);
-const errors = { 400: error, 401: error, 403: error, 404: error, 409: error, 503: error };
+const errors = { 400: error, 401: error, 403: error, 404: error, 409: error, 502: error, 503: error };
 const result = (schema: object, status = 200): Record<number, object> => ({ ...errors, [status]: schema });
 const arrayOf = (items: object) => ({ type: 'array', items });
 const params = obj({ id }, ['id']);
@@ -58,8 +58,17 @@ const storeCreditResponse = obj({
 }, ['id', 'organization_id', 'location_id', 'code', 'original_amount', 'balance', 'is_active', 'created_by', 'created_at', 'updated_at'], true);
 const drawerKickResponse = obj({
   id, organization_id: id, location_id: id, session_id: id, reason: nullableString, created_by: nullableId, created_at: timestamp,
-  escpos_command: { type: 'string', description: 'Base64 ESC/POS drawer pulse bytes for a printer bridge; the server does not send bytes to hardware' },
-}, ['id', 'organization_id', 'location_id', 'session_id', 'reason', 'created_by', 'created_at', 'escpos_command'], true);
+  escpos_command: { type: 'string', description: 'Base64 ESC/POS drawer pulse bytes' },
+  print_status: { type: 'string', enum: ['not_configured', 'sent', 'failed'], description: 'Result of sending the pulse to the configured receipt printer' },
+  print_error: nullableString,
+}, ['id', 'organization_id', 'location_id', 'session_id', 'reason', 'created_by', 'created_at', 'escpos_command', 'print_status', 'print_error'], true);
+const printerSettingsResponse = obj({
+  location_id: id, host: nullableString, port: { type: 'integer' }, is_enabled: { type: 'boolean' }, configured: { type: 'boolean' }, updated_at: nullableTimestamp,
+}, ['location_id', 'host', 'port', 'is_enabled', 'configured', 'updated_at'], true);
+const printerTestResponse = obj({ sent: { type: 'boolean' } }, ['sent'], true);
+const printReceiptResponse = obj({ printed: { type: 'boolean' }, sale_id: id, number: str }, ['printed', 'sale_id', 'number'], true);
+const printerBody = obj({ location_id: id, host: { type: ['string', 'null'], maxLength: 255 }, port: { type: 'integer', minimum: 1, maximum: 65535 }, is_enabled: { type: 'boolean' } },
+  ['location_id', 'host', 'port', 'is_enabled']);
 const receiptPaymentResponse = obj({
   tender_type: { type: 'string', enum: ['cash', 'card', 'store_credit'] }, amount: numericString, card_reference: nullableString, store_credit_code: nullableString,
 }, ['tender_type', 'amount', 'card_reference', 'store_credit_code'], true);
@@ -135,7 +144,7 @@ export async function registerPosRoutes(app: FastifyInstance, db: Kysely<unknown
   });
   app.post('/api/v1/pos/sessions/:id/close', { schema: { summary: 'Close a register session with a counted cash total', params, body: obj({ counted_cash: moneySchema }, ['counted_cash']), response: result(sessionResponse) } }, async request =>
     closeRegisterSession(db, actorOf(request), parsedId(request), closeSessionInput.parse(request.body)));
-  app.post('/api/v1/pos/sessions/:id/drawer-kick', { schema: { summary: 'Log a no-sale cash drawer kick on an open session and return the ESC/POS pulse command', params, body: obj({ reason: { type: ['string', 'null'], maxLength: 4000 } }), response: result(drawerKickResponse, 201) } }, async (request, reply) => {
+  app.post('/api/v1/pos/sessions/:id/drawer-kick', { schema: { summary: 'Log a no-sale cash drawer kick on an open session and send the ESC/POS pulse to the configured printer', params, body: obj({ reason: { type: ['string', 'null'], maxLength: 4000 } }), response: result(drawerKickResponse, 201) } }, async (request, reply) => {
     return reply.code(201).send(await drawerKick(db, actorOf(request), parsedId(request), drawerKickInput.parse(request.body ?? {})));
   });
   app.get('/api/v1/pos/sessions/:id/z-report', { schema: { summary: 'Z-report totals for one session', params, response: result(zResponse) } }, async request => {
@@ -163,5 +172,17 @@ export async function registerPosRoutes(app: FastifyInstance, db: Kysely<unknown
   });
   app.get('/api/v1/pos/sales/:id/receipt', { schema: { summary: 'Printable receipt for one sale built from stored rows and branding', params, response: result(receiptResponse) } }, async request => {
     return saleReceipt(db, actorOf(request), parsedId(request));
+  });
+  app.get('/api/v1/pos/printer', { schema: { summary: 'Get receipt printer settings for a location', querystring: locationQuery, response: result(printerSettingsResponse) } }, async request => {
+    return getPrinterSettings(db, actorOf(request), locationInput.parse(request.query).location_id);
+  });
+  app.put('/api/v1/pos/printer', { schema: { summary: 'Save receipt printer host, port, and enabled flag for a location (pos.registers.manage)', body: printerBody, response: result(printerSettingsResponse) } }, async request => {
+    return setPrinterSettings(db, actorOf(request), printerSettingsInput.parse(request.body));
+  });
+  app.post('/api/v1/pos/printer/test', { schema: { summary: 'Send a short test print to the configured receipt printer (pos.registers.manage)', body: obj({ location_id: id }, ['location_id']), response: result(printerTestResponse) } }, async request => {
+    return testPrinter(db, actorOf(request), z.object({ location_id: uuid }).strict().parse(request.body).location_id);
+  });
+  app.post('/api/v1/pos/sales/:id/print', { schema: { summary: 'Send the receipt for one sale to the configured receipt printer', params, response: result(printReceiptResponse) } }, async request => {
+    return printReceipt(db, actorOf(request), parsedId(request));
   });
 }

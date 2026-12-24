@@ -772,3 +772,42 @@ tbody tr:hover {
   border-radius: 6px;
   overflow-x: auto;
 }
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+
+  .receipt-print-area,
+  .receipt-print-area * {
+    visibility: visible;
+  }
+
+  .receipt-print-area {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background: #ffffff;
+    color: #000000;
+  }
+
+  .receipt-print-area .no-print {
+    display: none !important;
+  }
+
+  .receipt-print-area .receipt-text {
+    max-width: none;
+    border: none;
+    border-radius: 0;
+    padding: 0;
+    color: #000000;
+    background: #ffffff;
+  }
+
+  @page {
+    margin: 6mm;
+  }
+}

@@ -29,7 +29,7 @@ async function access(db: Kysely<unknown>, p: Principal | null, location: string
 }
 
 // P&L definitions (per location, inside the date range, from stored rows only; dates use the database session time zone):
-// Revenue = POS sales total minus POS refunds, minus POS sales tax (POS tax_amount is 0 today, so this is 0 now)
+// Revenue = POS sales total minus POS refunds, minus net POS sales tax (sales tax minus refund tax)
 //           + invoice payments received in the range, minus each paid invoice's tax share (paid x (total - tax) / total).
 //           Voided invoices are excluded.
 // COGS    = POS sold line unit_cost x quantity (sale date), minus the same cost for lines restocked on refund,
@@ -51,6 +51,8 @@ export async function pnlReport(db: Kysely<unknown>, p: Principal | null, q: Per
          WHERE s.organization_id=${org} AND s.location_id=${loc} AND s.created_at::date BETWEEN ${from}::date AND ${to}::date)::text AS sales_tax,
       (SELECT COALESCE(sum(r.total),0) FROM pos_refunds r
          WHERE r.organization_id=${org} AND r.location_id=${loc} AND r.created_at::date BETWEEN ${from}::date AND ${to}::date)::text AS refunds,
+      (SELECT COALESCE(sum(rt.tax_amount),0) FROM pos_refund_tax_lines rt JOIN pos_refunds r ON r.id=rt.refund_id
+         WHERE rt.organization_id=${org} AND rt.location_id=${loc} AND r.created_at::date BETWEEN ${from}::date AND ${to}::date)::text AS refund_tax,
       (SELECT COALESCE(sum(l.quantity*l.unit_cost),0) FROM pos_sale_lines l JOIN pos_sales s ON s.id=l.sale_id
          WHERE l.organization_id=${org} AND l.location_id=${loc} AND s.created_at::date BETWEEN ${from}::date AND ${to}::date)::text AS sold_cost,
       (SELECT COALESCE(sum(rl.quantity*sl.unit_cost),0) FROM pos_refund_lines rl
@@ -79,7 +81,8 @@ export async function pnlReport(db: Kysely<unknown>, p: Principal | null, q: Per
       GROUP BY e.category ORDER BY e.category`.execute(db)).rows;
 
   const money = (value: unknown): string => Number(value ?? 0).toFixed(2);
-  const posNet = Number(pos.gross_sales ?? 0) - Number(pos.refunds ?? 0) - Number(pos.sales_tax ?? 0);
+  const netSalesTax = Number(pos.sales_tax ?? 0) - Number(pos.refund_tax ?? 0);
+  const posNet = Number(pos.gross_sales ?? 0) - Number(pos.refunds ?? 0) - netSalesTax;
   const revenue = posNet + Number(invoice.invoice_revenue_ex_tax ?? 0);
   const cogs = Number(pos.sold_cost ?? 0) - Number(pos.restocked_cost ?? 0) + Number(invoice.invoice_cost ?? 0);
   const expenseTotal = expenses.reduce((sum, row) => sum + Number(row.amount), 0);
@@ -87,37 +90,91 @@ export async function pnlReport(db: Kysely<unknown>, p: Principal | null, q: Per
     location_id: loc, from: q.from ?? null, to: q.to ?? null,
     revenue: money(revenue), cogs: money(cogs), expenses: money(expenseTotal), net: money(revenue - cogs - expenseTotal),
     detail: {
-      pos_gross_sales: money(pos.gross_sales), pos_refunds: money(pos.refunds), pos_sales_tax_excluded: money(pos.sales_tax),
+      pos_gross_sales: money(pos.gross_sales), pos_refunds: money(pos.refunds), pos_sales_tax_excluded: money(netSalesTax),
+      pos_refund_tax_excluded: money(pos.refund_tax),
       invoice_payments_received: money(invoice.payments_received), invoice_revenue_ex_tax: money(invoice.invoice_revenue_ex_tax),
       pos_sold_cost: money(pos.sold_cost), pos_restocked_cost: money(pos.restocked_cost), invoice_cost: money(invoice.invoice_cost),
     },
     expenses_by_category: expenses,
     notes: [
-      'Revenue is POS sales minus POS refunds, plus invoice payments with the tax share removed.',
+      'Revenue is POS sales minus POS refunds minus net POS tax (sales tax less refund tax), plus invoice payments with the tax share removed.',
       'COGS counts POS sale cost, minus cost of items restocked on refund, plus invoice line cost for invoices paid in the range.',
       'Voided expenses are excluded.',
     ],
   };
 }
 
-// Tax liability uses frozen invoice_tax_lines snapshots from the invoice module.
-// Voided invoices are excluded. POS sales store tax_amount as 0, so POS sales are not included here.
+// Tax liability uses frozen invoice_tax_lines and POS tax snapshots (pos_sale_tax_lines minus pos_refund_tax_lines).
+// Voided invoices are excluded. POS amounts are net of refunds.
 export async function taxLiabilityReport(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<Row> {
   const actor = await access(db, p, q.location_id);
   const from = q.from ?? DEFAULT_FROM;
   const to = q.to ?? DEFAULT_TO;
-  const rows = (await sql<Row>`SELECT t.jurisdiction_level, t.jurisdiction_name, t.rate::text AS rate,
+  const org = actor.orgId;
+  const loc = q.location_id;
+  const invoiceRows = (await sql<Row>`SELECT t.jurisdiction_level, t.jurisdiction_name, t.rate::text AS rate,
       sum(t.taxable_amount)::text AS taxable_base, sum(t.tax_amount)::text AS tax_collected, count(DISTINCT i.id)::int AS invoice_count
     FROM invoice_tax_lines t JOIN invoices i ON i.id=t.invoice_id
-    WHERE i.organization_id=${actor.orgId} AND i.location_id=${q.location_id}
+    WHERE i.organization_id=${org} AND i.location_id=${loc}
       AND i.created_at::date BETWEEN ${from}::date AND ${to}::date
       AND NOT EXISTS (SELECT 1 FROM invoice_voids v WHERE v.invoice_id=i.id)
-    GROUP BY t.jurisdiction_level, t.jurisdiction_name, t.rate
-    ORDER BY CASE t.jurisdiction_level WHEN 'state' THEN 1 WHEN 'county' THEN 2 ELSE 3 END, t.jurisdiction_name, t.rate`.execute(db)).rows;
+    GROUP BY t.jurisdiction_level, t.jurisdiction_name, t.rate`.execute(db)).rows;
+  const posSaleRows = (await sql<Row>`SELECT t.jurisdiction_level, t.jurisdiction_name, t.rate::text AS rate,
+      sum(t.taxable_amount)::text AS taxable_base, sum(t.tax_amount)::text AS tax_collected, count(DISTINCT t.sale_id)::int AS sale_count
+    FROM pos_sale_tax_lines t JOIN pos_sales s ON s.id=t.sale_id
+    WHERE t.organization_id=${org} AND t.location_id=${loc} AND s.created_at::date BETWEEN ${from}::date AND ${to}::date
+    GROUP BY t.jurisdiction_level, t.jurisdiction_name, t.rate`.execute(db)).rows;
+  const posRefundRows = (await sql<Row>`SELECT t.jurisdiction_level, t.jurisdiction_name, t.rate::text AS rate,
+      sum(t.taxable_amount)::text AS taxable_base, sum(t.tax_amount)::text AS tax_collected
+    FROM pos_refund_tax_lines t JOIN pos_refunds r ON r.id=t.refund_id
+    WHERE t.organization_id=${org} AND t.location_id=${loc} AND r.created_at::date BETWEEN ${from}::date AND ${to}::date
+    GROUP BY t.jurisdiction_level, t.jurisdiction_name, t.rate`.execute(db)).rows;
+  const centsOf = (value: unknown): number => Math.round(Number(value ?? 0) * 100);
+  type Merged = {
+    jurisdiction_level: unknown; jurisdiction_name: unknown; rate: string;
+    invoiceBase: number; invoiceTax: number; invoiceCount: number;
+    posBase: number; posTax: number; posSaleCount: number;
+  };
+  const merged = new Map<string, Merged>();
+  const get = (row: Row): Merged => {
+    const key = `${String(row.jurisdiction_level)}|${String(row.jurisdiction_name)}|${Number(row.rate).toFixed(6)}`;
+    let item = merged.get(key);
+    if (!item) {
+      item = { jurisdiction_level: row.jurisdiction_level, jurisdiction_name: row.jurisdiction_name, rate: String(row.rate), invoiceBase: 0, invoiceTax: 0, invoiceCount: 0, posBase: 0, posTax: 0, posSaleCount: 0 };
+      merged.set(key, item);
+    }
+    return item;
+  };
+  for (const row of invoiceRows) {
+    const item = get(row);
+    item.invoiceBase += centsOf(row.taxable_base); item.invoiceTax += centsOf(row.tax_collected); item.invoiceCount += Number(row.invoice_count ?? 0);
+  }
+  for (const row of posSaleRows) {
+    const item = get(row);
+    item.posBase += centsOf(row.taxable_base); item.posTax += centsOf(row.tax_collected); item.posSaleCount += Number(row.sale_count ?? 0);
+  }
+  for (const row of posRefundRows) {
+    const item = get(row);
+    item.posBase -= centsOf(row.taxable_base); item.posTax -= centsOf(row.tax_collected);
+  }
+  const levelOrder = ['state', 'county', 'city'];
+  const rows = [...merged.values()]
+    .sort((a, b) => levelOrder.indexOf(String(a.jurisdiction_level)) - levelOrder.indexOf(String(b.jurisdiction_level))
+      || String(a.jurisdiction_name).localeCompare(String(b.jurisdiction_name)) || a.rate.localeCompare(b.rate))
+    .map(item => {
+      const invoiceBase = item.invoiceBase / 100; const invoiceTax = item.invoiceTax / 100;
+      const posBase = item.posBase / 100; const posTax = item.posTax / 100;
+      return {
+        jurisdiction_level: item.jurisdiction_level, jurisdiction_name: item.jurisdiction_name, rate: item.rate,
+        taxable_base: (invoiceBase + posBase).toFixed(2), tax_collected: (invoiceTax + posTax).toFixed(2), invoice_count: item.invoiceCount,
+        invoice_taxable_base: invoiceBase.toFixed(2), invoice_tax_collected: invoiceTax.toFixed(2),
+        pos_taxable_base: posBase.toFixed(2), pos_tax_collected: posTax.toFixed(2), pos_sale_count: item.posSaleCount,
+      };
+    });
   const total = rows.reduce((sum, row) => sum + Number(row.tax_collected), 0);
   return {
     location_id: q.location_id, from: q.from ?? null, to: q.to ?? null, rows, total_tax_collected: total.toFixed(2),
-    note: 'Invoice tax only. Uses stored invoice tax snapshots; voided invoices are excluded. POS sales store tax as 0 and are not included.',
+    note: 'Invoice and POS tax snapshots. Voided invoices are excluded. POS amounts are net of refunds.',
   };
 }
 

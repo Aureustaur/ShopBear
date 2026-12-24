@@ -15,11 +15,11 @@ Baseline: **`v0.1.0`** (aligned with [SPEC.md](SPEC.md)).
 
 - [x] Procurement, vendors, reorder queue, Purchase Orders, and receiving workflow
 - [ ] Over-the-Counter (OTC) POS, cash registers, split tenders, returns, and Z-reports
-  - Built: registers, open/close sessions with cash variance, walk-in sales with cash and card tenders, split tenders, restock and defective returns, and Z-reports.
-  - Not built yet: store credit tender, cash-drawer kick, thermal receipt printing, and tax (`tax_amount` is stored as 0).
+  - Built: registers, open/close sessions with cash variance, walk-in sales with cash and card tenders, split tenders, restock and defective returns, Z-reports, and per-location sales tax on walk-in sales using the shared tax engine with frozen per-jurisdiction snapshots. Refunds include tax, and the sale and refund previews show tax before payment.
+  - Not built yet: store credit tender, cash-drawer kick, and thermal receipt printing.
 - [ ] Multi-jurisdiction tax engine and immutable financial invoice snapshots
-  - Built: per-location state/county/city tax rules with effective dates, per-item-type taxability, customer tax-exempt override, tax engine (state + county + city stacking), and immutable invoices with frozen line, customer, jurisdiction, and tax snapshots, append-only payments, balance due, and append-only voids.
-  - Not built yet: PDF generation, email delivery, print support, deposits, POS tax integration (`tax_amount` stays 0), and tax filing or liability reports.
+  - Built: per-location state/county/city tax rules with effective dates, per-item-type taxability, customer tax-exempt override, tax engine (state + county + city stacking), immutable invoices with frozen line, customer, jurisdiction, and tax snapshots, append-only payments, balance due, append-only voids, and POS sale tax with refund tax reversal and tax liability reporting net of refunds.
+  - Not built yet: PDF generation, email delivery, print support, deposits, and tax filing forms.
 - [x] Shift clock and billable work-order job timers
   - Built: clock in/out with notes, breaks, manager clock-out of a forgotten shift with a reason, append-only minute adjustments, per-shift worked minutes, payroll CSV export per location and date range, job timers on work orders with 6-minute rounding that add labor lines, and a per-user tech efficiency summary.
   - Not built yet: live timer sync, schedules, overtime rules, billable rate tables, payroll processing, and timer controls inside the work-order screen.
@@ -28,7 +28,7 @@ Baseline: **`v0.1.0`** (aligned with [SPEC.md](SPEC.md)).
 
 - [ ] Expense ledger, P&L summaries, tax liability reports, and inventory valuation
   - Built: append-only expense ledger with voids (manager only), P&L summary (revenue, COGS, expenses, net), tax liability by jurisdiction from invoice snapshots, and inventory valuation at weighted average cost.
-  - Not built yet: receipt photo/PDF uploads, editing expenses, recurring expenses, accrual accounting, tax filing forms, multi-currency, balance sheet, cash flow, store credit, e-commerce revenue, and CSV/PDF export (JSON only). POS sales tax is 0, so it is not in tax liability.
+  - Not built yet: receipt photo/PDF uploads, editing expenses, recurring expenses, accrual accounting, tax filing forms, multi-currency, balance sheet, cash flow, store credit, e-commerce revenue, and CSV/PDF export (JSON only).
 - [ ] E-commerce webhook sync and pick/pack/ship fulfillment queue
   - Built: signed inbound order intake (HMAC-SHA256 webhook, idempotent on event id and external order id), a fulfillment queue with status history (new, picking, packed, shipped, cancelled), and stock deduction at ship in the same transaction (bulk stock from bins in bin code order, serialized units oldest first).
   - Not built yet: connectors to a specific store platform, outbound sync, reservation of stock at order intake, restock on cancel or return, retry queue for outbound calls, and shipping labels.

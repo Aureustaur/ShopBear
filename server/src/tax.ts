@@ -43,6 +43,11 @@ export function parseCents(value: string): bigint {
   return parseScaled(value, 2);
 }
 
+// One jurisdiction share for one line amount, using the same rounding as computeTax (half-up to cents).
+export function taxShareCents(amount: string, rate: string): bigint {
+  return roundHalfUp(parseScaled(amount, 4) * parseScaled(rate, 6), pow10(8));
+}
+
 // Line subtotal: quantity (3 decimals) x unit price (4 decimals), rounded half-up to cents.
 export function lineAmountCents(quantity: string, unitPrice: string): bigint {
   const product = parseScaled(quantity, 3) * parseScaled(unitPrice, 4);

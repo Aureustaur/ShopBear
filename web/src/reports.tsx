@@ -10,7 +10,10 @@ type Pnl = {
   revenue: string; cogs: string; expenses: string; net: string; notes: string[];
   expenses_by_category: { category: string; amount: string; count: number }[];
 };
-type TaxRow = { jurisdiction_level: string; jurisdiction_name: string; rate: string; taxable_base: string; tax_collected: string; invoice_count: number };
+type TaxRow = {
+  jurisdiction_level: string; jurisdiction_name: string; rate: string; taxable_base: string; tax_collected: string; invoice_count: number;
+  invoice_taxable_base: string; invoice_tax_collected: string; pos_taxable_base: string; pos_tax_collected: string; pos_sale_count: number;
+};
 type TaxReport = { rows: TaxRow[]; total_tax_collected: string; note: string };
 type ValuationRow = { sku: string; name: string; bulk_quantity: string; average_cost: string; serialized_units: number; value: string };
 type Valuation = { rows: ValuationRow[]; total_value: string; method: string };
@@ -142,9 +145,9 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
         {tax && <section aria-label="Tax liability">
           <h3>Tax liability by jurisdiction</h3>
           <table>
-            <thead><tr><th>Level</th><th>Jurisdiction</th><th>Rate</th><th>Taxable base</th><th>Tax collected</th><th>Invoices</th></tr></thead>
+            <thead><tr><th>Level</th><th>Jurisdiction</th><th>Rate</th><th>Invoice tax</th><th>POS tax (net)</th><th>Taxable base</th><th>Tax collected</th><th>Invoices</th><th>POS sales</th></tr></thead>
             <tbody>{tax.rows.map(row => <tr key={`${row.jurisdiction_level}-${row.jurisdiction_name}-${row.rate}`}>
-              <td>{row.jurisdiction_level}</td><td>{row.jurisdiction_name}</td><td>{row.rate}</td><td>{row.taxable_base}</td><td>{row.tax_collected}</td><td>{row.invoice_count}</td>
+              <td>{row.jurisdiction_level}</td><td>{row.jurisdiction_name}</td><td>{row.rate}</td><td>{row.invoice_tax_collected}</td><td>{row.pos_tax_collected}</td><td>{row.taxable_base}</td><td>{row.tax_collected}</td><td>{row.invoice_count}</td><td>{row.pos_sale_count}</td>
             </tr>)}</tbody>
           </table>
           <p>Total: {tax.total_tax_collected}. {tax.note}</p>

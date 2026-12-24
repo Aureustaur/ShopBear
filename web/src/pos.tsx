@@ -11,8 +11,16 @@ type SaleLine = {
   id: string; product_id: string; description: string; sku: string; quantity: string; unit_price: string; line_total: string;
   inventory_unit_id: string | null;
 };
-type Sale = { id: string; number: string; total: string; change_due: string; created_at: string; lines: SaleLine[] };
+type Sale = { id: string; number: string; subtotal: string; tax_amount: string; total: string; change_due: string; created_at: string; lines: SaleLine[] };
 type Draft = { product_id: string; description: string; quantity: string; unit_price: string };
+type SalePreview = {
+  subtotal: string; tax_amount: string; total: string;
+  lines: { index: number; product_id: string; line_total: string; taxable: boolean; tax_amount: string }[];
+};
+type RefundPreview = {
+  tax_amount: string; total: string;
+  lines: { sale_line_id: string; amount: string; tax_amount: string; total: string }[];
+};
 type ZReport = {
   sales_count: number; gross_sales: string; tax_amount: string; refunds: string; net_sales: string;
   tenders: { cash_sales: string; card_sales: string; cash_refunds: string; card_refunds: string };
@@ -50,6 +58,10 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
   const [returnCardRef, setReturnCardRef] = useState('');
   const [returnDisposition, setReturnDisposition] = useState<'restock' | 'defective'>('restock');
   const returnSale = sales.find(s => s.id === returnSaleId) ?? null;
+  const [salePreview, setSalePreview] = useState<SalePreview | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [refundPreview, setRefundPreview] = useState<RefundPreview | null>(null);
+  const [refundPreviewError, setRefundPreviewError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -80,6 +92,32 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
 
   useEffect(() => { onBusyChange(busy); }, [busy, onBusyChange]);
 
+  const linePayload = lines.map(l => ({ product_id: l.product_id, quantity: l.quantity, unit_price: l.unit_price }));
+  const linesKey = JSON.stringify(linePayload);
+  useEffect(() => {
+    if (!openSession || !linePayload.length) { setSalePreview(null); setPreviewError(null); return; }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      request<SalePreview>('/api/v1/pos/sales/preview', { ...json('POST', { session_id: openSession.id, lines: JSON.parse(linesKey) as typeof linePayload }), signal: controller.signal })
+        .then(preview => { setSalePreview(preview); setPreviewError(null); })
+        .catch(err => { if (!controller.signal.aborted) { setSalePreview(null); setPreviewError(msg(err)); } });
+    }, 200);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [openSession?.id, linesKey]);
+
+  useEffect(() => {
+    if (!openSession || !returnSale || !returnLine || !returnQty || !returnAmount) { setRefundPreview(null); setRefundPreviewError(null); return; }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      request<RefundPreview>(`/api/v1/pos/sales/${encodeURIComponent(returnSale.id)}/refunds/preview`, {
+        ...json('POST', { session_id: openSession.id, lines: [{ sale_line_id: returnLine, quantity: returnQty, disposition: returnDisposition, amount: returnAmount }] }),
+        signal: controller.signal,
+      }).then(preview => { setRefundPreview(preview); setRefundPreviewError(null); })
+        .catch(err => { if (!controller.signal.aborted) { setRefundPreview(null); setRefundPreviewError(msg(err)); } });
+    }, 200);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [openSession?.id, returnSale?.id, returnLine, returnQty, returnAmount, returnDisposition]);
+
   async function run(action: () => Promise<void>, done: string) {
     setBusy(true); setError(null); setMessage(null);
     try {
@@ -99,7 +137,8 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
     setSearch('');
   }
 
-  const total = lines.reduce((sum, line) => sum + Number(line.quantity || 0) * Number(line.unit_price || 0), 0);
+  const subtotal = lines.reduce((sum, line) => sum + Number(line.quantity || 0) * Number(line.unit_price || 0), 0);
+  const total = salePreview ? Number(salePreview.total) : 0;
   const cardValue = Number(cardAmount || 0);
   const cashKept = Math.max(0, total - cardValue);
   const change = Math.max(0, Number(cashTendered || 0) - cashKept);
@@ -134,17 +173,19 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
         <label>Scan or search product<input value={search} onChange={(e) => setSearch(e.target.value)} autoFocus /></label>
         <button type="submit" className="secondary">Add line</button>
       </form>
-      <table><thead><tr><th>Item</th><th>Qty</th><th>Price</th><th>Line</th><th /></tr></thead><tbody>
+      <table><thead><tr><th>Item</th><th>Qty</th><th>Price</th><th>Line</th><th>Tax</th><th /></tr></thead><tbody>
         {lines.map((line, index) => <tr key={index}>
           <td>{line.description}</td>
           <td><input inputMode="decimal" aria-label="Quantity" value={line.quantity} onChange={(e) => setLines(c => c.map((x, i) => i === index ? { ...x, quantity: e.target.value } : x))} /></td>
           <td><input inputMode="decimal" aria-label="Unit price" value={line.unit_price} onChange={(e) => setLines(c => c.map((x, i) => i === index ? { ...x, unit_price: e.target.value } : x))} /></td>
           <td>{money(String(Number(line.quantity || 0) * Number(line.unit_price || 0)))}</td>
+          <td>{salePreview?.lines.find(item => item.index === index)?.tax_amount ?? '-'}</td>
           <td><button type="button" className="secondary" onClick={() => setLines(c => c.filter((_, i) => i !== index))}>Remove</button></td>
         </tr>)}
       </tbody></table>
-      <p>Total {money(String(total))}. Cash kept {money(String(cashKept))}. Change {money(String(change))}.</p>
-      <form onSubmit={(event) => { event.preventDefault(); if (!lines.length) return; void run(async () => {
+      {previewError && <p className="error" role="alert">{previewError}</p>}
+      <p>Subtotal {salePreview ? salePreview.subtotal : money(String(subtotal))}. Tax {salePreview ? salePreview.tax_amount : '-'}. Total {salePreview ? salePreview.total : '-'}. Cash kept {salePreview ? money(String(cashKept)) : '-'}. Change {salePreview ? money(String(change)) : '-'}.</p>
+      <form onSubmit={(event) => { event.preventDefault(); if (!lines.length || !salePreview) return; void run(async () => {
         const tenders: { type: string; amount: string; card_reference?: string }[] = [];
         if (cardValue > 0) tenders.push({ type: 'card', amount: cardAmount, card_reference: cardRef });
         if (Number(cashTendered || 0) > 0) tenders.push({ type: 'cash', amount: cashTendered });
@@ -156,7 +197,7 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
         <label>Cash tendered<input inputMode="decimal" value={cashTendered} onChange={(e) => setCashTendered(e.target.value)} /></label>
         <label>Card amount<input inputMode="decimal" value={cardAmount} onChange={(e) => setCardAmount(e.target.value)} /></label>
         <label>Card reference<input value={cardRef} onChange={(e) => setCardRef(e.target.value)} /></label>
-        <button type="submit" disabled={busy || !canWrite || !lines.length}>Finish sale</button>
+        <button type="submit" disabled={busy || !canWrite || !lines.length || !salePreview}>Finish sale</button>
       </form>
     </section>}
 
@@ -191,13 +232,13 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
 
     <section>
       <h2>Return or refund</h2>
-      <form onSubmit={(event) => { event.preventDefault(); if (!openSession || !returnSale || !returnLine) return; void run(async () => {
+      <form onSubmit={(event) => { event.preventDefault(); if (!openSession || !returnSale || !returnLine || !refundPreview) return; void run(async () => {
         await request(`/api/v1/pos/sales/${encodeURIComponent(returnSale.id)}/refunds`, json('POST', {
           session_id: openSession.id,
           lines: [{ sale_line_id: returnLine, quantity: returnQty, disposition: returnDisposition, amount: returnAmount }],
           tender: returnTender === 'card'
-            ? { type: 'card', amount: returnAmount, card_reference: returnCardRef }
-            : { type: 'cash', amount: returnAmount },
+            ? { type: 'card', amount: refundPreview.total, card_reference: returnCardRef }
+            : { type: 'cash', amount: refundPreview.total },
         }));
         setReturnAmount(''); setReturnQty('1'); setReturnCardRef('');
       }, 'Refund recorded.'); }}>
@@ -205,17 +246,19 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
         <label>Line<select value={returnLine} onChange={(e) => setReturnLine(e.target.value)} required><option value="" disabled>Choose a line</option>{(returnSale?.lines ?? []).map(l => <option key={l.id} value={l.id}>{l.quantity} x {l.description} ({l.line_total})</option>)}</select></label>
         <label>Quantity<input inputMode="decimal" value={returnQty} onChange={(e) => setReturnQty(e.target.value)} required /></label>
         <label>Disposition<select value={returnDisposition} onChange={(e) => setReturnDisposition(e.target.value as 'restock' | 'defective')}><option value="restock">Restock</option><option value="defective">Defective</option></select></label>
-        <label>Refund amount<input inputMode="decimal" value={returnAmount} onChange={(e) => setReturnAmount(e.target.value)} required /></label>
+        <label>Refund amount before tax<input inputMode="decimal" value={returnAmount} onChange={(e) => setReturnAmount(e.target.value)} required /></label>
+        {refundPreviewError && <p className="error" role="alert">{refundPreviewError}</p>}
+        <p>Refund tax {refundPreview ? refundPreview.tax_amount : '-'}. Refund total {refundPreview ? refundPreview.total : '-'}.</p>
         <label>Refund tender<select value={returnTender} onChange={(e) => setReturnTender(e.target.value as 'cash' | 'card')}><option value="cash">Cash</option><option value="card">Card</option></select></label>
         {returnTender === 'card' && <label>Card reference<input value={returnCardRef} onChange={(e) => setReturnCardRef(e.target.value)} required /></label>}
-        <button type="submit" disabled={busy || !canWrite || !openSession || !returnLine || (returnTender === 'card' && !returnCardRef)}>Refund {returnTender}</button>
+        <button type="submit" disabled={busy || !canWrite || !openSession || !returnLine || !refundPreview || (returnTender === 'card' && !returnCardRef)}>Refund {returnTender}</button>
       </form>
     </section>
 
     <section>
       <h2>Recent sales</h2>
-      <table><thead><tr><th>No.</th><th>Total</th><th>Change</th><th>Lines</th></tr></thead><tbody>
-        {sales.map(sale => <tr key={sale.id}><td>{sale.number}</td><td>{sale.total}</td><td>{sale.change_due}</td><td>{sale.lines.map(l => `${l.quantity} x ${l.description}`).join(', ')}</td></tr>)}
+      <table><thead><tr><th>No.</th><th>Subtotal</th><th>Tax</th><th>Total</th><th>Change</th><th>Lines</th></tr></thead><tbody>
+        {sales.map(sale => <tr key={sale.id}><td>{sale.number}</td><td>{sale.subtotal}</td><td>{sale.tax_amount}</td><td>{sale.total}</td><td>{sale.change_due}</td><td>{sale.lines.map(l => `${l.quantity} x ${l.description}`).join(', ')}</td></tr>)}
       </tbody></table>
       <p>{sessions.length} session(s) at this location.</p>
     </section>

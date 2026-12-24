@@ -184,6 +184,30 @@ describe('POS store credit, cash drawer kick, and receipts', () => {
     expect((await techInject({ method: 'GET', url: `/api/v1/pos/sales/${sale2.json().id}/receipt` })).statusCode).toBe(200);
     expect((await otherManagerInject({ method: 'GET', url: `/api/v1/pos/sales/${sale2.json().id}/receipt` })).statusCode).toBe(403);
 
+    // Refund receipt: store credit code and tender from stored rows, branding, RBAC, and list.
+    const refundReceiptRes = await inject({ method: 'GET', url: `/api/v1/pos/refunds/${refund.json().id}/receipt` });
+    expect(refundReceiptRes.statusCode).toBe(200);
+    const refundReceipt = refundReceiptRes.json() as { refund_id: string; sale_number: string; subtotal: string; tax_amount: string; total: string; text: string; payments: { tender_type: string; amount: string; store_credit_code: string | null }[] };
+    expect(refundReceipt).toMatchObject({
+      refund_id: refund.json().id, sale_number: String(sale1.json().number), subtotal: '25.00', tax_amount: '0.00', total: '25.00',
+    });
+    expect(refundReceipt.text).toContain('Credit belt');
+    expect(refundReceipt.text).toContain('Refund for Sale #');
+    expect(refundReceipt.text).toContain('Refund store credit');
+    expect(refundReceipt.text).toContain(code);
+    expect(refundReceipt.text).toContain('Thanks for shopping');
+    expect(refundReceipt.text).toContain('No refunds after 30 days');
+    expect(refundReceipt.payments).toEqual([expect.objectContaining({ tender_type: 'store_credit', amount: '25.00', store_credit_code: code })]);
+    expect((await techInject({ method: 'GET', url: `/api/v1/pos/refunds/${refund.json().id}/receipt` })).statusCode).toBe(200);
+    expect((await otherManagerInject({ method: 'GET', url: `/api/v1/pos/refunds/${refund.json().id}/receipt` })).statusCode).toBe(403);
+    const refundList = await inject({ method: 'GET', url: `/api/v1/pos/refunds?location_id=${location}` });
+    expect(refundList.statusCode).toBe(200);
+    expect(refundList.json()).toEqual([expect.objectContaining({
+      id: refund.json().id, sale_number: String(sale1.json().number), total: '25.00', tax_amount: '0.00', tender_type: 'store_credit', store_credit_code: code,
+    })]);
+    expect(refundList.json()[0].lines).toEqual([expect.objectContaining({ description: 'Credit belt', quantity: '1', amount: '25.00', disposition: 'restock' })]);
+    expect((await otherManagerInject({ method: 'GET', url: `/api/v1/pos/refunds?location_id=${location}` })).statusCode).toBe(403);
+
     // Z-report includes store credit tenders and drawer kicks.
     const z = await inject({ method: 'GET', url: `/api/v1/pos/sessions/${sessionId}/z-report` });
     expect(z.statusCode).toBe(200);

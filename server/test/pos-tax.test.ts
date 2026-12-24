@@ -150,6 +150,19 @@ describe('POS sales tax and refund tax integration', () => {
     const refund1 = await inject({ method: 'POST', url: `/api/v1/pos/sales/${sale1.json().id}/refunds`, payload: { ...refundBody, tender: { type: 'cash', amount: '23.00' } } });
     expect(refund1.statusCode).toBe(201);
     expect(refund1.json()).toMatchObject({ tax_amount: '3.00', total: '23.00' });
+    // Refund receipt includes the refund tax lines and subtotal before tax.
+    const refundReceiptRes = await inject({ method: 'GET', url: `/api/v1/pos/refunds/${refund1.json().id}/receipt` });
+    expect(refundReceiptRes.statusCode).toBe(200);
+    const refundReceipt = refundReceiptRes.json();
+    expect(refundReceipt).toMatchObject({ refund_id: refund1.json().id, subtotal: '20.00', tax_amount: '3.00', total: '23.00' });
+    expect(refundReceipt.tax_lines).toEqual(expect.arrayContaining([
+      expect.objectContaining({ jurisdiction_level: 'state', jurisdiction_name: 'CA', tax_amount: '2.00' }),
+      expect.objectContaining({ jurisdiction_level: 'county', jurisdiction_name: 'Test County', tax_amount: '1.00' }),
+    ]));
+    expect(refundReceipt.text).toContain('Refund total');
+    expect(refundReceipt.text).toContain('23.00');
+    expect(refundReceipt.text).toContain('Test County');
+    expect((await techInject({ method: 'GET', url: `/api/v1/pos/refunds/${refund1.json().id}/receipt` })).statusCode).toBe(200);
     // Second refund for the remaining belt also has tax 3.00 and total 23.00 (no over-refund).
     const refund2 = await inject({ method: 'POST', url: `/api/v1/pos/sales/${sale1.json().id}/refunds`, payload: { ...refundBody, tender: { type: 'cash', amount: '23.00' } } });
     expect(refund2.statusCode).toBe(201);

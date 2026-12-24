@@ -164,6 +164,35 @@ describe('POS receipt printer integration', () => {
       const sale = await counterInject({ method: 'POST', url: '/api/v1/pos/sales', payload: { session_id: sessionId, lines: [{ product_id: beltId, quantity: '1', unit_price: '25.00' }], tenders: [{ type: 'cash', amount: '25.00' }] } });
       expect(sale.statusCode).toBe(201);
       const saleId: string = sale.json().id;
+      const saleLineId: string = sale.json().lines[0].id;
+
+      // Refund one unit so the refund receipt and printer paths can be checked.
+      const refund = await counterInject({ method: 'POST', url: `/api/v1/pos/sales/${saleId}/refunds`, payload: {
+        session_id: sessionId, lines: [{ sale_line_id: saleLineId, quantity: '1', disposition: 'restock', amount: '25.00' }], tender: { type: 'cash', amount: '25.00' },
+      } });
+      expect(refund.statusCode).toBe(201);
+      const refundId: string = refund.json().id;
+      expect((await server.inject({ method: 'GET', url: `/api/v1/pos/refunds/${refundId}/receipt`, headers: { origin: 'http://localhost:80' } })).statusCode).toBe(401);
+      expect((await counterInject({ method: 'GET', url: '/api/v1/pos/refunds/00000000-0000-4000-8000-000000000000/receipt' })).statusCode).toBe(404);
+      const refundReceiptRes = await techInject({ method: 'GET', url: `/api/v1/pos/refunds/${refundId}/receipt` });
+      expect(refundReceiptRes.statusCode).toBe(200);
+      const refundReceipt = refundReceiptRes.json();
+      expect(refundReceipt).toMatchObject({
+        refund_id: refundId, sale_id: saleId, sale_number: sale.json().number, subtotal: '25.00', tax_amount: '0.00', total: '25.00',
+      });
+      expect(refundReceipt.lines).toEqual([expect.objectContaining({ description: 'Print belt', quantity: '1', amount: '25.00', tax_amount: '0.00', disposition: 'restock' })]);
+      expect(refundReceipt.payments).toEqual([expect.objectContaining({ tender_type: 'cash', amount: '25.00' })]);
+      expect(refundReceipt.text).toContain('Print belt');
+      expect(refundReceipt.text).toContain('Refund for Sale #');
+      expect(refundReceipt.text).toContain('Refund total');
+      expect(refundReceipt.text).toContain('Refund cash');
+      expect(refundReceipt.text).toContain('25.00');
+      const refundList = await techInject({ method: 'GET', url: `/api/v1/pos/refunds?location_id=${location}` });
+      expect(refundList.statusCode).toBe(200);
+      expect(refundList.json()).toEqual([expect.objectContaining({
+        id: refundId, sale_id: saleId, sale_number: sale.json().number, total: '25.00', tax_amount: '0.00', tender_type: 'cash', store_credit_code: null,
+      })]);
+      expect(refundList.json()[0].lines).toHaveLength(1);
 
       // Drawer kick sends exactly the pulse bytes when the printer is configured.
       const beforeKick = fake.buffers.length;
@@ -189,6 +218,23 @@ describe('POS receipt printer integration', () => {
       const printedAudit = (await sql<{ n: number }>`SELECT count(*)::int AS n FROM audit_logs WHERE action='pos.receipt.print' AND after->>'sent'='true'`.execute(database)).rows[0]?.n;
       expect(printedAudit).toBe(1);
 
+      // Refund receipt print sends init, refund text, and cut; tech without pos.write is denied.
+      const beforeRefundPrint = fake.buffers.length;
+      const printedRefund = await counterInject({ method: 'POST', url: `/api/v1/pos/refunds/${refundId}/print` });
+      expect(printedRefund.statusCode).toBe(200);
+      expect(printedRefund.json()).toMatchObject({ printed: true, refund_id: refundId, sale_id: saleId, number: sale.json().number });
+      const refundBytes = await waitForNewBuffer(fake, beforeRefundPrint);
+      expect([...refundBytes.subarray(0, 2)]).toEqual([0x1b, 0x40]);
+      const refundText = refundBytes.toString('latin1');
+      expect(refundText).toContain('Print belt');
+      expect(refundText).toContain('Refund for Sale #');
+      expect(refundText).toContain('Refund total');
+      expect(refundText).toContain('25.00');
+      expect(refundBytes.subarray(refundBytes.length - CUT.length).equals(CUT)).toBe(true);
+      expect((await techInject({ method: 'POST', url: `/api/v1/pos/refunds/${refundId}/print` })).statusCode).toBe(403);
+      const refundPrintedAudit = (await sql<{ n: number }>`SELECT count(*)::int AS n FROM audit_logs WHERE action='pos.refund_receipt.print' AND after->>'sent'='true'`.execute(database)).rows[0]?.n;
+      expect(refundPrintedAudit).toBe(1);
+
       // Disabled printer: drawer kick is logged but not sent; receipt print is rejected.
       expect((await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: '127.0.0.1', port: fake.port, is_enabled: false } })).statusCode).toBe(200);
       const connectionsBefore = fake.connectionCount();
@@ -197,6 +243,7 @@ describe('POS receipt printer integration', () => {
       expect(disabledKick.json()).toMatchObject({ print_status: 'not_configured', print_error: null });
       expect(fake.connectionCount()).toBe(connectionsBefore);
       expect((await counterInject({ method: 'POST', url: `/api/v1/pos/sales/${saleId}/print` })).statusCode).toBe(409);
+      expect((await counterInject({ method: 'POST', url: `/api/v1/pos/refunds/${refundId}/print` })).statusCode).toBe(409);
 
       // Printer failure: point settings at a port with no listener.
       const closedServer = createServer();
@@ -207,6 +254,7 @@ describe('POS receipt printer integration', () => {
       expect((await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: '127.0.0.1', port: closedPort, is_enabled: true } })).statusCode).toBe(200);
       const failedPrint = await counterInject({ method: 'POST', url: `/api/v1/pos/sales/${saleId}/print` });
       expect(failedPrint.statusCode).toBe(502);
+      expect((await counterInject({ method: 'POST', url: `/api/v1/pos/refunds/${refundId}/print` })).statusCode).toBe(502);
       const failedKick = await counterInject({ method: 'POST', url: `/api/v1/pos/sessions/${sessionId}/drawer-kick`, payload: { reason: 'Offline printer' } });
       expect(failedKick.statusCode).toBe(201);
       expect(failedKick.json().print_status).toBe('failed');
@@ -214,10 +262,13 @@ describe('POS receipt printer integration', () => {
       expect(failedKick.json().print_error.length).toBeGreaterThan(0);
       const failedAudit = (await sql<{ n: number }>`SELECT count(*)::int AS n FROM audit_logs WHERE action='pos.receipt.print' AND after->>'sent'='false'`.execute(database)).rows[0]?.n;
       expect(failedAudit).toBe(1);
+      const failedRefundAudit = (await sql<{ n: number }>`SELECT count(*)::int AS n FROM audit_logs WHERE action='pos.refund_receipt.print' AND after->>'sent'='false'`.execute(database)).rows[0]?.n;
+      expect(failedRefundAudit).toBe(1);
 
       // Cleared host: not configured.
       expect((await managerInject({ method: 'PUT', url: '/api/v1/pos/printer', payload: { location_id: location, host: null, port: 9100, is_enabled: true } })).statusCode).toBe(200);
       expect((await counterInject({ method: 'POST', url: `/api/v1/pos/sales/${saleId}/print` })).statusCode).toBe(409);
+      expect((await counterInject({ method: 'POST', url: `/api/v1/pos/refunds/${refundId}/print` })).statusCode).toBe(409);
       const clearedKick = await counterInject({ method: 'POST', url: `/api/v1/pos/sessions/${sessionId}/drawer-kick`, payload: { reason: 'No printer' } });
       expect(clearedKick.statusCode).toBe(201);
       expect(clearedKick.json().print_status).toBe('not_configured');

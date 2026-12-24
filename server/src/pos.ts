@@ -638,3 +638,116 @@ export async function saleReceipt(db: DB, p: Principal, saleId: string): Promise
     text: text.join('\n'),
   };
 }
+
+const quantityLabel = (value: unknown): string => {
+  const raw = String(value);
+  return raw.includes('.') ? raw.replace(/0+$/, '').replace(/\.$/, '') : raw;
+};
+
+// Recent refunds at a location, with stored line details.
+export async function listRefunds(db: DB, p: Principal, location: string): Promise<Row[]> {
+  await access(db, p, 'pos.read', location);
+  const rows = (await sql<Row>`SELECT rf.id, rf.organization_id, rf.location_id, rf.session_id, rf.sale_id, s.number::text AS sale_number,
+      rf.total::text AS total, rf.tax_amount::text AS tax_amount, rf.created_by, rf.created_at,
+      (SELECT pm.tender_type FROM pos_payments pm WHERE pm.organization_id=rf.organization_id AND pm.refund_id=rf.id
+        ORDER BY pm.created_at, pm.id LIMIT 1) AS tender_type,
+      (SELECT sc.code FROM pos_payments pm JOIN store_credits sc ON sc.id=pm.store_credit_id
+        WHERE pm.organization_id=rf.organization_id AND pm.refund_id=rf.id AND pm.store_credit_id IS NOT NULL
+        ORDER BY pm.created_at, pm.id LIMIT 1) AS store_credit_code,
+      (SELECT COALESCE(json_agg(json_build_object('id', rl.id, 'sale_line_id', rl.sale_line_id, 'description', sl.description, 'sku', sl.sku,
+          'quantity', rl.quantity::text, 'amount', rl.amount::text, 'tax_amount', rl.tax_amount::text, 'disposition', rl.disposition) ORDER BY rl.created_at, rl.id), '[]'::json)
+        FROM pos_refund_lines rl JOIN pos_sale_lines sl ON sl.id=rl.sale_line_id
+        WHERE rl.organization_id=rf.organization_id AND rl.refund_id=rf.id) AS lines
+    FROM pos_refunds rf JOIN pos_sales s ON s.id=rf.sale_id
+    WHERE rf.organization_id=${p.orgId} AND rf.location_id=${location}
+    ORDER BY rf.created_at DESC, rf.id DESC LIMIT 100`.execute(db)).rows;
+  return rows.map((row): Row => ({
+    ...row,
+    lines: Array.isArray(row.lines) ? (row.lines as Row[]).map((line): Row => ({ ...line, quantity: quantityLabel(line.quantity) })) : [],
+  }));
+}
+
+// Printable refund receipt built from stored refund rows and effective branding only.
+export async function refundReceipt(db: DB, p: Principal, refundId: string): Promise<Row> {
+  const located = (await sql<{ id: string; location_id: string }>`SELECT id, location_id FROM pos_refunds
+    WHERE organization_id=${p.orgId} AND id=${refundId}`.execute(db)).rows[0];
+  if (!located) throw new PlatformError('Refund not found', 404);
+  await access(db, p, 'pos.read', located.location_id);
+  const refund = (await sql<Row>`SELECT rf.id, rf.sale_id, rf.total::text AS total, rf.tax_amount::text AS tax_amount, rf.created_at,
+      to_char(rf.created_at, 'YYYY-MM-DD HH24:MI') AS created_label, s.number::text AS sale_number,
+      l.name AS location_name, l.address_line1, l.address_line2, l.city, l.region, l.postal_code, l.phone,
+      r.code AS register_code, r.name AS register_name, u.display_name AS cashier_name
+    FROM pos_refunds rf JOIN pos_sales s ON s.id=rf.sale_id JOIN locations l ON l.id=rf.location_id
+    JOIN pos_sessions ps ON ps.id=rf.session_id JOIN pos_registers r ON r.id=ps.register_id
+    LEFT JOIN users u ON u.id=rf.created_by
+    WHERE rf.organization_id=${p.orgId} AND rf.id=${refundId}`.execute(db)).rows[0];
+  if (!refund) throw new PlatformError('Refund not found', 404);
+  const lines = (await sql<Row>`SELECT rl.id, rl.sale_line_id, sl.description, sl.sku, rl.quantity::text AS quantity,
+      rl.amount::text AS amount, rl.tax_amount::text AS tax_amount, rl.disposition
+    FROM pos_refund_lines rl JOIN pos_sale_lines sl ON sl.id=rl.sale_line_id
+    WHERE rl.organization_id=${p.orgId} AND rl.refund_id=${refundId} ORDER BY rl.created_at, rl.id`.execute(db)).rows
+    .map((row): Row => ({ ...row, quantity: quantityLabel(row.quantity) }));
+  const taxLines = (await sql<Row>`SELECT jurisdiction_level, jurisdiction_name, rate::text AS rate, taxable_amount::text AS taxable_amount, tax_amount::text AS tax_amount
+    FROM pos_refund_tax_lines WHERE organization_id=${p.orgId} AND refund_id=${refundId}
+    ORDER BY CASE jurisdiction_level WHEN 'state' THEN 1 WHEN 'county' THEN 2 ELSE 3 END, jurisdiction_name, id`.execute(db)).rows;
+  const payments = (await sql<Row>`SELECT pm.tender_type, pm.amount::text AS amount, pm.card_reference, sc.code AS store_credit_code
+    FROM pos_payments pm LEFT JOIN store_credits sc ON sc.id=pm.store_credit_id
+    WHERE pm.organization_id=${p.orgId} AND pm.refund_id=${refundId} ORDER BY pm.created_at, pm.id`.execute(db)).rows;
+  const branding = await getBranding(db, located.location_id);
+  const brandName = typeof branding.brand_name === 'string' ? branding.brand_name : 'ShopBear';
+  const header = typeof branding.receipt_header === 'string' ? branding.receipt_header : null;
+  const footer = typeof branding.receipt_footer === 'string' ? branding.receipt_footer : null;
+  const subtotal = fromCents(cents(String(refund.total)) - cents(String(refund.tax_amount)));
+  const rule = '-'.repeat(RECEIPT_WIDTH);
+  const text: string[] = [receiptCentre(brandName)];
+  if (header) text.push(receiptCentre(header));
+  text.push(rule, receiptCentre(String(refund.location_name)));
+  for (const key of ['address_line1', 'address_line2'] as const) if (typeof refund[key] === 'string' && refund[key]) text.push(receiptCentre(String(refund[key])));
+  const cityLine = [refund.city, refund.region, refund.postal_code].filter(value => typeof value === 'string' && value).join(', ');
+  if (cityLine) text.push(receiptCentre(cityLine));
+  if (typeof refund.phone === 'string' && refund.phone) text.push(receiptCentre(refund.phone));
+  text.push(rule, receiptRow(`Refund for Sale #${String(refund.sale_number)}`, String(refund.created_label)),
+    `Register: ${String(refund.register_code)} ${String(refund.register_name)}`);
+  if (typeof refund.cashier_name === 'string' && refund.cashier_name) text.push(`Cashier: ${refund.cashier_name}`);
+  text.push(rule);
+  for (const line of lines) {
+    text.push(String(line.description).slice(0, RECEIPT_WIDTH));
+    text.push(receiptRow(`  Qty ${String(line.quantity)}`, String(line.amount)));
+  }
+  text.push(rule, receiptRow('Subtotal', subtotal), receiptRow('Tax', String(refund.tax_amount)), receiptRow('Refund total', String(refund.total)));
+  for (const payment of payments) {
+    const label = payment.tender_type === 'store_credit' ? 'Store credit' : payment.tender_type === 'card' ? 'Card' : 'Cash';
+    const detail = payment.card_reference ? ` (${String(payment.card_reference)})` : payment.store_credit_code ? ` ${String(payment.store_credit_code)}` : '';
+    text.push(receiptRow(`Refund ${label.toLowerCase()}${detail}`, String(payment.amount)));
+  }
+  if (taxLines.length > 0) {
+    text.push(rule);
+    for (const item of taxLines) text.push(receiptRow(`  ${String(item.jurisdiction_name)} (${String(item.rate)})`, String(item.tax_amount)));
+  }
+  text.push(rule);
+  if (footer) text.push(receiptCentre(footer));
+  return {
+    refund_id: located.id, sale_id: refund.sale_id, sale_number: refund.sale_number, created_at: refund.created_at,
+    location: {
+      name: refund.location_name, address_line1: refund.address_line1 ?? null, address_line2: refund.address_line2 ?? null,
+      city: refund.city ?? null, region: refund.region ?? null, postal_code: refund.postal_code ?? null, phone: refund.phone ?? null,
+    },
+    register: { code: refund.register_code, name: refund.register_name },
+    cashier_name: refund.cashier_name ?? null, lines, tax_lines: taxLines,
+    subtotal, tax_amount: refund.tax_amount, total: refund.total, payments,
+    branding: { brand_name: brandName, receipt_header: header, receipt_footer: footer },
+    text: text.join('\n'),
+  };
+}
+
+export async function printRefundReceipt(db: Kysely<unknown>, p: Principal, refundId: string): Promise<Row> {
+  const located = (await sql<{ id: string; location_id: string }>`SELECT id, location_id FROM pos_refunds
+    WHERE organization_id=${p.orgId} AND id=${refundId}`.execute(db)).rows[0];
+  if (!located) throw new PlatformError('Refund not found', 404);
+  await access(db, p, 'pos.write', located.location_id);
+  const row = await loadPrinterRow(db, p.orgId, located.location_id);
+  if (!printerConfigured(row)) throw new PlatformError('Receipt printer is not configured', 409);
+  const receipt = await refundReceipt(db, p, refundId);
+  await sendToPrinter(db, p, 'pos.refund_receipt.print', 'pos_refund', refundId, located.location_id, row, receiptEscpos(String(receipt.text)));
+  return { printed: true, refund_id: refundId, sale_id: receipt.sale_id, number: receipt.sale_number };
+}

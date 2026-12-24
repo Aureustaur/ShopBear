@@ -7,6 +7,7 @@ import {
   createRegisterInput, openSessionInput, closeSessionInput, createSaleInput, salePreviewInput, createRefundInput, refundPreviewInput, drawerKickInput,
   listRegisters, createRegister, listSessions, openRegisterSession, closeRegisterSession, listSales, createSale, previewSale, createRefund, previewRefund, zReport,
   listStoreCredits, drawerKick, saleReceipt, getPrinterSettings, setPrinterSettings, testPrinter, printReceipt, printerSettingsInput,
+  listRefunds, refundReceipt, printRefundReceipt,
 } from './pos.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -67,6 +68,15 @@ const printerSettingsResponse = obj({
 }, ['location_id', 'host', 'port', 'is_enabled', 'configured', 'updated_at'], true);
 const printerTestResponse = obj({ sent: { type: 'boolean' } }, ['sent'], true);
 const printReceiptResponse = obj({ printed: { type: 'boolean' }, sale_id: id, number: str }, ['printed', 'sale_id', 'number'], true);
+const refundPrintResponse = obj({ printed: { type: 'boolean' }, refund_id: id, sale_id: id, number: str }, ['printed', 'refund_id', 'sale_id', 'number'], true);
+const refundLineItemResponse = obj({
+  id, sale_line_id: id, description: str, sku: str, quantity: numericString, amount: numericString, tax_amount: numericString,
+  disposition: { type: 'string', enum: ['restock', 'defective'] },
+}, ['id', 'sale_line_id', 'description', 'sku', 'quantity', 'amount', 'tax_amount', 'disposition'], true);
+const refundListResponse = obj({
+  id, organization_id: id, location_id: id, session_id: id, sale_id: id, sale_number: str, total: numericString, tax_amount: numericString,
+  tender_type: nullableString, store_credit_code: nullableString, created_by: nullableId, created_at: timestamp, lines: arrayOf(refundLineItemResponse),
+}, ['id', 'organization_id', 'location_id', 'session_id', 'sale_id', 'sale_number', 'total', 'tax_amount', 'tender_type', 'store_credit_code', 'created_by', 'created_at', 'lines'], true);
 const printerBody = obj({ location_id: id, host: { type: ['string', 'null'], maxLength: 255 }, port: { type: 'integer', minimum: 1, maximum: 65535 }, is_enabled: { type: 'boolean' } },
   ['location_id', 'host', 'port', 'is_enabled']);
 const receiptPaymentResponse = obj({
@@ -87,6 +97,16 @@ const receiptResponse = obj({
   branding: obj({ brand_name: nullableString, receipt_header: nullableString, receipt_footer: nullableString }, ['brand_name', 'receipt_header', 'receipt_footer'], true),
   text: { type: 'string', description: 'Plain-text 40-column receipt' },
 }, ['sale_id', 'number', 'created_at', 'location', 'register', 'cashier_name', 'lines', 'tax_lines', 'subtotal', 'tax_amount', 'total', 'change_due', 'payments', 'branding', 'text'], true);
+const refundReceiptResponse = obj({
+  refund_id: id, sale_id: id, sale_number: str, created_at: timestamp,
+  location: obj({ name: str, address_line1: nullableString, address_line2: nullableString, city: nullableString, region: nullableString, postal_code: nullableString, phone: nullableString },
+    ['name', 'address_line1', 'address_line2', 'city', 'region', 'postal_code', 'phone'], true),
+  register: obj({ code: str, name: str }, ['code', 'name'], true), cashier_name: nullableString,
+  lines: arrayOf(refundLineItemResponse), tax_lines: arrayOf(receiptTaxLineResponse),
+  subtotal: numericString, tax_amount: numericString, total: numericString, payments: arrayOf(receiptPaymentResponse),
+  branding: obj({ brand_name: nullableString, receipt_header: nullableString, receipt_footer: nullableString }, ['brand_name', 'receipt_header', 'receipt_footer'], true),
+  text: { type: 'string', description: 'Plain-text 40-column refund receipt' },
+}, ['refund_id', 'sale_id', 'sale_number', 'created_at', 'location', 'register', 'cashier_name', 'lines', 'tax_lines', 'subtotal', 'tax_amount', 'total', 'payments', 'branding', 'text'], true);
 const salePreviewResponse = obj({
   subtotal: numericString, tax_amount: numericString, total: numericString,
   lines: arrayOf(obj({ index: { type: 'integer' }, product_id: id, quantity: numericString, unit_price: numericString, line_total: numericString,
@@ -172,6 +192,15 @@ export async function registerPosRoutes(app: FastifyInstance, db: Kysely<unknown
   });
   app.get('/api/v1/pos/sales/:id/receipt', { schema: { summary: 'Printable receipt for one sale built from stored rows and branding', params, response: result(receiptResponse) } }, async request => {
     return saleReceipt(db, actorOf(request), parsedId(request));
+  });
+  app.get('/api/v1/pos/refunds', { schema: { summary: 'List recent refunds at a location with stored line details', querystring: locationQuery, response: result(arrayOf(refundListResponse)) } }, async request => {
+    return listRefunds(db, actorOf(request), locationInput.parse(request.query).location_id);
+  });
+  app.get('/api/v1/pos/refunds/:id/receipt', { schema: { summary: 'Printable refund receipt built from stored refund rows and branding', params, response: result(refundReceiptResponse) } }, async request => {
+    return refundReceipt(db, actorOf(request), parsedId(request));
+  });
+  app.post('/api/v1/pos/refunds/:id/print', { schema: { summary: 'Send the receipt for one refund to the configured receipt printer', params, response: result(refundPrintResponse) } }, async request => {
+    return printRefundReceipt(db, actorOf(request), parsedId(request));
   });
   app.get('/api/v1/pos/printer', { schema: { summary: 'Get receipt printer settings for a location', querystring: locationQuery, response: result(printerSettingsResponse) } }, async request => {
     return getPrinterSettings(db, actorOf(request), locationInput.parse(request.query).location_id);

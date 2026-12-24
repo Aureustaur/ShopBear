@@ -14,6 +14,11 @@ type SaleLine = {
 type Sale = { id: string; number: string; subtotal: string; tax_amount: string; total: string; change_due: string; created_at: string; lines: SaleLine[] };
 type StoreCredit = { id: string; code: string; original_amount: string; balance: string; is_active: boolean; created_at: string };
 type Receipt = { sale_id: string; number: string; text: string };
+type RefundReceipt = { refund_id: string; sale_id: string; sale_number: string; text: string };
+type RefundSummary = {
+  id: string; sale_id: string; sale_number: string; total: string; tax_amount: string; tender_type: string | null;
+  store_credit_code: string | null; created_at: string;
+};
 type PrinterSettings = { location_id: string; host: string | null; port: number; is_enabled: boolean; configured: boolean };
 type Draft = { product_id: string; description: string; quantity: string; unit_price: string };
 type SalePreview = {
@@ -47,6 +52,8 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
   const [storeCreditAmount, setStoreCreditAmount] = useState('');
   const [drawerReason, setDrawerReason] = useState('');
   const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const [refundReceipt, setRefundReceipt] = useState<RefundReceipt | null>(null);
+  const [refunds, setRefunds] = useState<RefundSummary[]>([]);
   const [printer, setPrinter] = useState<PrinterSettings>({ location_id: '', host: null, port: 9100, is_enabled: true, configured: false });
   const [printerHost, setPrinterHost] = useState('');
   const [printerPort, setPrinterPort] = useState('9100');
@@ -83,19 +90,21 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
 
   async function reload(signal?: AbortSignal) {
     if (!locationId) return;
-    const [r, s, sa, p, sc, pr] = await Promise.all([
+    const [r, s, sa, p, sc, pr, rf] = await Promise.all([
       request<Register[]>(`/api/v1/pos/registers?${location}`, { signal }),
       request<Session[]>(`/api/v1/pos/sessions?${location}`, { signal }),
       request<Sale[]>(`/api/v1/pos/sales?${location}`, { signal }),
       request<Product[]>(`/api/v1/inventory/products`, { signal }),
       request<StoreCredit[]>(`/api/v1/pos/store-credits?${location}`, { signal }).catch(() => []),
       request<PrinterSettings>(`/api/v1/pos/printer?${location}`, { signal }).catch(() => ({ location_id: locationId, host: null, port: 9100, is_enabled: true, configured: false })),
+      request<RefundSummary[]>(`/api/v1/pos/refunds?${location}`, { signal }).catch(() => []),
     ]);
     setRegisters(r);
     setSessions(s);
     setSales(sa);
     setStoreCredits(sc);
     setPrinter(pr);
+    setRefunds(rf);
     setPrinterHost(pr.host ?? '');
     setPrinterPort(String(pr.port));
     setPrinterEnabled(pr.is_enabled);
@@ -295,7 +304,7 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
       <form onSubmit={(event) => { event.preventDefault(); if (!openSession || !returnSale || !returnLine || !refundPreview) return;
         let issuedCode: string | null = null;
         void run(async () => {
-        const refund = await request<{ store_credit_code?: string | null }>(`/api/v1/pos/sales/${encodeURIComponent(returnSale.id)}/refunds`, json('POST', {
+        const refund = await request<{ id: string; store_credit_code?: string | null }>(`/api/v1/pos/sales/${encodeURIComponent(returnSale.id)}/refunds`, json('POST', {
           session_id: openSession.id,
           lines: [{ sale_line_id: returnLine, quantity: returnQty, disposition: returnDisposition, amount: returnAmount }],
           tender: returnTender === 'card'
@@ -305,6 +314,8 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
               : { type: 'cash', amount: refundPreview.total },
         }));
         issuedCode = refund.store_credit_code ?? null;
+        setReceipt(null);
+        setRefundReceipt(await request<RefundReceipt>(`/api/v1/pos/refunds/${encodeURIComponent(refund.id)}/receipt`));
         setReturnAmount(''); setReturnQty('1'); setReturnCardRef('');
       }, () => issuedCode ? `Refund recorded. Store credit ${issuedCode} issued.` : 'Refund recorded.'); }}>
         <label>Sale<select value={returnSale?.id ?? ''} onChange={(e) => { setReturnSaleId(e.target.value); setReturnLine(''); }} required><option value="" disabled>Choose a sale</option>{sales.map(s => <option key={s.id} value={s.id}>No. {s.number} ({s.total})</option>)}</select></label>
@@ -332,11 +343,28 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
       <table><thead><tr><th>No.</th><th>Subtotal</th><th>Tax</th><th>Total</th><th>Change</th><th>Lines</th><th /></tr></thead><tbody>
         {sales.map(sale => <tr key={sale.id}><td>{sale.number}</td><td>{sale.subtotal}</td><td>{sale.tax_amount}</td><td>{sale.total}</td><td>{sale.change_due}</td><td>{sale.lines.map(l => `${l.quantity} x ${l.description}`).join(', ')}</td>
           <td><button type="button" className="secondary" disabled={busy} onClick={() => void run(async () => {
+            setRefundReceipt(null);
             setReceipt(await request<Receipt>(`/api/v1/pos/sales/${encodeURIComponent(sale.id)}/receipt`));
           }, 'Receipt loaded.')}>Receipt</button></td>
         </tr>)}
       </tbody></table>
       <p>{sessions.length} session(s) at this location.</p>
+    </section>
+
+    <section>
+      <h2>Recent refunds</h2>
+      {refunds.length === 0 ? <p>No refunds at this location.</p> :
+        <table><thead><tr><th>Sale no.</th><th>Total</th><th>Tax</th><th>Tender</th><th>Created</th><th /></tr></thead><tbody>
+          {refunds.map(refund => <tr key={refund.id}>
+            <td>{refund.sale_number}</td><td>{refund.total}</td><td>{refund.tax_amount}</td>
+            <td>{refund.tender_type === 'store_credit' ? `Store credit ${refund.store_credit_code ?? ''}` : refund.tender_type ?? '-'}</td>
+            <td>{new Date(refund.created_at).toLocaleString()}</td>
+            <td><button type="button" className="secondary" disabled={busy} onClick={() => void run(async () => {
+              setReceipt(null);
+              setRefundReceipt(await request<RefundReceipt>(`/api/v1/pos/refunds/${encodeURIComponent(refund.id)}/receipt`));
+            }, 'Refund receipt loaded.')}>Refund receipt</button></td>
+          </tr>)}
+        </tbody></table>}
     </section>
 
     {receipt && <section aria-label="Receipt" className="receipt-print-area">
@@ -347,6 +375,17 @@ export function Pos({ locationId, canWrite, canRegisters, request, onBusyChange 
         <button type="button" className="secondary" disabled={busy} onClick={() => void run(async () => {
           await request(`/api/v1/pos/sales/${encodeURIComponent(receipt.sale_id)}/print`, json('POST'));
         }, 'Receipt sent to printer.')}>Print to receipt printer</button>
+      </div>
+    </section>}
+
+    {refundReceipt && <section aria-label="Refund receipt" className="receipt-print-area">
+      <h2>Refund receipt for sale #{refundReceipt.sale_number}</h2>
+      <pre className="receipt-text">{refundReceipt.text}</pre>
+      <div className="row-actions no-print">
+        <button type="button" onClick={() => window.print()}>Print refund receipt</button>
+        <button type="button" className="secondary" disabled={busy} onClick={() => void run(async () => {
+          await request(`/api/v1/pos/refunds/${encodeURIComponent(refundReceipt.refund_id)}/print`, json('POST'));
+        }, 'Refund receipt sent to printer.')}>Print to receipt printer</button>
       </div>
     </section>}
   </main>;

@@ -107,6 +107,9 @@ describe('commerce webhook and fulfillment queue', () => {
       event_id: eventId, location_id: location, external_id: externalId, customer_name: 'Web Buyer', currency: 'USD',
       lines: [{ product_id: productId, quantity: '2', unit_price: '25.00' }], ...overrides,
     });
+    const reservationsFor = async (orderId: string) => (await sql<{ id: string; bin_id: string | null; quantity: string; status: string; inventory_unit_id: string | null }>`
+      SELECT id, bin_id, quantity::text AS quantity, status, inventory_unit_id FROM stock_reservations
+      WHERE reference_type='online_order' AND reference_id=${orderId} ORDER BY created_at, id`.execute(database)).rows;
 
     // Missing or bad signature is rejected.
     expect((await sendWebhook(orderPayload('evt-0', 'ext-0'), { signature: null })).statusCode).toBe(401);
@@ -126,6 +129,14 @@ describe('commerce webhook and fulfillment queue', () => {
     expect(created.json().status).toBe('new');
     expect(created.json().lines).toHaveLength(1);
     expect(created.json().duplicate).toBe(false);
+    // Intake reserves the order quantity in the bin and leaves the rest available.
+    const intakeReservations = await reservationsFor(orderId);
+    expect(intakeReservations).toMatchObject([{ bin_id: binId, quantity: '2.000', status: 'active' }]);
+    const stockAfterIntake = await counterInject({ method: 'GET', url: `/api/v1/inventory/stock?location_id=${location}&product_id=${productId}` });
+    expect(stockAfterIntake.statusCode).toBe(200);
+    expect(stockAfterIntake.json()[0].quantity_on_hand).toBe('6.000');
+    expect(Number(stockAfterIntake.json()[0].reserved)).toBe(2);
+    expect(Number(stockAfterIntake.json()[0].available)).toBe(4);
 
     // Repeat event returns the same order with 200 and does not create a new row.
     const repeatEvent = await sendWebhook(orderPayload('evt-1', 'ext-1'));
@@ -137,6 +148,8 @@ describe('commerce webhook and fulfillment queue', () => {
     expect(repeatExternal.json().id).toBe(orderId);
     const count = (await sql<{ n: number }>`SELECT count(*)::int AS n FROM online_orders`.execute(database)).rows[0]?.n;
     expect(count).toBe(1);
+    // Repeat events did not reserve stock a second time.
+    expect(await reservationsFor(orderId)).toHaveLength(1);
 
     // Unknown product is rejected and creates no order.
     expect((await sendWebhook(orderPayload('evt-3', 'ext-bad', { lines: [{ product_id: '00000000-0000-4000-8000-000000000000', quantity: '1', unit_price: '1.00' }] }))).statusCode).toBe(404);
@@ -212,5 +225,89 @@ describe('commerce webhook and fulfillment queue', () => {
       WHERE location_id=${location} AND product_id=${productId} AND bin_id=${binId}`.execute(database)).rows[0];
     expect(finalStock?.quantity_on_hand).toBe('4.000');
     expect(await shipMovements()).toBe(1);
+
+    // The cancelled order released its reservation, so all four units are available again.
+    const cancelledReservations = await reservationsFor(secondId);
+    expect(cancelledReservations).toMatchObject([{ status: 'released' }]);
+    const stockAfterCancel = await counterInject({ method: 'GET', url: `/api/v1/inventory/stock?location_id=${location}&product_id=${productId}` });
+    expect(stockAfterCancel.statusCode).toBe(200);
+    expect(Number(stockAfterCancel.json()[0].reserved)).toBe(0);
+    expect(Number(stockAfterCancel.json()[0].available)).toBe(4);
+
+    // An order that needs more stock than is available is rejected and leaves no order or reservation.
+    const tooMany = await sendWebhook(orderPayload('evt-5', 'ext-too-many', { lines: [{ product_id: productId, quantity: '5', unit_price: '25.00' }] }));
+    expect(tooMany.statusCode).toBe(409);
+    expect((await sql<{ n: number }>`SELECT count(*)::int AS n FROM online_orders WHERE external_id='ext-too-many'`.execute(database)).rows[0]?.n).toBe(0);
+    expect((await sql<{ n: number }>`SELECT count(*)::int AS n FROM stock_reservations WHERE status='active'`.execute(database)).rows[0]?.n).toBe(0);
+
+    // Service lines need no stock reservation and cancel cleanly.
+    const service = await inject({ method: 'POST', url: '/api/v1/inventory/products', payload: { sku: 'FUL-SVC', name: 'Online setup service', product_type: 'service', default_sale_price: '40.00' } });
+    expect(service.statusCode).toBe(201);
+    const serviceOrder = await sendWebhook({ event_id: 'evt-6', location_id: location, external_id: 'ext-svc', customer_name: 'Web Buyer', currency: 'USD', lines: [{ product_id: service.json().id, quantity: '1', unit_price: '40.00' }] });
+    expect(serviceOrder.statusCode).toBe(201);
+    expect(await reservationsFor(serviceOrder.json().id)).toHaveLength(0);
+    expect((await counterInject({ method: 'POST', url: `/api/v1/fulfillment/orders/${serviceOrder.json().id}/advance?location_id=${location}`, payload: { to: 'cancelled' } })).statusCode).toBe(200);
+
+    // A new bulk order holds two units at intake, blocks overselling, and shipping consumes the reservation.
+    const thirdOrder = await sendWebhook(orderPayload('evt-7', 'ext-3'));
+    expect(thirdOrder.statusCode).toBe(201);
+    const thirdId: string = thirdOrder.json().id;
+    expect(await reservationsFor(thirdId)).toMatchObject([{ bin_id: binId, quantity: '2.000', status: 'active' }]);
+    const stockHeld = await counterInject({ method: 'GET', url: `/api/v1/inventory/stock?location_id=${location}&product_id=${productId}` });
+    expect(stockHeld.json()[0].quantity_on_hand).toBe('4.000');
+    expect(Number(stockHeld.json()[0].reserved)).toBe(2);
+    expect(Number(stockHeld.json()[0].available)).toBe(2);
+    expect((await sendWebhook(orderPayload('evt-8', 'ext-held', { lines: [{ product_id: productId, quantity: '3', unit_price: '25.00' }] }))).statusCode).toBe(409);
+    const advanceThird = (to: string) => counterInject({ method: 'POST', url: `/api/v1/fulfillment/orders/${thirdId}/advance?location_id=${location}`, payload: { to } });
+    expect((await advanceThird('picking')).statusCode).toBe(200);
+    expect((await advanceThird('packed')).statusCode).toBe(200);
+    expect((await advanceThird('shipped')).statusCode).toBe(200);
+    expect(await reservationsFor(thirdId)).toMatchObject([{ status: 'consumed' }]);
+    const stockAfterThird = await counterInject({ method: 'GET', url: `/api/v1/inventory/stock?location_id=${location}&product_id=${productId}` });
+    expect(stockAfterThird.json()[0].quantity_on_hand).toBe('2.000');
+    expect(Number(stockAfterThird.json()[0].reserved)).toBe(0);
+    expect(Number(stockAfterThird.json()[0].available)).toBe(2);
+
+    // Serialized products reserve whole units oldest first; ship consumes the unit and cancel returns it.
+    const serialProduct = await inject({ method: 'POST', url: '/api/v1/inventory/products', payload: { sku: 'FUL-SERIAL', name: 'Online serial unit', product_type: 'part_serialized', default_sale_price: '90.00', default_cost: '40.0000' } });
+    expect(serialProduct.statusCode).toBe(201);
+    const serialProductId: string = serialProduct.json().id;
+    for (const serialNumber of ['SN-A1', 'SN-A2']) {
+      expect((await inject({ method: 'POST', url: '/api/v1/inventory/units', payload: { location_id: location, product_id: serialProductId, bin_id: binId, serial_number: serialNumber, unit_cost: '40.00' } })).statusCode).toBe(201);
+    }
+    const serialPayload = (eventId: string, externalId: string, quantity: string) => ({
+      event_id: eventId, location_id: location, external_id: externalId, customer_name: 'Web Buyer', currency: 'USD',
+      lines: [{ product_id: serialProductId, quantity, unit_price: '90.00' }],
+    });
+    const unitStatuses = async () => (await sql<{ serial_number: string; status: string }>`SELECT serial_number, status FROM inventory_units
+      WHERE product_id=${serialProductId} ORDER BY serial_number`.execute(database)).rows;
+    const serialOrder = await sendWebhook(serialPayload('evt-9', 'ext-serial-1', '1'));
+    expect(serialOrder.statusCode).toBe(201);
+    const serialOrderId: string = serialOrder.json().id;
+    const serialReservation = (await reservationsFor(serialOrderId))[0];
+    expect(serialReservation?.status).toBe('active');
+    expect(serialReservation?.inventory_unit_id).toBeTruthy();
+    expect(await unitStatuses()).toEqual([{ serial_number: 'SN-A1', status: 'reserved' }, { serial_number: 'SN-A2', status: 'in_stock' }]);
+    // Only one unit is free, so an order for two units is rejected.
+    expect((await sendWebhook(serialPayload('evt-10', 'ext-serial-2', '2'))).statusCode).toBe(409);
+    const advanceSerial = (order: string, to: string) => counterInject({ method: 'POST', url: `/api/v1/fulfillment/orders/${order}/advance?location_id=${location}`, payload: { to } });
+    for (const to of ['picking', 'packed', 'shipped']) expect((await advanceSerial(serialOrderId, to)).statusCode).toBe(200);
+    const serialMovement = (await sql<{ n: number; unit_id: string | null }>`SELECT count(*)::int AS n, max(inventory_unit_id::text) AS unit_id FROM inventory_movements
+      WHERE reference_type='online_order' AND reference_id=${serialOrderId} AND movement_type='online_sale'`.execute(database)).rows[0];
+    expect(serialMovement).toEqual({ n: 1, unit_id: serialReservation?.inventory_unit_id });
+    expect((await reservationsFor(serialOrderId))[0]?.status).toBe('consumed');
+    // A new order reserves the remaining unit, and cancelling returns it to in_stock.
+    const serialCancel = await sendWebhook(serialPayload('evt-11', 'ext-serial-3', '1'));
+    expect(serialCancel.statusCode).toBe(201);
+    const serialCancelId: string = serialCancel.json().id;
+    expect(await unitStatuses()).toEqual([{ serial_number: 'SN-A1', status: 'sold' }, { serial_number: 'SN-A2', status: 'reserved' }]);
+    expect((await advanceSerial(serialCancelId, 'cancelled')).statusCode).toBe(200);
+    expect((await reservationsFor(serialCancelId))[0]?.status).toBe('released');
+    expect(await unitStatuses()).toEqual([{ serial_number: 'SN-A1', status: 'sold' }, { serial_number: 'SN-A2', status: 'in_stock' }]);
+
+    // The reservations API lists the online order reservation rows.
+    const reservationList = await counterInject({ method: 'GET', url: `/api/v1/inventory/reservations?location_id=${location}` });
+    expect(reservationList.statusCode).toBe(200);
+    expect(reservationList.json().some((row: { reference_type: string; reference_id: string }) => row.reference_type === 'online_order' && row.reference_id === serialOrderId)).toBe(true);
   });
 });

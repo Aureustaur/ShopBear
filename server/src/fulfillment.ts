@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { sql, type Kysely, type Transaction } from 'kysely';
 import { z } from 'zod';
 import { auditAuth, orgId, requirePermission, type Principal } from './auth.js';
-import { onlineOrderStock } from './inventory.js';
+import { reserveOnlineOrderStock, releaseOnlineOrderReservations, shipOnlineOrderStock } from './inventory.js';
 import { PlatformError, uuid } from './platform.js';
 
 type DB = Kysely<unknown> | Transaction<unknown>;
@@ -116,14 +116,16 @@ export async function advanceFulfillmentOrder(db: Kysely<unknown>, p: Principal 
     if (!transitions[current.status].includes(to)) {
       throw new PlatformError(`Cannot move an order from ${current.status} to ${to}`, 409);
     }
-    // Shipping removes stock for each order line in this same transaction.
+    // Shipping consumes the order's stock reservations, or removes available stock for older orders.
     if (to === 'shipped') {
       const lines = (await sql<{ product_id: string; quantity: string }>`SELECT product_id, quantity::text FROM online_order_lines
         WHERE organization_id=${actor.orgId} AND location_id=${location} AND order_id=${id} ORDER BY line_no`.execute(trx)).rows;
       for (const line of lines) {
-        await onlineOrderStock(trx, actor, { locationId: location, productId: line.product_id, quantity: line.quantity, referenceId: id });
+        await shipOnlineOrderStock(trx, actor, { locationId: location, productId: line.product_id, quantity: line.quantity, referenceId: id });
       }
     }
+    // Cancelling an open order releases its stock reservations.
+    if (to === 'cancelled') await releaseOnlineOrderReservations(trx, actor, location, id);
     await sql`UPDATE online_orders SET status=${to}, updated_at=now(),
       shipped_at=CASE WHEN ${to}='shipped' THEN now() ELSE shipped_at END
       WHERE organization_id=${actor.orgId} AND location_id=${location} AND id=${id}`.execute(trx);
@@ -162,7 +164,7 @@ export async function receiveCommerceWebhook(db: Kysely<unknown>, source: string
 
     const productIds = [...new Set(input.lines.map(line => line.product_id))];
     const products = (await sql<{ id: string; name: string; sku: string }>`SELECT id, name, sku FROM products
-      WHERE organization_id=${org} AND id IN (${sql.join(productIds.map(id => sql`${id}`))})`.execute(trx)).rows;
+      WHERE organization_id=${org} AND archived_at IS NULL AND id IN (${sql.join(productIds.map(id => sql`${id}`))})`.execute(trx)).rows;
     const byId = new Map(products.map(product => [product.id, product]));
     input.lines.forEach((line, index) => {
       if (!byId.has(line.product_id)) throw new PlatformError(`Line ${index + 1}: product not found`, 404);
@@ -180,6 +182,8 @@ export async function receiveCommerceWebhook(db: Kysely<unknown>, source: string
     }
     await sql`UPDATE online_orders SET total=(SELECT coalesce(sum(line_total),0) FROM online_order_lines WHERE order_id=${order.id})
       WHERE organization_id=${org} AND id=${order.id}`.execute(trx);
+    // Stock is reserved at intake in this same transaction. Insufficient stock rejects the order.
+    await reserveOnlineOrderStock(trx, org, location.id, order.id, input.lines.map(line => ({ productId: line.product_id, quantity: line.quantity })));
     await sql`INSERT INTO online_order_events(organization_id,location_id,order_id,from_status,to_status,actor_user_id,actor_type)
       VALUES (${org},${location.id},${order.id},NULL,'new',NULL,'system')`.execute(trx);
     await sql`INSERT INTO webhook_receipts(organization_id,source,event_id,order_id) VALUES (${org},${source},${input.event_id},${order.id})`.execute(trx);

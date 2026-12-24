@@ -50,8 +50,11 @@ async function bin(db:DB,p:Principal,location:string,id:string|null):Promise<voi
   if(!found) throw new PlatformError('Bin not found',404);
 }
 // All changes to one product at a location take the same transaction lock, including the first receipt.
+async function orderStockLock(trx:Transaction<unknown>,org:string,location:string,productId:string):Promise<void> {
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`inventory:${org}:${location}:${productId}`},0))`.execute(trx);
+}
 async function stockLock(trx:Transaction<unknown>,p:Principal,location:string,productId:string):Promise<void> {
-  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`inventory:${p.orgId}:${location}:${productId}`},0))`.execute(trx);
+  await orderStockLock(trx,p.orgId,location,productId);
 }
 async function audit(db:DB,p:Principal,action:string,entity:string,id:string,location:string,after:unknown):Promise<void> {
   await auditAuth(db,p,action,entity,id,location,after);
@@ -346,6 +349,118 @@ export async function onlineOrderStock(trx:Transaction<unknown>,p:Principal,inpu
     return;
   }
   // Service and non-inventory products do not track stock.
+}
+export type OnlineOrderReserveLine = {productId:string;quantity:string};
+type OnlineReservation = {id:string;product_id:string;bin_id:string|null;inventory_unit_id:string|null;quantity:string;status:string};
+// Reserves stock for each online order line at intake. Bulk stock is reserved per bin in bin code order;
+// serialized products reserve whole units oldest first. Service and non-inventory lines need no stock.
+export async function reserveOnlineOrderStock(trx:Transaction<unknown>,org:string,location:string,orderId:string,lines:OnlineOrderReserveLine[]):Promise<void> {
+  for(const line of lines) {
+    const prod=(await sql<{product_type:string}>`SELECT product_type FROM products
+      WHERE organization_id=${org} AND id=${line.productId} AND archived_at IS NULL`.execute(trx)).rows[0];
+    if(!prod) throw new PlatformError('Product not found',404);
+    if(prod.product_type!=='part_bulk' && prod.product_type!=='part_serialized') continue;
+    await orderStockLock(trx,org,location,line.productId);
+    const qty=Number(line.quantity);
+    if(prod.product_type==='part_bulk') {
+      const levels=(await sql<{bin_id:string|null;available:string}>`SELECT s.bin_id,
+        (s.quantity_on_hand-COALESCE((SELECT sum(r.quantity) FROM stock_reservations r WHERE r.location_id=s.location_id AND r.product_id=s.product_id AND r.bin_id IS NOT DISTINCT FROM s.bin_id AND inventory_unit_id IS NULL AND status='active'),0))::text AS available
+        FROM stock_levels s LEFT JOIN bins b ON b.id=s.bin_id AND b.location_id=s.location_id
+        WHERE s.organization_id=${org} AND s.location_id=${location} AND s.product_id=${line.productId}
+        ORDER BY b.code NULLS LAST,s.bin_id NULLS LAST`.execute(trx)).rows;
+      const plan:{binId:string|null;take:string}[]=[];
+      let remaining=qty;
+      for(const level of levels) {
+        if(remaining<=0) break;
+        const available=Number(level.available);
+        if(available<=0) continue;
+        const take=Math.min(available,remaining);
+        plan.push({binId:level.bin_id,take:String(Number(take.toFixed(3)))});
+        remaining=Number((remaining-take).toFixed(3));
+      }
+      if(remaining>0) throw new PlatformError('Insufficient available stock',409);
+      for(const item of plan) {
+        const row=(await sql<Row>`INSERT INTO stock_reservations(organization_id,location_id,product_id,bin_id,inventory_unit_id,quantity,reference_type,reference_id,created_by)
+          VALUES (${org},${location},${line.productId},${item.binId},NULL,${item.take}::numeric,'online_order',${orderId},NULL) RETURNING *`.execute(trx)).rows[0];
+        if(!row || typeof row.id!=='string') throw new Error('Reservation creation failed');
+        await auditAuth(trx,null,'inventory.reservation.create','stock_reservation',row.id,location,row);
+      }
+      continue;
+    }
+    if(!Number.isInteger(qty)) throw new PlatformError('Serialized online order lines need a whole quantity',409);
+    const units=(await sql<{id:string;bin_id:string|null}>`SELECT id,bin_id FROM inventory_units
+      WHERE organization_id=${org} AND location_id=${location} AND product_id=${line.productId} AND status='in_stock'
+      ORDER BY received_at,id LIMIT ${Math.trunc(qty)}`.execute(trx)).rows;
+    if(units.length<qty) throw new PlatformError('Insufficient available stock',409);
+    for(const unit of units) {
+      const updated=await sql`UPDATE inventory_units SET status='reserved' WHERE id=${unit.id} AND status='in_stock' RETURNING id`.execute(trx);
+      if(!updated.rows.length) throw new PlatformError('Unit not available',409);
+      const row=(await sql<Row>`INSERT INTO stock_reservations(organization_id,location_id,product_id,bin_id,inventory_unit_id,quantity,reference_type,reference_id,created_by)
+        VALUES (${org},${location},${line.productId},${unit.bin_id},${unit.id},1,'online_order',${orderId},NULL) RETURNING *`.execute(trx)).rows[0];
+      if(!row || typeof row.id!=='string') throw new Error('Reservation creation failed');
+      await auditAuth(trx,null,'inventory.reservation.create','stock_reservation',row.id,location,row);
+    }
+  }
+}
+// Ships an online order line. Active reservations for the order are consumed first. Orders without
+// reservations (created before intake reservations) fall back to available stock.
+export async function shipOnlineOrderStock(trx:Transaction<unknown>,p:Principal,input:OnlineOrderStockInput):Promise<void> {
+  const prod=await product(trx,p,input.productId,true);
+  await stockLock(trx,p,input.locationId,input.productId);
+  if(prod.product_type!=='part_bulk' && prod.product_type!=='part_serialized') return;
+  const reserved=(await sql<OnlineReservation>`SELECT id,product_id,bin_id,inventory_unit_id,quantity::text AS quantity,status
+    FROM stock_reservations WHERE organization_id=${p.orgId} AND location_id=${input.locationId}
+      AND product_id=${input.productId} AND reference_type='online_order' AND reference_id=${input.referenceId} AND status='active'
+    ORDER BY created_at,id FOR UPDATE`.execute(trx)).rows;
+  if(!reserved.length) { await onlineOrderStock(trx,p,input); return; }
+  let remaining=Number(input.quantity);
+  const held=reserved.reduce((sum,row)=>sum+Number(row.quantity),0);
+  if(remaining-held>1e-9) throw new PlatformError('Reserved stock unavailable',409);
+  const avg=await cost(trx,p,input.locationId,input.productId);
+  for(const reservation of reserved) {
+    if(remaining<=0) break;
+    const qty=Number(reservation.quantity);
+    const whole=qty<=remaining+1e-9;
+    if(reservation.inventory_unit_id && !whole) throw new PlatformError('Serialized online order lines need a whole quantity',409);
+    const take=whole?qty:remaining;
+    const takeText=String(Number(take.toFixed(3)));
+    if(reservation.inventory_unit_id) {
+      const unit=await sql`UPDATE inventory_units SET status='sold' WHERE id=${reservation.inventory_unit_id} AND status='reserved' RETURNING id`.execute(trx);
+      if(!unit.rows.length) throw new PlatformError('Reserved unit unavailable',409);
+      await movement(trx,p,input.locationId,input.productId,reservation.bin_id,reservation.inventory_unit_id,'online_sale','-1',avg,null,'online_order',input.referenceId,null);
+    } else {
+      const updated=await sql`UPDATE stock_levels SET quantity_on_hand=quantity_on_hand-${takeText}::numeric,updated_at=now()
+        WHERE location_id=${input.locationId} AND product_id=${input.productId} AND bin_id IS NOT DISTINCT FROM ${reservation.bin_id}::uuid
+        AND quantity_on_hand>=${takeText}::numeric RETURNING id`.execute(trx);
+      if(!updated.rows.length) throw new PlatformError('Reserved stock unavailable',409);
+      await movement(trx,p,input.locationId,input.productId,reservation.bin_id,null,'online_sale',`-${takeText}`,avg,null,'online_order',input.referenceId,null);
+    }
+    if(whole) await sql`UPDATE stock_reservations SET status='consumed',updated_at=now() WHERE id=${reservation.id} AND status='active'`.execute(trx);
+    else await sql`UPDATE stock_reservations SET quantity=${String(Number((qty-take).toFixed(3)))}::numeric,updated_at=now() WHERE id=${reservation.id} AND status='active'`.execute(trx);
+    remaining=Number((remaining-take).toFixed(3));
+  }
+}
+// Releases every active reservation for a cancelled online order. Bulk stock becomes available again;
+// reserved serialized units go back to in_stock.
+export async function releaseOnlineOrderReservations(trx:Transaction<unknown>,p:Principal,location:string,orderId:string):Promise<number> {
+  const productIds=(await sql<{product_id:string}>`SELECT DISTINCT product_id FROM stock_reservations
+    WHERE organization_id=${p.orgId} AND location_id=${location} AND reference_type='online_order' AND reference_id=${orderId} AND status='active'
+    ORDER BY product_id`.execute(trx)).rows.map(row=>row.product_id);
+  for(const productId of productIds) await stockLock(trx,p,location,productId);
+  const rows=(await sql<OnlineReservation>`SELECT id,product_id,bin_id,inventory_unit_id,quantity::text AS quantity,status
+    FROM stock_reservations WHERE organization_id=${p.orgId} AND location_id=${location}
+      AND reference_type='online_order' AND reference_id=${orderId} AND status='active'
+    ORDER BY product_id,created_at,id FOR UPDATE`.execute(trx)).rows;
+  for(const reservation of rows) {
+    if(reservation.inventory_unit_id) {
+      const unit=await sql`UPDATE inventory_units SET status='in_stock' WHERE id=${reservation.inventory_unit_id} AND status='reserved' RETURNING id`.execute(trx);
+      if(!unit.rows.length) throw new PlatformError('Reserved unit unavailable',409);
+    }
+    const row=(await sql<Row>`UPDATE stock_reservations SET status='released',updated_at=now() WHERE id=${reservation.id} AND status='active' RETURNING *`.execute(trx)).rows[0];
+    if(!row) throw new Error('Reservation update failed');
+    await auditAuth(trx,p,'inventory.reservation.release','stock_reservation',reservation.id,location,{reservation:row});
+  }
+  return rows.length;
 }
 // Puts a sold item back into sellable stock. Restock only; defective items use posDefectiveUnit.
 export async function posRestockStock(trx:Transaction<unknown>,p:Principal,input:PosStockInput,sourceCost:string):Promise<void> {

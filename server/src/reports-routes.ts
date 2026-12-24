@@ -3,7 +3,8 @@ import type { Kysely } from 'kysely';
 import { principal } from './auth-routes.js';
 import { PlatformError } from './platform.js';
 import {
-  cashFlowCsv, cashFlowPdf, cashFlowReport, filingQuery, inventoryValuation, inventoryValuationPdf, pnlCsv, pnlPdf, pnlReport, periodQuery,
+  cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
+  inventoryValuation, inventoryValuationPdf, pnlCsv, pnlPdf, pnlReport, periodQuery,
   taxFilingForms, taxFilingPacket, taxFilingsPdf, taxLiabilityCsv, taxLiabilityPdf, taxLiabilityReport, valuationQuery,
 } from './reports.js';
 
@@ -49,6 +50,18 @@ const cashFlowResponse = obj({
   inflow_total: numericString, outflow_total: numericString, net_cash_flow: numericString,
   notes: arrayOf(str),
 }, ['location_id', 'from', 'to', 'inflows', 'outflows', 'inflow_total', 'outflow_total', 'net_cash_flow', 'notes'], true);
+const ecommerceRow = obj({
+  source: str, currency_code: str, order_count: { type: 'integer' }, gross_revenue: numericString,
+  returned_count: { type: 'integer' }, returned_revenue: numericString, net_revenue: numericString,
+}, ['source', 'currency_code', 'order_count', 'gross_revenue', 'returned_count', 'returned_revenue', 'net_revenue']);
+const ecommerceCurrencyRow = obj({
+  currency_code: str, order_count: { type: 'integer' }, gross_revenue: numericString,
+  returned_count: { type: 'integer' }, returned_revenue: numericString, net_revenue: numericString,
+}, ['currency_code', 'order_count', 'gross_revenue', 'returned_count', 'returned_revenue', 'net_revenue']);
+const ecommerceResponse = obj({
+  location_id: id, from: { type: ['string', 'null'] }, to: { type: ['string', 'null'] },
+  rows: arrayOf(ecommerceRow), by_currency: arrayOf(ecommerceCurrencyRow), notes: arrayOf(str),
+}, ['location_id', 'from', 'to', 'rows', 'by_currency', 'notes'], true);
 const valuationResponse = obj({
   location_id: id, as_of: dateString,
   rows: { type: 'array', items: obj({ product_id: id, sku: str, name: str, bulk_quantity: numericString, average_cost: numericString, serialized_units: { type: 'integer' }, value: numericString }, [], true) },
@@ -91,6 +104,14 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     const csv = await cashFlowCsv(db, actorOf(request), periodQuery.parse(request.query));
     return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="cash-flow.csv"').send(csv);
   });
+  app.get('/api/v1/reports/ecommerce-revenue', { schema: { summary: 'Online order revenue by source and currency for a location and date range', querystring: periodQuerySchema, response: result(ecommerceResponse) } }, async request =>
+    ecommerceRevenueReport(db, actorOf(request), periodQuery.parse(request.query)));
+  app.get('/api/v1/reports/ecommerce-revenue.csv', {
+    schema: { summary: 'Download the e-commerce revenue report as CSV', querystring: periodQuerySchema, response: { 200: { type: 'string', description: 'E-commerce revenue CSV by source and currency' }, ...errors } },
+  }, async (request, reply) => {
+    const csv = await ecommerceRevenueCsv(db, actorOf(request), periodQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="ecommerce-revenue.csv"').send(csv);
+  });
   app.get('/api/v1/reports/pnl.csv', {
     schema: { summary: 'Download the profit and loss summary as CSV', querystring: periodQuerySchema, response: { 200: { type: 'string', description: 'P&L CSV export with columns section, key, value, count' }, ...errors } },
   }, async (request, reply) => {
@@ -123,6 +144,12 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     schema: { summary: 'Download the cash flow report as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
   }, async (request, reply) => {
     const { pdf, filename } = await cashFlowPdf(db, actorOf(request), periodQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
+  app.get('/api/v1/reports/ecommerce-revenue.pdf', {
+    schema: { summary: 'Download the e-commerce revenue report as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await ecommerceRevenuePdf(db, actorOf(request), periodQuery.parse(request.query));
     return sendPdf(reply, pdf, filename);
   });
   app.get('/api/v1/reports/tax-liability.pdf', {

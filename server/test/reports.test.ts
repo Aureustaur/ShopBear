@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { InjectOptions } from 'light-my-request';
 import pg from 'pg';
@@ -33,6 +33,7 @@ describe('expenses and financial reports integration', () => {
       created = true;
     } finally { await admin.end(); }
     process.env.AUTH_SECRET = 'test-only-auth-secret-at-least-32-bytes-long';
+    process.env.COMMERCE_WEBHOOK_SECRET = 'test-only-webhook-secret';
     db = createDatabase(isolatedUrl.toString());
     await migrate(db, 'up');
     await seed(db);
@@ -176,6 +177,39 @@ describe('expenses and financial reports integration', () => {
     expect(Number(valuation.json().total_value)).toBeGreaterThan(0);
     expect(unitRes.statusCode).toBe(201);
 
+    // E-commerce revenue: two shipped webhook orders (one returned) and one cancelled order.
+    const webhookSecret = process.env.COMMERCE_WEBHOOK_SECRET;
+    if (!webhookSecret) throw new Error('Missing commerce webhook secret');
+    const sendOrder = (eventId: string, externalId: string) => {
+      const body = JSON.stringify({ event_id: eventId, location_id: location, external_id: externalId, customer_name: 'Web buyer', currency: 'USD', lines: [{ product_id: beltId, quantity: '1', unit_price: '20.00' }] });
+      return server.inject({ method: 'POST', url: '/api/v1/webhooks/commerce/shopstore',
+        headers: { 'content-type': 'application/json', 'x-shopbear-signature': createHmac('sha256', webhookSecret).update(body).digest('hex') }, payload: body });
+    };
+    const advance = (id: string, to: string) => managerInject({ method: 'POST', url: `/api/v1/fulfillment/orders/${id}/advance?location_id=${location}`, payload: { to } });
+    const shippedOrder = await sendOrder('evt-rpt-1', 'RPT-EXT-1');
+    expect(shippedOrder.statusCode).toBe(201);
+    for (const to of ['picking', 'packed', 'shipped']) expect((await advance(shippedOrder.json().id, to)).statusCode).toBe(200);
+    const returnedOrder = await sendOrder('evt-rpt-2', 'RPT-EXT-2');
+    expect(returnedOrder.statusCode).toBe(201);
+    for (const to of ['picking', 'packed', 'shipped']) expect((await advance(returnedOrder.json().id, to)).statusCode).toBe(200);
+    expect((await managerInject({ method: 'POST', url: `/api/v1/fulfillment/orders/${returnedOrder.json().id}/return?location_id=${location}`, payload: { note: 'Damaged' } })).statusCode).toBe(200);
+    const cancelledOrder = await sendOrder('evt-rpt-3', 'RPT-EXT-3');
+    expect(cancelledOrder.statusCode).toBe(201);
+    expect((await advance(cancelledOrder.json().id, 'cancelled')).statusCode).toBe(200);
+    const ecommerce = await managerInject({ method: 'GET', url: `/api/v1/reports/ecommerce-revenue?location_id=${location}&from=2000-01-01&to=2100-01-01` });
+    expect(ecommerce.statusCode).toBe(200);
+    expect(ecommerce.json().rows).toEqual([{ source: 'shopstore', currency_code: 'USD', order_count: 2,
+      gross_revenue: '40.00', returned_count: 1, returned_revenue: '20.00', net_revenue: '20.00' }]);
+    expect(ecommerce.json().by_currency).toEqual([{ currency_code: 'USD', order_count: 2,
+      gross_revenue: '40.00', returned_count: 1, returned_revenue: '20.00', net_revenue: '20.00' }]);
+    const ecommerceCsv = await managerInject({ method: 'GET', url: `/api/v1/reports/ecommerce-revenue.csv?location_id=${location}&from=2000-01-01&to=2100-01-01` });
+    expect(ecommerceCsv.statusCode).toBe(200);
+    expect(ecommerceCsv.headers['content-type']).toContain('text/csv');
+    expect(ecommerceCsv.body).toContain('shopstore,USD,2,40.00,1,20.00,20.00');
+    expect(ecommerceCsv.body).toContain('TOTAL,USD,2,40.00,1,20.00,20.00');
+    expect((await counterInject({ method: 'GET', url: `/api/v1/reports/ecommerce-revenue?location_id=${location}` })).statusCode).toBe(403);
+    expect((await techInject({ method: 'GET', url: `/api/v1/reports/ecommerce-revenue.pdf?location_id=${location}` })).statusCode).toBe(403);
+
     // RBAC for reports: manager reads; counter and tech are denied.
     expect((await managerInject({ method: 'GET', url: `/api/v1/reports/pnl?location_id=${location}` })).statusCode).toBe(200);
     expect((await counterInject({ method: 'GET', url: `/api/v1/reports/pnl?location_id=${location}` })).statusCode).toBe(403);
@@ -210,6 +244,18 @@ describe('expenses and financial reports integration', () => {
     expect(cashFlowPdfText).toContain('90.00');
     expect(cashFlowPdfText).toContain('POS sales');
     expect(cashFlowPdfText).toContain('Harbor Repair');
+
+    const ecommercePdfRes = await managerInject({ method: 'GET', url: `/api/v1/reports/ecommerce-revenue.pdf?location_id=${location}&from=2000-01-01&to=2100-01-01` });
+    expect(ecommercePdfRes.statusCode).toBe(200);
+    expect(ecommercePdfRes.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect(ecommercePdfRes.headers['content-disposition']).toBe('attachment; filename="ecommerce-revenue-2000-01-01-2100-01-01.pdf"');
+    const ecommercePdfText = ecommercePdfRes.rawPayload.toString('latin1');
+    expect(ecommercePdfText).toContain('E-COMMERCE REVENUE');
+    expect(ecommercePdfText).toContain('shopstore');
+    expect(ecommercePdfText).toContain('Totals by currency');
+    expect(ecommercePdfText).toContain('Net revenue');
+    expect(ecommercePdfText).toContain('20.00');
+    expect(ecommercePdfText).toContain('Harbor Repair');
 
     const taxPdfRes = await managerInject({ method: 'GET', url: `/api/v1/reports/tax-liability.pdf?location_id=${location}&from=2000-01-01&to=2100-01-01` });
     expect(taxPdfRes.statusCode).toBe(200);

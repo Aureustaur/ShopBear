@@ -352,6 +352,67 @@ export async function cashFlowCsv(db: Kysely<unknown>, p: Principal | null, q: P
   return `${lines.join('\n')}\n`;
 }
 
+// E-commerce revenue (per location, orders shipped inside the date range, from stored rows only):
+// Revenue is each shipped order's total at ship time, grouped by source and currency. A returned order subtracts its total.
+// Open and cancelled orders are not revenue. Currencies are not converted, so totals are per currency.
+export async function ecommerceRevenueReport(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<Row> {
+  const actor = await access(db, p, q.location_id);
+  const from = q.from ?? DEFAULT_FROM;
+  const to = q.to ?? DEFAULT_TO;
+  const org = actor.orgId;
+  const loc = q.location_id;
+  const raw = (await sql<Row>`SELECT o.source, o.currency_code,
+      count(*)::int AS order_count, sum(o.total)::text AS gross_revenue,
+      count(r.id)::int AS returned_count,
+      COALESCE(sum(o.total) FILTER (WHERE r.id IS NOT NULL),0)::text AS returned_revenue
+    FROM online_orders o LEFT JOIN online_order_returns r ON r.organization_id=o.organization_id AND r.order_id=o.id
+    WHERE o.organization_id=${org} AND o.location_id=${loc} AND o.status='shipped'
+      AND o.shipped_at::date BETWEEN ${from}::date AND ${to}::date
+    GROUP BY o.source, o.currency_code ORDER BY o.source, o.currency_code`.execute(db)).rows;
+  const money = (cents: number): string => (cents / 100).toFixed(2);
+  const currencies = new Map<string, { currency_code: string; orderCount: number; gross: number; returnedCount: number; returned: number }>();
+  const rows = raw.map(row => {
+    const currency = String(row.currency_code);
+    const gross = Math.round(Number(row.gross_revenue ?? 0) * 100);
+    const returned = Math.round(Number(row.returned_revenue ?? 0) * 100);
+    const orderCount = Number(row.order_count ?? 0);
+    const returnedCount = Number(row.returned_count ?? 0);
+    const item = currencies.get(currency) ?? { currency_code: currency, orderCount: 0, gross: 0, returnedCount: 0, returned: 0 };
+    item.orderCount += orderCount; item.gross += gross; item.returnedCount += returnedCount; item.returned += returned;
+    currencies.set(currency, item);
+    return {
+      source: row.source, currency_code: currency, order_count: orderCount,
+      gross_revenue: money(gross), returned_count: returnedCount, returned_revenue: money(returned), net_revenue: money(gross - returned),
+    };
+  });
+  const byCurrency = [...currencies.values()].sort((a, b) => a.currency_code.localeCompare(b.currency_code)).map(item => ({
+    currency_code: item.currency_code, order_count: item.orderCount,
+    gross_revenue: money(item.gross), returned_count: item.returnedCount, returned_revenue: money(item.returned), net_revenue: money(item.gross - item.returned),
+  }));
+  return {
+    location_id: loc, from: q.from ?? null, to: q.to ?? null,
+    rows, by_currency: byCurrency,
+    notes: [
+      'Revenue is the total of orders shipped in the date range, grouped by source and currency. A returned order subtracts its full order total.',
+      'Open and cancelled orders are not revenue. Returns of orders shipped before the range are not included. Currencies are not converted; totals are per currency.',
+    ],
+  };
+}
+
+export async function ecommerceRevenueCsv(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<string> {
+  const report = await ecommerceRevenueReport(db, p, q);
+  const lines = ['source,currency_code,order_count,gross_revenue,returned_count,returned_revenue,net_revenue'];
+  const rows = Array.isArray(report.rows) ? report.rows as Row[] : [];
+  const byCurrency = Array.isArray(report.by_currency) ? report.by_currency as Row[] : [];
+  for (const row of rows) {
+    lines.push([row.source, row.currency_code, row.order_count, row.gross_revenue, row.returned_count, row.returned_revenue, row.net_revenue].map(csvCell).join(','));
+  }
+  for (const row of byCurrency) {
+    lines.push(['TOTAL', row.currency_code, row.order_count, row.gross_revenue, row.returned_count, row.returned_revenue, row.net_revenue].map(csvCell).join(','));
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 async function pdfIdentity(db: Kysely<unknown>, orgId: string, location: string): Promise<{ branding: Row; location: Row }> {
   const branding = await getBranding(db, location);
   const loc = (await sql<Row>`SELECT name, address_line1, address_line2, city, region, county, postal_code, country, phone, email
@@ -540,6 +601,43 @@ export async function cashFlowPdf(db: Kysely<unknown>, p: Principal | null, q: P
   return {
     pdf: reportPdf({ title: 'Cash Flow', subtitle: `Period ${rangeLabel(q.from, q.to, 'All dates')}`, sections }, branding, location),
     filename: `cash-flow-${fromTag}-${toTag}.pdf`,
+  };
+}
+
+export async function ecommerceRevenuePdf(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await ecommerceRevenueReport(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const rows = Array.isArray(report.rows) ? report.rows as Row[] : [];
+  const byCurrency = Array.isArray(report.by_currency) ? report.by_currency as Row[] : [];
+  const notes = Array.isArray(report.notes) ? report.notes.map(note => ({ kind: 'note' as const, text: String(note) })) : [];
+  const sections: PdfSection[] = [
+    { kind: 'heading', text: 'Revenue by source' },
+    ...(rows.length === 0 ? [{ kind: 'note' as const, text: 'No shipped online orders in this period.' }]
+      : [{ kind: 'table' as const, table: {
+        columns: [
+          { label: 'Source', width: 142 }, { label: 'Currency', width: 56 }, { label: 'Orders', width: 50, align: 'right' as const },
+          { label: 'Gross', width: 74, align: 'right' as const }, { label: 'Returns', width: 54, align: 'right' as const },
+          { label: 'Returned', width: 70, align: 'right' as const }, { label: 'Net', width: 86, align: 'right' as const },
+        ],
+        rows: rows.map(row => [oneLineValue(row.source), oneLineValue(row.currency_code), oneLineValue(row.order_count),
+          oneLineValue(row.gross_revenue), oneLineValue(row.returned_count), oneLineValue(row.returned_revenue), oneLineValue(row.net_revenue)]),
+      } }]),
+  ];
+  if (byCurrency.length > 0) {
+    sections.push({ kind: 'heading', text: 'Totals by currency' },
+      { kind: 'summary', rows: byCurrency.flatMap(row => [
+        { label: `Gross revenue (${oneLineValue(row.currency_code)})`, value: oneLineValue(row.gross_revenue) },
+        { label: `Returned revenue (${oneLineValue(row.currency_code)})`, value: oneLineValue(row.returned_revenue) },
+        { label: `Net revenue (${oneLineValue(row.currency_code)})`, value: oneLineValue(row.net_revenue), strong: true },
+      ]) });
+  }
+  sections.push(...notes);
+  const fromTag = q.from ?? 'all';
+  const toTag = q.to ?? 'all';
+  return {
+    pdf: reportPdf({ title: 'E-Commerce Revenue', subtitle: `Period ${rangeLabel(q.from, q.to, 'All dates')}`, sections }, branding, location),
+    filename: `ecommerce-revenue-${fromTag}-${toTag}.pdf`,
   };
 }
 

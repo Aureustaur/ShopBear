@@ -20,6 +20,11 @@ type CashFlowRow = { category: string; method: string; amount: string; count: nu
 type CashFlow = {
   inflows: CashFlowRow[]; outflows: CashFlowRow[]; inflow_total: string; outflow_total: string; net_cash_flow: string; notes: string[];
 };
+type EcommerceRevenueRow = {
+  source?: string; currency_code: string; order_count: number; gross_revenue: string;
+  returned_count: number; returned_revenue: string; net_revenue: string;
+};
+type EcommerceRevenue = { rows: EcommerceRevenueRow[]; by_currency: EcommerceRevenueRow[]; notes: string[] };
 type FilingForms = {
   location_name: string; from: string; to: string; form_count: number;
   forms: TaxRow[]; total_tax_collected: string; note: string;
@@ -105,6 +110,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [pnl, setPnl] = useState<Pnl | null>(null);
   const [tax, setTax] = useState<TaxReport | null>(null);
   const [cashFlow, setCashFlow] = useState<CashFlow | null>(null);
+  const [ecommerce, setEcommerce] = useState<EcommerceRevenue | null>(null);
   const [filings, setFilings] = useState<FilingForms | null>(null);
   const [valuation, setValuation] = useState<Valuation | null>(null);
   const [asOf, setAsOf] = useState(today());
@@ -224,13 +230,14 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   async function loadReports() {
     if (!locationId) return;
     await run(async () => {
-      const [p, t, f, c] = await Promise.all([
+      const [p, t, f, c, e] = await Promise.all([
         request<Pnl>(`/api/v1/reports/pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<TaxReport>(`/api/v1/reports/tax-liability?location_id=${locationId}&from=${from}&to=${to}`),
         request<FilingForms>(`/api/v1/reports/tax-filings?location_id=${locationId}&from=${from}&to=${to}`),
         request<CashFlow>(`/api/v1/reports/cash-flow?location_id=${locationId}&from=${from}&to=${to}`),
+        request<EcommerceRevenue>(`/api/v1/reports/ecommerce-revenue?location_id=${locationId}&from=${from}&to=${to}`),
       ]);
-      setPnl(p); setTax(t); setFilings(f); setCashFlow(c);
+      setPnl(p); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e);
       setValuation(await request<Valuation>(`/api/v1/reports/inventory-valuation?location_id=${locationId}&as_of=${asOf}`));
     });
   }
@@ -331,10 +338,12 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           <button type="button" onClick={() => void loadReports()} disabled={busy}>Run P&amp;L and tax report</button>
           {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
+          {locationId && <a href={`/api/v1/reports/ecommerce-revenue.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-filings/print?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`} target="_blank" rel="noopener noreferrer">Open tax filing forms</a>}
           {locationId && <a href={`/api/v1/reports/pnl.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download P&amp;L PDF</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow PDF</a>}
+          {locationId && <a href={`/api/v1/reports/ecommerce-revenue.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce PDF</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax PDF</a>}
           {locationId && <a href={`/api/v1/reports/inventory-valuation.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download valuation PDF</a>}
           {locationId && <a href={`/api/v1/reports/tax-filings.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax forms PDF</a>}
@@ -366,6 +375,20 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             </table>}
           </Fragment>)}
           <p>{cashFlow.notes.join(' ')}</p>
+        </section>}
+        {ecommerce && <section aria-label="E-commerce revenue">
+          <h3>E-commerce revenue</h3>
+          {ecommerce.rows.length === 0 ? <p>No shipped online orders in this period.</p> : <table>
+            <thead><tr><th>Source</th><th>Currency</th><th>Orders</th><th>Gross</th><th>Returns</th><th>Returned</th><th>Net</th></tr></thead>
+            <tbody>{ecommerce.rows.map(row => <tr key={`${row.source}-${row.currency_code}`}>
+              <td>{row.source}</td><td>{row.currency_code}</td><td>{row.order_count}</td><td>{row.gross_revenue}</td>
+              <td>{row.returned_count}</td><td>{row.returned_revenue}</td><td>{row.net_revenue}</td>
+            </tr>)}</tbody>
+          </table>}
+          {ecommerce.by_currency.map(row => <p key={row.currency_code}>
+            {row.currency_code} total: gross {row.gross_revenue}, returned {row.returned_revenue}, net {row.net_revenue}.
+          </p>)}
+          <p>{ecommerce.notes.join(' ')}</p>
         </section>}
         {tax && <section aria-label="Tax liability">
           <h3>Tax liability by jurisdiction</h3>

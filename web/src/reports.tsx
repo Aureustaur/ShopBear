@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useState } from 'react';
 
 type Request = <T>(url: string, init?: RequestInit) => Promise<T>;
 type Expense = {
-  id: string; expense_date: string; vendor_name: string | null; category: string; description: string;
+  id: string; expense_date: string; vendor_id: string | null; vendor_name: string | null; category: string; description: string;
   amount: string; tax_amount: string; voided: boolean; void_reason: string | null; receipt_count: number;
 };
 type Receipt = { id: string; filename: string; mime_type: string; byte_size: number; created_at: string };
@@ -107,6 +107,8 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [busy, setBusy] = useState(false);
   const [voidingId, setVoidingId] = useState<string | null>(null);
   const [voidReason, setVoidReason] = useState('');
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState({ expense_date: '', vendor_id: '', category: 'other', description: '', amount: '', tax_amount: '' });
   const [openReceiptsId, setOpenReceiptsId] = useState<string | null>(null);
   const [recurring, setRecurring] = useState<RecurringExpense[]>([]);
   const [recurringMessage, setRecurringMessage] = useState<string | null>(null);
@@ -150,6 +152,27 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     await run(async () => {
       await request(`/api/v1/expenses/${expense.id}/void`, json('POST', { reason }));
       setVoidingId(null); setVoidReason('');
+      setExpenses(await request<Expense[]>(`/api/v1/expenses?location_id=${locationId}&from=${from}&to=${to}`));
+    });
+  }
+
+  function startEdit(expense: Expense) {
+    setEditingId(expense.id);
+    setEditDraft({
+      expense_date: expense.expense_date, vendor_id: expense.vendor_id ?? '', category: expense.category,
+      description: expense.description, amount: expense.amount, tax_amount: expense.tax_amount,
+    });
+  }
+
+  async function saveEdit(event: React.FormEvent, expense: Expense) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      await request(`/api/v1/expenses/${encodeURIComponent(expense.id)}`, json('PATCH', {
+        expense_date: editDraft.expense_date, vendor_id: editDraft.vendor_id || null, category: editDraft.category,
+        description: editDraft.description, amount: editDraft.amount, tax_amount: editDraft.tax_amount || '0',
+      }));
+      setEditingId(null);
       setExpenses(await request<Expense[]>(`/api/v1/expenses?location_id=${locationId}&from=${from}&to=${to}`));
     });
   }
@@ -237,6 +260,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
                 <button type="button" className="secondary" disabled={busy} onClick={() => setOpenReceiptsId(openReceiptsId === expense.id ? null : expense.id)}>
                   Receipts ({expense.receipt_count})
                 </button>
+                {canExpenseWrite && !expense.voided && <button type="button" className="secondary" disabled={busy} onClick={() => startEdit(expense)}>Edit</button>}
                 {canExpenseManage && !expense.voided && (voidingId === expense.id
                   ? <form onSubmit={event => void voidExpense(event, expense)} aria-label={`Void expense ${expense.description}`} className="row-actions">
                     <label className="field">Reason for voiding<input required maxLength={400} value={voidReason} disabled={busy} onChange={event => setVoidReason(event.target.value)} /></label>
@@ -246,6 +270,18 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
                   : <button type="button" className="secondary" disabled={busy} onClick={() => { setVoidingId(expense.id); setVoidReason(''); }}>Void</button>)}
               </div></td>
             </tr>
+            {canExpenseWrite && editingId === expense.id && <tr><td colSpan={8}>
+              <form onSubmit={event => void saveEdit(event, expense)} aria-label={`Edit expense ${expense.description}`}>
+                <label className="field">Date<input type="date" required value={editDraft.expense_date} onChange={event => setEditDraft({ ...editDraft, expense_date: event.target.value })} /></label>
+                <label className="field">Vendor<select value={editDraft.vendor_id} onChange={event => setEditDraft({ ...editDraft, vendor_id: event.target.value })}><option value="">None</option>{vendors.map(vendor => <option key={vendor.id} value={vendor.id}>{vendor.name}</option>)}</select></label>
+                <label className="field">Category<select value={editDraft.category} onChange={event => setEditDraft({ ...editDraft, category: event.target.value })}>{categories.map(item => <option key={item} value={item}>{item.replace('_', ' ')}</option>)}</select></label>
+                <label className="field">Description<input required maxLength={400} value={editDraft.description} onChange={event => setEditDraft({ ...editDraft, description: event.target.value })} /></label>
+                <label className="field">Amount<input required inputMode="decimal" value={editDraft.amount} onChange={event => setEditDraft({ ...editDraft, amount: event.target.value })} /></label>
+                <label className="field">Tax amount<input inputMode="decimal" value={editDraft.tax_amount} onChange={event => setEditDraft({ ...editDraft, tax_amount: event.target.value })} /></label>
+                <button type="submit" disabled={busy}>Save changes</button>
+                <button type="button" className="secondary" disabled={busy} onClick={() => setEditingId(null)}>Cancel</button>
+              </form>
+            </td></tr>}
             {openReceiptsId === expense.id && <tr><td colSpan={8}>
               <ExpenseReceiptPanel expenseId={expense.id} canWrite={canExpenseWrite} request={request} onUploaded={() => {
                 if (locationId) void request<Expense[]>(`/api/v1/expenses?location_id=${locationId}&from=${from}&to=${to}`).then(setExpenses).catch(caught => setError(msg(caught)));

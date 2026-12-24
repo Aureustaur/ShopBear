@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import {
-  createExpense, createExpenseInput, expenseCategories, expenseListQuery, listExpenses, voidExpense, voidExpenseInput,
+  createExpense, createExpenseInput, expenseCategories, expenseListQuery, listExpenses, updateExpense, updateExpenseInput, voidExpense, voidExpenseInput,
   expenseReceiptMimeTypes, expenseReceiptUploadInput, listExpenseReceipts, createExpenseReceipt, expenseReceiptContent,
   recurringFrequencies, recurringExpenseInput, recurringExpensePatchInput, postRecurringInput,
   listRecurringExpenses, createRecurringExpense, updateRecurringExpense, postDueRecurringExpenses,
@@ -32,6 +32,10 @@ const expenseBody = obj({
   description: { type: 'string', minLength: 1, maxLength: 400 },
   amount: moneySchema, tax_amount: moneySchema,
 }, ['location_id', 'expense_date', 'category', 'description', 'amount']);
+const expensePatchBody = obj({
+  expense_date: dateString, vendor_id: nullableId, category: { type: 'string', enum: [...expenseCategories] },
+  description: { type: 'string', minLength: 1, maxLength: 400 }, amount: moneySchema, tax_amount: moneySchema,
+});
 const voidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
 const listQuery = obj({ location_id: id, from: dateString, to: dateString }, ['location_id']);
 
@@ -91,6 +95,9 @@ export async function registerExpenseRoutes(app: FastifyInstance, db: Kysely<unk
     listExpenses(db, actorOf(request), expenseListQuery.parse(request.query)));
   app.post('/api/v1/expenses', { schema: { summary: 'Record an expense', body: expenseBody, response: result(expenseResponse, 201) } }, async (request, reply) =>
     reply.code(201).send(await createExpense(db, principal(request) ?? null, createExpenseInput.parse(request.body))));
+  app.patch('/api/v1/expenses/:id', {
+    schema: { summary: 'Edit an active expense. Voided and recurring-posted rows stay locked.', params, body: expensePatchBody, response: result(expenseResponse) },
+  }, async request => updateExpense(db, actorOf(request), parsedId(request), updateExpenseInput.parse(request.body)));
   app.post('/api/v1/expenses/:id/void', { schema: { summary: 'Void an expense (manager only). The original row stays and reports skip it.', params, body: voidBody, response: result(voidResponse, 201) } }, async (request, reply) => {
     const body = voidExpenseInput.parse(request.body);
     return reply.code(201).send(await voidExpense(db, actorOf(request), parsedId(request), body.reason));

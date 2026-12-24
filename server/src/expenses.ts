@@ -24,6 +24,11 @@ export const createExpenseInput = z.object({
   amount: money(0.01), tax_amount: money(0).optional(),
 }).strict();
 export type CreateExpenseInput = z.infer<typeof createExpenseInput>;
+export const updateExpenseInput = z.object({
+  expense_date: isoDate.optional(), vendor_id: uuid.nullable().optional(), category: z.enum(expenseCategories).optional(),
+  description: z.string().trim().min(1).max(400).optional(), amount: money(0.01).optional(), tax_amount: money(0).optional(),
+}).strict().refine(value => Object.keys(value).length > 0, 'Provide at least one change');
+export type UpdateExpenseInput = z.infer<typeof updateExpenseInput>;
 export const voidExpenseInput = z.object({ reason: z.string().trim().min(1).max(400) }).strict();
 export const expenseListQuery = z.object({ location_id: uuid, from: isoDate.optional(), to: isoDate.optional() }).strict();
 export type ExpenseListQuery = z.infer<typeof expenseListQuery>;
@@ -41,6 +46,15 @@ const expenseColumns = sql`e.id, e.organization_id, e.location_id, e.expense_dat
   v.name::text AS vendor_name, e.category, e.description, e.amount::text AS amount, e.tax_amount::text AS tax_amount,
   e.created_by, e.created_at, (ev.id IS NOT NULL) AS voided, ev.reason AS void_reason,
   (SELECT count(*)::int FROM expense_receipts er WHERE er.organization_id=e.organization_id AND er.expense_id=e.id) AS receipt_count`;
+
+async function expenseRowById(db: DB, org: string, id: string): Promise<Row> {
+  const row = (await sql<Row>`SELECT ${expenseColumns} FROM expenses e
+    LEFT JOIN vendors v ON v.organization_id=e.organization_id AND v.id=e.vendor_id
+    LEFT JOIN expense_voids ev ON ev.expense_id=e.id
+    WHERE e.organization_id=${org} AND e.id=${id}`.execute(db)).rows[0];
+  if (!row) throw new PlatformError('Expense not found', 404);
+  return row;
+}
 
 export async function createExpense(db: Kysely<unknown>, p: Principal | null, input: CreateExpenseInput): Promise<Row> {
   const actor = await access(db, p, 'expenses.write', input.location_id);
@@ -70,6 +84,37 @@ export async function listExpenses(db: Kysely<unknown>, p: Principal | null, q: 
     WHERE e.organization_id=${actor.orgId} AND e.location_id=${q.location_id}
       AND e.expense_date BETWEEN ${from}::date AND ${to}::date
     ORDER BY e.expense_date DESC, e.created_at DESC, e.id`.execute(db)).rows;
+}
+
+// Edits an active expense and audits the row before and after. Voided expenses and rows posted by a recurring schedule stay locked.
+export async function updateExpense(db: Kysely<unknown>, p: Principal | null, id: string, input: UpdateExpenseInput): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const current = (await sql<{ location_id: string }>`SELECT location_id FROM expenses
+      WHERE organization_id=${actor.orgId} AND id=${id} FOR UPDATE`.execute(trx)).rows[0];
+    if (!current) throw new PlatformError('Expense not found', 404);
+    await access(trx, actor, 'expenses.write', current.location_id);
+    const voided = (await sql<{ ok: boolean }>`SELECT EXISTS(SELECT 1 FROM expense_voids
+      WHERE organization_id=${actor.orgId} AND expense_id=${id}) AS ok`.execute(trx)).rows[0]?.ok;
+    if (voided) throw new PlatformError('Expense is voided', 409);
+    const posted = (await sql<{ ok: boolean }>`SELECT EXISTS(SELECT 1 FROM recurring_expense_postings
+      WHERE organization_id=${actor.orgId} AND expense_id=${id}) AS ok`.execute(trx)).rows[0]?.ok;
+    if (posted) throw new PlatformError('Recurring expense postings cannot be edited', 409);
+    const before = await expenseRowById(trx, actor.orgId, id);
+    if (input.vendor_id !== undefined) await validateExpenseVendor(trx, actor.orgId, input.vendor_id);
+    const changes = [];
+    if (input.expense_date !== undefined) changes.push(sql`expense_date=${input.expense_date}::date`);
+    if (input.vendor_id !== undefined) changes.push(sql`vendor_id=${input.vendor_id}`);
+    if (input.category !== undefined) changes.push(sql`category=${input.category}`);
+    if (input.description !== undefined) changes.push(sql`description=${input.description}`);
+    if (input.amount !== undefined) changes.push(sql`amount=${input.amount}::numeric`);
+    if (input.tax_amount !== undefined) changes.push(sql`tax_amount=${input.tax_amount}::numeric`);
+    await sql`UPDATE expenses SET ${sql.join(changes)} WHERE organization_id=${actor.orgId} AND id=${id}`.execute(trx);
+    const after = await expenseRowById(trx, actor.orgId, id);
+    await auditAuth(trx, actor, 'expense.update', 'expense', id, current.location_id, { before, after });
+    return after;
+  });
 }
 
 // Voiding is append-only: the original expense row stays. Reports skip voided expenses.

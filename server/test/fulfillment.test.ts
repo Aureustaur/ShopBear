@@ -84,6 +84,10 @@ describe('commerce webhook and fulfillment queue', () => {
     const product = await inject({ method: 'POST', url: '/api/v1/inventory/products', payload: { sku: 'FUL-BELT', name: 'Online belt', product_type: 'part_bulk', default_sale_price: '25.00', default_cost: '5.0000' } });
     expect(product.statusCode).toBe(201);
     const productId: string = product.json().id;
+    const bin = await inject({ method: 'POST', url: '/api/v1/inventory/bins', payload: { location_id: location, code: 'FUL-BIN', name: 'Online shelf' } });
+    expect(bin.statusCode).toBe(201);
+    const binId: string = bin.json().id;
+    expect((await inject({ method: 'POST', url: '/api/v1/inventory/receipts', payload: { location_id: location, product_id: productId, bin_id: binId, quantity: '6', unit_cost: '5.00' } })).statusCode).toBe(201);
 
     const secret = 'test-only-webhook-secret';
     const sendWebhook = (payload: unknown, options: { signature?: string | null; content?: boolean } = {}) => {
@@ -167,7 +171,20 @@ describe('commerce webhook and fulfillment queue', () => {
     expect(shipped.statusCode).toBe(200);
     expect(shipped.json().status).toBe('shipped');
     expect(shipped.json().shipped_at).not.toBeNull();
+    // Shipping deducts the two order units from stock once.
+    const stockAfterShip = (await sql<{ quantity_on_hand: string }>`SELECT quantity_on_hand::text FROM stock_levels
+      WHERE location_id=${location} AND product_id=${productId} AND bin_id=${binId}`.execute(database)).rows[0];
+    expect(stockAfterShip?.quantity_on_hand).toBe('4.000');
+    const shipMovements = async () => (await sql<{ n: number }>`SELECT count(*)::int AS n FROM inventory_movements
+      WHERE reference_type='online_order' AND reference_id=${orderId} AND movement_type='online_sale'`.execute(database)).rows[0]?.n;
+    expect(await shipMovements()).toBe(1);
+    // A repeat ship request is rejected and does not deduct stock twice.
+    expect((await advance('shipped')).statusCode).toBe(409);
     expect((await advance('cancelled')).statusCode).toBe(409);
+    const stockAfterRepeat = (await sql<{ quantity_on_hand: string }>`SELECT quantity_on_hand::text FROM stock_levels
+      WHERE location_id=${location} AND product_id=${productId} AND bin_id=${binId}`.execute(database)).rows[0];
+    expect(stockAfterRepeat?.quantity_on_hand).toBe('4.000');
+    expect(await shipMovements()).toBe(1);
 
     // Cancel is allowed before shipped and blocks later moves; returns 409 after cancelled.
     const secondOrder = await sendWebhook(orderPayload('evt-4', 'ext-2'));
@@ -190,8 +207,10 @@ describe('commerce webhook and fulfillment queue', () => {
     // Audit rows exist for the advance actions.
     const audits = (await sql<{ n: number }>`SELECT count(*)::int AS n FROM audit_logs WHERE action='fulfillment.advance'`.execute(database)).rows[0]?.n;
     expect(audits).toBe(4);
-    // Inventory is not changed by this slice.
-    const stock = (await sql<{ n: number }>`SELECT count(*)::int AS n FROM stock_levels`.execute(database)).rows[0]?.n;
-    expect(stock).toBe(0);
+    // The cancelled order did not deduct stock, and shipped stock stays at 4.
+    const finalStock = (await sql<{ quantity_on_hand: string }>`SELECT quantity_on_hand::text FROM stock_levels
+      WHERE location_id=${location} AND product_id=${productId} AND bin_id=${binId}`.execute(database)).rows[0];
+    expect(finalStock?.quantity_on_hand).toBe('4.000');
+    expect(await shipMovements()).toBe(1);
   });
 });

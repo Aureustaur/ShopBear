@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { sql, type Kysely, type Transaction } from 'kysely';
 import { z } from 'zod';
 import { auditAuth, orgId, requirePermission, type Principal } from './auth.js';
+import { onlineOrderStock } from './inventory.js';
 import { PlatformError, uuid } from './platform.js';
 
 type DB = Kysely<unknown> | Transaction<unknown>;
@@ -115,7 +116,14 @@ export async function advanceFulfillmentOrder(db: Kysely<unknown>, p: Principal 
     if (!transitions[current.status].includes(to)) {
       throw new PlatformError(`Cannot move an order from ${current.status} to ${to}`, 409);
     }
-    // Inventory is not changed by this slice. Stock deduction at ship is a later slice.
+    // Shipping removes stock for each order line in this same transaction.
+    if (to === 'shipped') {
+      const lines = (await sql<{ product_id: string; quantity: string }>`SELECT product_id, quantity::text FROM online_order_lines
+        WHERE organization_id=${actor.orgId} AND location_id=${location} AND order_id=${id} ORDER BY line_no`.execute(trx)).rows;
+      for (const line of lines) {
+        await onlineOrderStock(trx, actor, { locationId: location, productId: line.product_id, quantity: line.quantity, referenceId: id });
+      }
+    }
     await sql`UPDATE online_orders SET status=${to}, updated_at=now(),
       shipped_at=CASE WHEN ${to}='shipped' THEN now() ELSE shipped_at END
       WHERE organization_id=${actor.orgId} AND location_id=${location} AND id=${id}`.execute(trx);

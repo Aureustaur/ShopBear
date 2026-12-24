@@ -299,6 +299,54 @@ export async function posSaleStock(trx:Transaction<unknown>,p:Principal,input:Po
   }
   throw new PlatformError('Product does not track stock');
 }
+export type OnlineOrderStockInput = {locationId:string;productId:string;quantity:string;referenceId:string};
+// Removes stock for an online order line when the order ships. Bulk stock comes from bins with available stock, in bin code order.
+export async function onlineOrderStock(trx:Transaction<unknown>,p:Principal,input:OnlineOrderStockInput):Promise<void> {
+  const prod=await product(trx,p,input.productId,true);
+  await stockLock(trx,p,input.locationId,input.productId);
+  const qty=Number(input.quantity);
+  if(prod.product_type==='part_bulk') {
+    const levels=(await sql<{id:string;bin_id:string|null;available:string}>`SELECT s.id,s.bin_id,
+      (s.quantity_on_hand-COALESCE((SELECT sum(r.quantity) FROM stock_reservations r WHERE r.location_id=s.location_id AND r.product_id=s.product_id AND r.bin_id IS NOT DISTINCT FROM s.bin_id AND inventory_unit_id IS NULL AND status='active'),0))::text AS available
+      FROM stock_levels s LEFT JOIN bins b ON b.id=s.bin_id AND b.location_id=s.location_id
+      WHERE s.organization_id=${p.orgId} AND s.location_id=${input.locationId} AND s.product_id=${input.productId}
+      ORDER BY b.code NULLS LAST,s.bin_id NULLS LAST`.execute(trx)).rows;
+    const plan:{id:string;binId:string|null;take:string}[]=[];
+    let remaining=qty;
+    for(const level of levels) {
+      if(remaining<=0) break;
+      const available=Number(level.available);
+      if(available<=0) continue;
+      const take=Math.min(available,remaining);
+      plan.push({id:level.id,binId:level.bin_id,take:String(Number(take.toFixed(3)))});
+      remaining=Number((remaining-take).toFixed(3));
+    }
+    if(remaining>0) throw new PlatformError('Insufficient available stock',409);
+    const avg=await cost(trx,p,input.locationId,input.productId);
+    for(const item of plan) {
+      const updated=await sql`UPDATE stock_levels SET quantity_on_hand=quantity_on_hand-${item.take}::numeric,updated_at=now()
+        WHERE id=${item.id} AND quantity_on_hand>=${item.take}::numeric RETURNING id`.execute(trx);
+      if(!updated.rows.length) throw new PlatformError('Insufficient available stock',409);
+      await movement(trx,p,input.locationId,input.productId,item.binId,null,'online_sale',`-${item.take}`,avg,null,'online_order',input.referenceId,null);
+    }
+    return;
+  }
+  if(prod.product_type==='part_serialized') {
+    if(!Number.isInteger(qty)) throw new PlatformError('Serialized online order lines need a whole quantity',409);
+    const units=(await sql<{id:string;bin_id:string|null}>`SELECT id,bin_id FROM inventory_units
+      WHERE organization_id=${p.orgId} AND location_id=${input.locationId} AND product_id=${input.productId} AND status='in_stock'
+      ORDER BY received_at,id LIMIT ${Math.trunc(qty)}`.execute(trx)).rows;
+    if(units.length<qty) throw new PlatformError('Insufficient available stock',409);
+    const avg=await cost(trx,p,input.locationId,input.productId);
+    for(const unit of units) {
+      const updated=await sql`UPDATE inventory_units SET status='sold' WHERE id=${unit.id} AND status='in_stock' RETURNING id`.execute(trx);
+      if(!updated.rows.length) throw new PlatformError('Unit not available',409);
+      await movement(trx,p,input.locationId,input.productId,unit.bin_id,unit.id,'online_sale','-1',avg,null,'online_order',input.referenceId,null);
+    }
+    return;
+  }
+  // Service and non-inventory products do not track stock.
+}
 // Puts a sold item back into sellable stock. Restock only; defective items use posDefectiveUnit.
 export async function posRestockStock(trx:Transaction<unknown>,p:Principal,input:PosStockInput,sourceCost:string):Promise<void> {
   const prod=await product(trx,p,input.productId,true);

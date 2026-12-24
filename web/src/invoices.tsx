@@ -19,9 +19,12 @@ type DepositApplication = {
   id: string; deposit_id: string; invoice_id: string; amount: string; method: string; reference: string | null;
   deposit_created_at: string; created_at: string;
 };
+type DepositRefund = {
+  id: string; deposit_id: string; amount: string; method: string; reference: string | null; created_at: string;
+};
 type Deposit = {
   id: string; customer_id: string | null; amount: string; method: string; reference: string | null;
-  applied: string; remaining: string; created_at: string;
+  applied: string; refunded: string; remaining: string; refunds: DepositRefund[]; created_at: string;
 };
 type Delivery = {
   id: string; to_email: string; subject: string; status: 'pending' | 'sending' | 'sent' | 'failed'; attempts: number;
@@ -64,6 +67,10 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
   const [depositReference, setDepositReference] = useState('');
   const [applyDepositId, setApplyDepositId] = useState('');
   const [applyDepositAmount, setApplyDepositAmount] = useState('');
+  const [refundDepositId, setRefundDepositId] = useState('');
+  const [refundAmount, setRefundAmount] = useState('');
+  const [refundMethod, setRefundMethod] = useState('cash');
+  const [refundReference, setRefundReference] = useState('');
   const [voidReason, setVoidReason] = useState('');
   const [emailTo, setEmailTo] = useState('');
   const [emailNote, setEmailNote] = useState('');
@@ -107,6 +114,9 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
     setDepositCustomerId('');
     setDepositAmount('');
     setDepositReference('');
+    setRefundDepositId('');
+    setRefundAmount('');
+    setRefundReference('');
     reload(controller.signal).catch(err => { if (!controller.signal.aborted) setError(msg(err)); });
     return () => controller.abort();
   }, [locationId, canTax]);
@@ -165,6 +175,10 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
   const appliedDepositTotal = selected
     ? (selected.deposits.reduce((sum, deposit) => sum + Math.round(Number(deposit.amount) * 100), 0) / 100).toFixed(2)
     : '0.00';
+  const refundableDeposits = deposits.filter(deposit => Number(deposit.remaining) > 0);
+  const depositRefunds = deposits
+    .flatMap(deposit => deposit.refunds.map(refund => ({ deposit, refund })))
+    .sort((a, b) => new Date(b.refund.created_at).getTime() - new Date(a.refund.created_at).getTime());
 
   return <main className="page">
     <h1>Invoices and tax</h1>
@@ -345,7 +359,7 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
 
       <section>
         <h2>Deposits</h2>
-        <p>Record a deposit before or after an invoice. Apply it on an invoice to reduce the balance due.</p>
+        <p>Record a deposit before or after an invoice. Apply it on an invoice to reduce the balance due. Refund any unapplied balance back to the customer.</p>
         {canWrite && <form onSubmit={(event) => { event.preventDefault(); if (!locationId) return; void run(async () => {
           await request<Deposit>('/api/v1/invoice-deposits', json('POST', {
             location_id: locationId, amount: depositAmount, method: depositMethod,
@@ -367,12 +381,50 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
           <button type="submit" disabled={busy}>Record deposit</button>
         </form>}
         {deposits.length === 0 ? <p>No deposits at this location.</p> :
-          <table><thead><tr><th>Customer</th><th>Amount</th><th>Applied</th><th>Remaining</th><th>Method</th><th>Reference</th><th>Created</th></tr></thead><tbody>
+          <table><thead><tr><th>Customer</th><th>Amount</th><th>Applied</th><th>Refunded</th><th>Remaining</th><th>Method</th><th>Reference</th><th>Created</th></tr></thead><tbody>
             {deposits.map(deposit => <tr key={deposit.id}>
-              <td>{customerName(deposit.customer_id)}</td><td>{deposit.amount}</td><td>{deposit.applied}</td><td>{deposit.remaining}</td>
+              <td>{customerName(deposit.customer_id)}</td><td>{deposit.amount}</td><td>{deposit.applied}</td><td>{deposit.refunded}</td><td>{deposit.remaining}</td>
               <td>{deposit.method}</td><td>{deposit.reference ?? '-'}</td><td>{new Date(deposit.created_at).toLocaleString()}</td>
             </tr>)}
           </tbody></table>}
+        {canWrite && <>
+          <h3>Refund unapplied deposit</h3>
+          {refundableDeposits.length === 0 ? <p>No deposits with an unapplied balance to refund.</p> :
+            <form onSubmit={(event) => { event.preventDefault(); void run(async () => {
+              await request<DepositRefund>(`/api/v1/invoice-deposits/${encodeURIComponent(refundDepositId)}/refunds`, json('POST', {
+                amount: refundAmount, method: refundMethod,
+                ...(refundReference ? { reference: refundReference } : {}),
+              }));
+              setRefundDepositId(''); setRefundAmount(''); setRefundReference('');
+            }, 'Deposit refunded.'); }}>
+              <label>Deposit<select required value={refundDepositId} onChange={(e) => {
+                const id = e.target.value;
+                setRefundDepositId(id);
+                const chosen = deposits.find(deposit => deposit.id === id);
+                if (chosen) setRefundAmount(chosen.remaining);
+              }}>
+                <option value="" disabled>Choose a deposit</option>
+                {refundableDeposits.map(deposit => <option key={deposit.id} value={deposit.id}>
+                  {customerName(deposit.customer_id)} - {deposit.method} {deposit.amount} ({deposit.remaining} unapplied)
+                </option>)}
+              </select></label>
+              <label>Amount<input inputMode="decimal" value={refundAmount} onChange={(e) => setRefundAmount(e.target.value)} required /></label>
+              <label>Refund method<select value={refundMethod} onChange={(e) => setRefundMethod(e.target.value)}>
+                <option value="cash">Cash</option><option value="card">Card</option><option value="check">Check</option>
+                <option value="bank_transfer">Bank transfer</option><option value="other">Other</option>
+              </select></label>
+              <label>Reference<input value={refundReference} onChange={(e) => setRefundReference(e.target.value)} /></label>
+              <button type="submit" disabled={busy || !refundDepositId}>Refund deposit</button>
+            </form>}
+          <h3>Deposit refund ledger</h3>
+          {depositRefunds.length === 0 ? <p>No deposit refunds at this location.</p> :
+            <table><thead><tr><th>Refunded</th><th>Customer</th><th>Amount</th><th>Method</th><th>Reference</th></tr></thead><tbody>
+              {depositRefunds.map(({ deposit, refund }) => <tr key={refund.id}>
+                <td>{new Date(refund.created_at).toLocaleString()}</td><td>{customerName(deposit.customer_id)}</td>
+                <td>{refund.amount}</td><td>{refund.method}</td><td>{refund.reference ?? '-'}</td>
+              </tr>)}
+            </tbody></table>}
+        </>}
       </section>
 
       <section>

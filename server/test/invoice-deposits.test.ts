@@ -237,23 +237,97 @@ describe('invoice deposits', () => {
     expect(voidApply.statusCode).toBe(409);
     expect(voidApply.json().error).toBe('Invoice is void');
 
-    // Deposits and applications are immutable in the database.
+    // Refunds only touch the unapplied deposit balance and append ledger entries.
+    const refundableRes = await counterInject({
+      method: 'POST', url: '/api/v1/invoice-deposits',
+      payload: { location_id: branch, customer_id: customerId, amount: '50.00', method: 'cash', reference: 'REF-DEP' },
+    });
+    expect(refundableRes.statusCode).toBe(201);
+    const refundableResBody = refundableRes.json();
+    expect(refundableResBody).toMatchObject({ applied: '0.00', refunded: '0.00', remaining: '50.00', refunds: [] });
+    const refundableId: string = refundableResBody.id;
+    const refundUrl = `/api/v1/invoice-deposits/${refundableId}/refunds`;
+    expect((await server.inject({ method: 'POST', url: refundUrl, headers: { origin: 'http://localhost:80' }, payload: { amount: '20.00', method: 'cash' } })).statusCode).toBe(401);
+    expect((await techInject({ method: 'POST', url: refundUrl, payload: { amount: '20.00', method: 'cash' } })).statusCode).toBe(403);
+    expect((await otherCounterInject({ method: 'POST', url: refundUrl, payload: { amount: '20.00', method: 'cash' } })).statusCode).toBe(403);
+    expect((await counterInject({ method: 'POST', url: `/api/v1/invoice-deposits/${otherDepositId}/refunds`, payload: { amount: '5.00', method: 'cash' } })).statusCode).toBe(403);
+    expect((await counterInject({ method: 'POST', url: '/api/v1/invoice-deposits/00000000-0000-4000-8000-000000000000/refunds', payload: { amount: '5.00', method: 'cash' } })).statusCode).toBe(404);
+    expect((await counterInject({ method: 'POST', url: refundUrl, payload: { amount: '0.00', method: 'cash' } })).statusCode).toBe(400);
+    expect((await counterInject({ method: 'POST', url: refundUrl, payload: { amount: '-5.00', method: 'cash' } })).statusCode).toBe(400);
+    expect((await counterInject({ method: 'POST', url: refundUrl, payload: { amount: '5.00', method: 'bitcoin' } })).statusCode).toBe(400);
+
+    const refundRes = await counterInject({ method: 'POST', url: refundUrl, payload: { amount: '20.00', method: 'cash', reference: 'REF-1' } });
+    expect(refundRes.statusCode).toBe(201);
+    const refund = refundRes.json();
+    expect(refund).toMatchObject({ location_id: branch, deposit_id: refundableId, amount: '20.00', method: 'cash', reference: 'REF-1' });
+    expect(refund.refunded_by).toBeTruthy();
+    const refundId: string = refund.id;
+    const afterFirstRefund = (await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).json()
+      .find((row: { id: string }) => row.id === refundableId);
+    expect(afterFirstRefund).toMatchObject({ amount: '50.00', applied: '0.00', refunded: '20.00', remaining: '30.00' });
+    expect(afterFirstRefund.refunds).toHaveLength(1);
+    expect(afterFirstRefund.refunds[0]).toMatchObject({ id: refundId, deposit_id: refundableId, amount: '20.00', method: 'cash', reference: 'REF-1' });
+
+    const overRefund = await counterInject({ method: 'POST', url: refundUrl, payload: { amount: '30.01', method: 'cash' } });
+    expect(overRefund.statusCode).toBe(409);
+    expect(overRefund.json().error).toContain('unapplied');
+    expect((await counterInject({ method: 'POST', url: refundUrl, payload: { amount: '10.00', method: 'card', reference: 'REF-2' } })).statusCode).toBe(201);
+    const afterSecondRefund = (await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).json()
+      .find((row: { id: string }) => row.id === refundableId);
+    expect(afterSecondRefund).toMatchObject({ refunded: '30.00', remaining: '20.00' });
+    expect(afterSecondRefund.refunds).toHaveLength(2);
+
+    // Applying respects refunded money; refunding cannot touch applied money.
+    const applyRefundable = await counterInject({ method: 'POST', url: `/api/v1/invoices/${secondInvoiceId}/deposits`, payload: { deposit_id: refundableId, amount: '20.00' } });
+    expect(applyRefundable.statusCode).toBe(200);
+    expect(applyRefundable.json()).toMatchObject({ balance_due: '120.00' });
+    const afterRefundApply = (await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).json()
+      .find((row: { id: string }) => row.id === refundableId);
+    expect(afterRefundApply).toMatchObject({ applied: '20.00', refunded: '30.00', remaining: '0.00' });
+    const refundApplied = await counterInject({ method: 'POST', url: refundUrl, payload: { amount: '0.01', method: 'cash' } });
+    expect(refundApplied.statusCode).toBe(409);
+    expect(refundApplied.json().error).toContain('unapplied');
+    const applyAfterRefunds = await counterInject({ method: 'POST', url: `/api/v1/invoices/${secondInvoiceId}/deposits`, payload: { deposit_id: refundableId, amount: '0.01' } });
+    expect(applyAfterRefunds.statusCode).toBe(409);
+    expect(applyAfterRefunds.json().error).toContain('remaining balance');
+
+    // Concurrent refunds cannot overdraw the unapplied balance.
+    const concurrentDepositRes = await counterInject({
+      method: 'POST', url: '/api/v1/invoice-deposits',
+      payload: { location_id: branch, customer_id: customerId, amount: '50.00', method: 'cash', reference: 'CONCURRENT-REF' },
+    });
+    expect(concurrentDepositRes.statusCode).toBe(201);
+    const concurrentDepositId: string = concurrentDepositRes.json().id;
+    const concurrentRefunds = await Promise.all([0, 1].map(() => counterInject({
+      method: 'POST', url: `/api/v1/invoice-deposits/${concurrentDepositId}/refunds`, payload: { amount: '30.00', method: 'cash' },
+    })));
+    expect(concurrentRefunds.map(response => response.statusCode).sort()).toEqual([201, 409]);
+    const afterConcurrentRefunds = (await techInject({ method: 'GET', url: `/api/v1/invoice-deposits?location_id=${branch}` })).json()
+      .find((row: { id: string }) => row.id === concurrentDepositId);
+    expect(afterConcurrentRefunds).toMatchObject({ refunded: '30.00', remaining: '20.00' });
+    expect(afterConcurrentRefunds.refunds).toHaveLength(1);
+
+    // Deposits, applications, and refunds are immutable in the database.
     await expect(sql`UPDATE invoice_deposits SET amount=1 WHERE id=${customerDepositId}`.execute(database)).rejects.toThrow(/immutable/);
     await expect(sql`DELETE FROM invoice_deposits WHERE id=${customerDepositId}`.execute(database)).rejects.toThrow(/immutable/);
     await expect(sql`UPDATE invoice_deposit_applications SET amount=1 WHERE id=${applicationId}`.execute(database)).rejects.toThrow(/immutable/);
     await expect(sql`DELETE FROM invoice_deposit_applications WHERE id=${applicationId}`.execute(database)).rejects.toThrow(/immutable/);
+    await expect(sql`UPDATE invoice_deposit_refunds SET amount=1 WHERE id=${refundId}`.execute(database)).rejects.toThrow(/immutable/);
+    await expect(sql`DELETE FROM invoice_deposit_refunds WHERE id=${refundId}`.execute(database)).rejects.toThrow(/immutable/);
 
     // P&L counts applied deposits as invoice receipts when applied and excludes unapplied deposits.
-    // Invoice1: 90.00 deposits + 10.00 payment. Invoice2: 60.00 deposit. Other invoice: 20.00 deposit. Voided invoice excluded.
+    // Invoice1: 90.00 deposits + 10.00 payment. Invoice2: 60.00 + 20.00 deposits. Other invoice: 20.00 deposit.
+    // Refunds of unapplied deposit money are not revenue and do not change the P&L. Voided invoices are excluded.
     const pnl = await inject({ method: 'GET', url: `/api/v1/reports/pnl?location_id=${branch}&from=2000-01-01&to=2100-01-01` });
     expect(pnl.statusCode).toBe(200);
     expect(pnl.json()).toMatchObject({
-      revenue: '180.00', cogs: '0.00', expenses: '0.00', net: '180.00',
-      detail: { invoice_payments_received: '180.00', invoice_revenue_ex_tax: '180.00' },
+      revenue: '200.00', cogs: '0.00', expenses: '0.00', net: '200.00',
+      detail: { invoice_payments_received: '200.00', invoice_revenue_ex_tax: '200.00' },
     });
 
     const audited = (await sql<{ action: string }>`SELECT action FROM audit_logs WHERE action LIKE 'invoice.deposit.%'`.execute(database)).rows.map(row => row.action);
     expect(audited).toContain('invoice.deposit.create');
     expect(audited).toContain('invoice.deposit.apply');
+    expect(audited).toContain('invoice.deposit.refund');
   }, 60_000);
 });

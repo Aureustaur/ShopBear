@@ -5,8 +5,8 @@ import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import { productTypes, taxLevels } from './tax.js';
 import {
-  createInvoiceInput, createPaymentInput, voidInvoiceInput, createDepositInput, applyDepositInput,
-  listInvoices, createInvoice, getInvoice, addInvoicePayment, voidInvoice, listInvoiceDeposits, createInvoiceDeposit, applyInvoiceDeposit,
+  createInvoiceInput, createPaymentInput, voidInvoiceInput, createDepositInput, applyDepositInput, refundDepositInput,
+  listInvoices, createInvoice, getInvoice, addInvoicePayment, voidInvoice, listInvoiceDeposits, createInvoiceDeposit, applyInvoiceDeposit, refundInvoiceDeposit,
 } from './invoices.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -48,6 +48,10 @@ const depositBody = obj({
   reference: { type: ['string', 'null'], maxLength: 4000 },
 }, ['location_id', 'amount', 'method']);
 const depositApplicationBody = obj({ deposit_id: id, amount: positiveMoneySchema }, ['deposit_id', 'amount']);
+const refundBody = obj({
+  amount: positiveMoneySchema, method: { type: 'string', enum: [...paymentMethods] },
+  reference: { type: ['string', 'null'], maxLength: 4000 },
+}, ['amount', 'method']);
 
 const invoiceLineResponse = obj({
   id, organization_id: id, location_id: id, invoice_id: id, line_no: { type: 'integer' }, product_id: nullableId,
@@ -64,10 +68,15 @@ const paymentResponse = obj({
 const voidResponse = obj({
   id, organization_id: id, location_id: id, invoice_id: id, reason: nullableString, voided_by: nullableId, created_at: timestamp,
 }, ['id', 'organization_id', 'location_id', 'invoice_id', 'reason', 'voided_by', 'created_at'], true);
+const refundResponse = obj({
+  id, organization_id: id, location_id: id, deposit_id: id, amount: numericString, method: str, reference: nullableString,
+  refunded_by: nullableId, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'deposit_id', 'amount', 'method', 'reference', 'refunded_by', 'created_at'], true);
 const depositResponse = obj({
   id, organization_id: id, location_id: id, customer_id: nullableId, amount: numericString, method: str, reference: nullableString,
-  applied: numericString, remaining: numericString, created_by: nullableId, created_at: timestamp,
-}, ['id', 'organization_id', 'location_id', 'customer_id', 'amount', 'method', 'reference', 'applied', 'remaining', 'created_by', 'created_at'], true);
+  applied: numericString, refunded: numericString, remaining: numericString, refunds: arrayOf(refundResponse),
+  created_by: nullableId, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'customer_id', 'amount', 'method', 'reference', 'applied', 'refunded', 'remaining', 'refunds', 'created_by', 'created_at'], true);
 const depositApplicationResponse = obj({
   id, organization_id: id, location_id: id, deposit_id: id, invoice_id: id, amount: numericString, method: str, reference: nullableString,
   deposit_created_at: timestamp, applied_by: nullableId, created_at: timestamp,
@@ -108,6 +117,8 @@ export async function registerInvoiceRoutes(app: FastifyInstance, db: Kysely<unk
     listInvoiceDeposits(db, actorOf(request), locationInput.parse(request.query).location_id));
   app.post('/api/v1/invoice-deposits', { schema: { summary: 'Record a customer or walk-in deposit held for future invoices', body: depositBody, response: result(depositResponse, 201) } }, async (request, reply) =>
     reply.code(201).send(await createInvoiceDeposit(db, actorOf(request), createDepositInput.parse(request.body))));
+  app.post('/api/v1/invoice-deposits/:id/refunds', { schema: { summary: 'Refund the unapplied balance of a customer deposit', params, body: refundBody, response: result(refundResponse, 201) } }, async (request, reply) =>
+    reply.code(201).send(await refundInvoiceDeposit(db, actorOf(request), parsedId(request), refundDepositInput.parse(request.body))));
   app.post('/api/v1/invoices/:id/void', { schema: { summary: 'Void an invoice without changing its snapshot', params, body: voidBody, response: result(invoiceResponse) } }, async request =>
     voidInvoice(db, actorOf(request), parsedId(request), voidInvoiceInput.parse(request.body ?? {})));
 }

@@ -104,7 +104,7 @@ export async function pnlReport(db: Kysely<unknown>, p: Principal | null, q: Per
     },
     expenses_by_category: expenses,
     notes: [
-      'Revenue is POS sales minus POS refunds minus net POS tax (sales tax less refund tax), plus invoice payments and applied deposits with the tax share removed. Unapplied deposits are excluded.',
+      'Revenue is POS sales minus POS refunds minus net POS tax (sales tax less refund tax), plus invoice payments and applied deposits with the tax share removed. Unapplied deposits and refunds of unapplied deposits are excluded.',
       'COGS counts POS sale cost, minus cost of items restocked on refund, plus invoice line cost for invoices paid in the range.',
       'Voided expenses are excluded.',
     ],

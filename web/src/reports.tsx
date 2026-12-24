@@ -16,6 +16,10 @@ type TaxRow = {
   invoice_taxable_base: string; invoice_tax_collected: string; pos_taxable_base: string; pos_tax_collected: string; pos_sale_count: number;
 };
 type TaxReport = { rows: TaxRow[]; total_tax_collected: string; note: string };
+type FilingForms = {
+  location_name: string; from: string; to: string; form_count: number;
+  forms: TaxRow[]; total_tax_collected: string; note: string;
+};
 type ValuationRow = { sku: string; name: string; bulk_quantity: string; average_cost: string; serialized_units: number; value: string };
 type Valuation = { rows: ValuationRow[]; total_value: string; method: string };
 
@@ -91,6 +95,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [draft, setDraft] = useState({ expense_date: today(), vendor_id: '', category: 'other', description: '', amount: '', tax_amount: '' });
   const [pnl, setPnl] = useState<Pnl | null>(null);
   const [tax, setTax] = useState<TaxReport | null>(null);
+  const [filings, setFilings] = useState<FilingForms | null>(null);
   const [valuation, setValuation] = useState<Valuation | null>(null);
   const [asOf, setAsOf] = useState(today());
   const [error, setError] = useState<string | null>(null);
@@ -141,11 +146,12 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   async function loadReports() {
     if (!locationId) return;
     await run(async () => {
-      const [p, t] = await Promise.all([
+      const [p, t, f] = await Promise.all([
         request<Pnl>(`/api/v1/reports/pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<TaxReport>(`/api/v1/reports/tax-liability?location_id=${locationId}&from=${from}&to=${to}`),
+        request<FilingForms>(`/api/v1/reports/tax-filings?location_id=${locationId}&from=${from}&to=${to}`),
       ]);
-      setPnl(p); setTax(t);
+      setPnl(p); setTax(t); setFilings(f);
       setValuation(await request<Valuation>(`/api/v1/reports/inventory-valuation?location_id=${locationId}&as_of=${asOf}`));
     });
   }
@@ -205,6 +211,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           <button type="button" onClick={() => void loadReports()} disabled={busy}>Run P&amp;L and tax report</button>
           {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax CSV</a>}
+          {locationId && <a href={`/api/v1/reports/tax-filings/print?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`} target="_blank" rel="noopener noreferrer">Open tax filing forms</a>}
         </div>
         {pnl && <section aria-label="P and L summary">
           <h3>P&amp;L summary</h3>
@@ -225,6 +232,20 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             </tr>)}</tbody>
           </table>
           <p>Total: {tax.total_tax_collected}. {tax.note}</p>
+        </section>}
+        {filings && <section aria-label="Tax filing forms">
+          <h3>Sales tax filing forms</h3>
+          {filings.forms.length === 0 ? <p>No tax collected in this period.</p> :
+            <table>
+              <thead><tr><th>Level</th><th>Jurisdiction</th><th>Rate</th><th>Invoice taxable sales</th><th>Invoice tax</th><th>POS taxable sales (net)</th><th>POS tax (net)</th><th>Total taxable sales</th><th>Total tax due</th></tr></thead>
+              <tbody>{filings.forms.map(form => <tr key={`${form.jurisdiction_level}-${form.jurisdiction_name}-${form.rate}`}>
+                <td>{form.jurisdiction_level}</td><td>{form.jurisdiction_name}</td><td>{form.rate}</td>
+                <td>{form.invoice_taxable_base}</td><td>{form.invoice_tax_collected}</td>
+                <td>{form.pos_taxable_base}</td><td>{form.pos_tax_collected}</td>
+                <td>{form.taxable_base}</td><td>{form.tax_collected}</td>
+              </tr>)}</tbody>
+            </table>}
+          <p>{filings.form_count} filing form(s). Total tax due: {filings.total_tax_collected}. {filings.note}</p>
         </section>}
         <h3>Inventory valuation</h3>
         <label className="field">As of<input type="date" value={asOf} onChange={event => setAsOf(event.target.value)} /></label>

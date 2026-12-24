@@ -1,7 +1,8 @@
 import { sql, type Kysely } from 'kysely';
 import { z } from 'zod';
 import { requirePermission, type Principal } from './auth.js';
-import { PlatformError, uuid } from './platform.js';
+import { PlatformError, getBranding, uuid } from './platform.js';
+import { taxFilingCsp, taxFilingHtml } from './tax-filing.js';
 
 type Row = Record<string, unknown>;
 
@@ -13,8 +14,11 @@ const isoDate = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date as YY
 
 export const periodQuery = z.object({ location_id: uuid, from: isoDate.optional(), to: isoDate.optional() }).strict();
 export const valuationQuery = z.object({ location_id: uuid, as_of: isoDate.optional() }).strict();
+export const filingQuery = z.object({ location_id: uuid, from: isoDate, to: isoDate }).strict()
+  .refine(q => q.from <= q.to, 'from must not be after to');
 export type PeriodQuery = z.infer<typeof periodQuery>;
 export type ValuationQuery = z.infer<typeof valuationQuery>;
+export type FilingQuery = z.infer<typeof filingQuery>;
 
 // Money sums use whole cents in SQL (numeric), so the result has no float drift.
 const DEFAULT_FROM = '0001-01-01';
@@ -179,6 +183,30 @@ export async function taxLiabilityReport(db: Kysely<unknown>, p: Principal | nul
     location_id: q.location_id, from: q.from ?? null, to: q.to ?? null, rows, total_tax_collected: total.toFixed(2),
     note: 'Invoice and POS tax snapshots. Voided invoices are excluded. POS amounts are net of refunds.',
   };
+}
+
+const FILING_NOTE = 'Prepared from frozen invoice and POS tax snapshots. Voided invoices are excluded and POS amounts are net of refunds. This worksheet is not an official government form; confirm amounts and format with the tax authority before filing.';
+
+export async function taxFilingForms(db: Kysely<unknown>, p: Principal | null, q: FilingQuery): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await taxLiabilityReport(db, p, { location_id: q.location_id, from: q.from, to: q.to });
+  const location = (await sql<{ name: string }>`SELECT name FROM locations
+    WHERE organization_id=${p.orgId} AND id=${q.location_id}`.execute(db)).rows[0];
+  const forms = Array.isArray(report.rows) ? report.rows as Row[] : [];
+  return {
+    location_id: q.location_id, location_name: location?.name ?? '', from: q.from, to: q.to,
+    generated_at: new Date().toISOString(), form_count: forms.length, forms,
+    total_tax_collected: report.total_tax_collected ?? '0.00', note: FILING_NOTE,
+  };
+}
+
+export async function taxFilingPacket(db: Kysely<unknown>, p: Principal | null, q: FilingQuery): Promise<{ html: string; filename: string; csp: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const packet = await taxFilingForms(db, p, q);
+  const branding = await getBranding(db, q.location_id);
+  const location = (await sql<Row>`SELECT name, address_line1, address_line2, city, region, county, postal_code, country, phone, email
+    FROM locations WHERE organization_id=${p.orgId} AND id=${q.location_id}`.execute(db)).rows[0] ?? {};
+  return { html: taxFilingHtml(packet, branding, location), filename: `tax-filing-${q.from}-${q.to}.html`, csp: taxFilingCsp };
 }
 
 // CSV export helper: quotes commas, quotes, and newlines, and blocks spreadsheet formulas in text cells.

@@ -8,6 +8,7 @@ import { createDatabase } from '../src/database.js';
 import { migrate } from '../src/migrations.js';
 import { seed } from '../src/seed.js';
 import { createFirstAdmin } from '../src/first-admin.js';
+import { taxFilingCsp } from '../src/tax-filing.js';
 
 // A new database on the dedicated test server keeps this file independent of other workers.
 const testUrl = process.env.TEST_DATABASE_URL;
@@ -85,6 +86,10 @@ describe('POS sales tax and refund tax integration', () => {
       { level: 'county', name: 'Test County', rate: '0.05', effective_from: '2020-01-01' },
     ] } });
     expect(rules.statusCode).toBe(200);
+    expect((await inject({
+      method: 'PUT', url: '/api/v1/settings/branding',
+      payload: { location_id: null, brand_name: 'Tax Filing Shop', tax_id: 'TF-123', invoice_footer: 'Tax filing footer' },
+    })).statusCode).toBe(200);
 
     const belt = await inject({ method: 'POST', url: '/api/v1/inventory/products', payload: { sku: 'PTAX-BELT', name: 'Taxed belt', product_type: 'part_bulk', default_sale_price: '20.00', default_cost: '5.0000' } });
     expect(belt.statusCode).toBe(201);
@@ -168,6 +173,65 @@ describe('POS sales tax and refund tax integration', () => {
       { jurisdiction_level: 'state', jurisdiction_name: 'CA', rate: '0.100000', taxable_base: '20.00', tax_collected: '2.00', invoice_count: 0, invoice_taxable_base: '0.00', invoice_tax_collected: '0.00', pos_taxable_base: '20.00', pos_tax_collected: '2.00', pos_sale_count: 2 },
       { jurisdiction_level: 'county', jurisdiction_name: 'Test County', rate: '0.050000', taxable_base: '20.00', tax_collected: '1.00', invoice_count: 0, invoice_taxable_base: '0.00', invoice_tax_collected: '0.00', pos_taxable_base: '20.00', pos_tax_collected: '1.00', pos_sale_count: 2 },
     ]);
+
+    // Tax filing forms: RBAC, required valid date range, form data, totals, and print view headers/content.
+    const filingUrl = `/api/v1/reports/tax-filings?location_id=${location}&from=2000-01-01&to=2100-01-01`;
+    expect((await server.inject({ method: 'GET', url: filingUrl })).statusCode).toBe(401);
+    expect((await techInject({ method: 'GET', url: filingUrl })).statusCode).toBe(403);
+    expect((await inject({ method: 'GET', url: `/api/v1/reports/tax-filings?location_id=${location}&from=2000-01-01` })).statusCode).toBe(400);
+    expect((await inject({ method: 'GET', url: `/api/v1/reports/tax-filings?location_id=${location}&from=bad&to=2100-01-01` })).statusCode).toBe(400);
+    expect((await inject({ method: 'GET', url: `/api/v1/reports/tax-filings?location_id=${location}&from=2100-01-01&to=2000-01-01` })).statusCode).toBe(400);
+    const filings = await inject({ method: 'GET', url: filingUrl });
+    expect(filings.statusCode).toBe(200);
+    expect(filings.json()).toMatchObject({ location_id: location, from: '2000-01-01', to: '2100-01-01', form_count: 2, total_tax_collected: '3.00' });
+    expect(filings.json().forms).toEqual(tax.json().rows);
+    expect(filings.json().note).toContain('not an official government form');
+    const printUrl = `/api/v1/reports/tax-filings/print?location_id=${location}&from=2000-01-01&to=2100-01-01`;
+    expect((await server.inject({ method: 'GET', url: printUrl })).statusCode).toBe(401);
+    expect((await techInject({ method: 'GET', url: printUrl })).statusCode).toBe(403);
+    const printRes = await inject({ method: 'GET', url: printUrl });
+    expect(printRes.statusCode).toBe(200);
+    expect(String(printRes.headers['content-type'])).toBe('text/html; charset=utf-8');
+    expect(printRes.headers['content-disposition']).toBe('inline; filename="tax-filing-2000-01-01-2100-01-01.html"');
+    expect(printRes.headers['content-security-policy']).toBe(taxFilingCsp);
+    expect(printRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(printRes.headers['cache-control']).toBe('private, no-store');
+    expect(taxFilingCsp).toContain("default-src 'none'");
+    expect(taxFilingCsp).toMatch(/script-src 'sha256-[A-Za-z0-9+/=]+'/);
+    const printHtml = printRes.body;
+    for (const text of ['@media print', 'Tax Filing Shop', 'TF-123', 'Tax filing footer', 'SALES TAX FILING FORM', 'CA', 'Test County', '20.00', '2.00', '1.00', '3.00', '2000-01-01', '2100-01-01', 'Print tax filing forms', 'not an official government form']) {
+      expect(printHtml).toContain(text);
+    }
+    expect(printHtml).toContain(filings.json().location_name);
+
+    // Empty period forms and HTML escaping for jurisdiction and location names.
+    const emptyBranchRes = await inject({ method: 'POST', url: '/api/v1/locations', payload: { name: 'Empty Filing Branch', code: 'EMPTYF' } });
+    expect(emptyBranchRes.statusCode).toBe(201);
+    const emptyBranch: string = emptyBranchRes.json().id;
+    const emptyFilings = await inject({ method: 'GET', url: `/api/v1/reports/tax-filings?location_id=${emptyBranch}&from=2026-01-01&to=2026-01-31` });
+    expect(emptyFilings.statusCode).toBe(200);
+    expect(emptyFilings.json()).toMatchObject({ form_count: 0, forms: [], total_tax_collected: '0.00' });
+    const emptyPrint = await inject({ method: 'GET', url: `/api/v1/reports/tax-filings/print?location_id=${emptyBranch}&from=2026-01-01&to=2026-01-31` });
+    expect(emptyPrint.statusCode).toBe(200);
+    expect(emptyPrint.body).toContain('No tax collected for this period');
+
+    const htmlBranchRes = await inject({ method: 'POST', url: '/api/v1/locations', payload: { name: 'Filing <Branch>', code: 'FILHTML', region: '<i>CA</i>' } });
+    expect(htmlBranchRes.statusCode).toBe(201);
+    const htmlBranch: string = htmlBranchRes.json().id;
+    expect((await inject({ method: 'PUT', url: '/api/v1/tax/rules', payload: { location_id: htmlBranch, rules: [
+      { level: 'state', name: '<i>CA</i>', rate: '0.1', effective_from: '2020-01-01' },
+    ] } })).statusCode).toBe(200);
+    const htmlInvoice = await inject({ method: 'POST', url: '/api/v1/invoices', payload: { location_id: htmlBranch, lines: [
+      { description: 'HTML tax line', product_type: 'part_bulk', quantity: '1', unit_price: '10.00' },
+    ] } });
+    expect(htmlInvoice.statusCode).toBe(201);
+    expect(htmlInvoice.json().tax_total).toBe('1.00');
+    const htmlPrint = await inject({ method: 'GET', url: `/api/v1/reports/tax-filings/print?location_id=${htmlBranch}&from=2000-01-01&to=2100-01-01` });
+    expect(htmlPrint.statusCode).toBe(200);
+    expect(htmlPrint.body).not.toContain('<i>CA</i>');
+    expect(htmlPrint.body).not.toContain('Filing <Branch>');
+    expect(htmlPrint.body).toContain('&lt;i&gt;CA&lt;/i&gt;');
+    expect(htmlPrint.body).toContain('Filing &lt;Branch&gt;');
 
     // P&L: 3 belts sold (60.00 ex-tax) minus 2 refunded (40.00 ex-tax) = revenue 20.00. COGS: 15.00 - 10.00 = 5.00.
     const pnl = await inject({ method: 'GET', url: `/api/v1/reports/pnl?location_id=${location}&from=2000-01-01&to=2100-01-01` });

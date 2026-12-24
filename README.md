@@ -125,7 +125,7 @@ flowchart TD
 * `server/src/backups.ts` & `backups-routes.ts` — Scheduled and manual local backups, retention, encrypted offsite upload with retries, and the admin console API.
 * `server/src/timeclock.ts` & `timeclock-routes.ts` — Shift clock with breaks and adjustments, payroll CSV export, job timers that add work-order labor lines, and tech efficiency summary.
 * `server/src/expenses.ts` & `expenses-routes.ts` — Append-only expense ledger with vendor, category, manager-only voids, and photo/PDF receipt uploads.
-* `server/src/reports.ts` & `reports-routes.ts` — Read-only P&L summary, tax liability by jurisdiction from invoice snapshots, inventory valuation at weighted average cost, and CSV export for P&L and tax liability.
+* `server/src/reports.ts`, `reports-routes.ts`, & `tax-filing.ts` — Read-only P&L summary, tax liability by jurisdiction from invoice snapshots, sales tax filing worksheets with a print-ready HTML packet, inventory valuation at weighted average cost, and CSV export for P&L and tax liability.
 * `web/src/procurement.tsx` — Vendors, reorder queue, purchase order, and receiving workspace.
 * `web/src/pos.tsx` — POS register, sale, return, and Z-report screen.
 * `web/src/invoices.tsx` — Invoice list, detail, payment, void, and tax settings workspace.
@@ -269,6 +269,10 @@ Each invoice downloads as a white-label PDF rendered from its frozen snapshot us
 
 Customer or walk-in deposits are recorded on the invoice page and can be applied to an invoice in part or in full. Applied deposits reduce the balance due, show on invoice views and documents, and count as invoice receipts in the P&L when applied. Unapplied deposits are not revenue. Refunds and unapplying deposits are not built.
 
+## Tax Filing Forms
+
+The reports page loads sales tax filing worksheets for the selected location and date range. Each form shows invoice taxable sales and tax, POS taxable sales and tax net of refunds, and total tax due. **Open tax filing forms** opens a print-ready, white-label HTML packet with one form per jurisdiction. The worksheets come from frozen invoice and POS tax snapshots and are not official government forms; confirm amounts and format with the tax authority before filing. E-filing and official form layouts are not built.
+
 Queued emails are stored in `invoice_deliveries` and sent by a background worker with up to five attempts and exponential backoff. Email delivery is optional. Configure the API server with:
 
 * `SMTP_HOST` — SMTP server host name or address. Required to send email.
@@ -290,8 +294,8 @@ See [ROADMAP.md](ROADMAP.md) for the full phased plan derived from [SPEC.md](SPE
 | :--- | :--- | :--- |
 | **Phase 1 Core** | Multi-location platform, branding/themes, auth/RBAC/PINs, CRM & assets, inventory & barcodes | In progress (`v0.1.0`) |
 | **Phase 1 Finish** | Work orders, job lifecycle, quotes, and estimates | Work orders, quotes, and sales tasks complete |
-| **Phase 2** | Procurement & receiving complete; OTC POS complete including store credit, logged cash-drawer kick, printable 40-column receipts with a print stylesheet, and network ESC/POS receipt printer settings with test print (USB/serial printers and printer discovery pending); tax engine, immutable invoice snapshots, POS sales tax with refund tax reversal, and white-label PDF, print view, and email invoice delivery complete, and invoice deposits complete (deposit refunds and tax filing forms pending); time clock and job timers complete (live sync, scheduling, and payroll processing pending) | In progress |
-| **Phase 3** | Expense ledger, receipt photo/PDF uploads, P&L and tax liability reports with CSV export, and inventory valuation complete (editing/recurring expenses, PDF report export, and tax filing forms pending); sales tasks; e-commerce inbound order webhook and fulfillment queue with stock deduction at ship (store connectors, outbound sync, retry queue, and shipping labels pending); automated backups and admin console (media backups, setup wizard, restore from the UI, and failure alerts pending) | In progress |
+| **Phase 2** | Procurement & receiving complete; OTC POS complete including store credit, logged cash-drawer kick, printable 40-column receipts with a print stylesheet, and network ESC/POS receipt printer settings with test print (USB/serial printers and printer discovery pending); tax engine, immutable invoice snapshots, POS sales tax with refund tax reversal, and white-label PDF, print view, and email invoice delivery complete, invoice deposits complete, and tax filing worksheets complete (deposit refunds, e-filing, and official form layouts pending); time clock and job timers complete (live sync, scheduling, and payroll processing pending) | In progress |
+| **Phase 3** | Expense ledger, receipt photo/PDF uploads, P&L and tax liability reports with CSV export, tax filing worksheets, and inventory valuation complete (editing/recurring expenses and PDF report export pending); sales tasks; e-commerce inbound order webhook and fulfillment queue with stock deduction at ship (store connectors, outbound sync, retry queue, and shipping labels pending); automated backups and admin console (media backups, setup wizard, restore from the UI, and failure alerts pending) | In progress |
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>
 

@@ -2,17 +2,20 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Kysely } from 'kysely';
 import { principal } from './auth-routes.js';
 import { PlatformError } from './platform.js';
-import { inventoryValuation, pnlCsv, pnlReport, periodQuery, taxLiabilityCsv, taxLiabilityReport, valuationQuery } from './reports.js';
+import { filingQuery, inventoryValuation, pnlCsv, pnlReport, periodQuery, taxFilingForms, taxFilingPacket, taxLiabilityCsv, taxLiabilityReport, valuationQuery } from './reports.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
 const str = { type: 'string' };
 const id = { type: 'string', format: 'uuid' };
 const numericString = { type: 'string', description: 'Decimal value returned as a string' };
 const dateString = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Date as YYYY-MM-DD' };
+const timestamp = { type: 'string', format: 'date-time' };
 const error = obj({ error: str }, ['error']);
 const errors = { 400: error, 401: error, 403: error, 404: error, 409: error, 503: error };
 const result = (schema: object, status = 200): Record<number, object> => ({ ...errors, [status]: schema });
+const arrayOf = (items: object) => ({ type: 'array', items });
 const periodQuerySchema = obj({ location_id: id, from: dateString, to: dateString }, ['location_id']);
+const filingQuerySchema = obj({ location_id: id, from: dateString, to: dateString }, ['location_id', 'from', 'to']);
 const valuationQuerySchema = obj({ location_id: id, as_of: dateString }, ['location_id']);
 
 const pnlResponse = obj({
@@ -26,6 +29,16 @@ const taxResponse = obj({
   rows: { type: 'array', items: obj({ jurisdiction_level: str, jurisdiction_name: str, rate: numericString, taxable_base: numericString, tax_collected: numericString, invoice_count: { type: 'integer' } }, [], true) },
   total_tax_collected: numericString, note: str,
 }, ['location_id', 'from', 'to', 'rows', 'total_tax_collected', 'note'], true);
+const filingFormResponse = obj({
+  jurisdiction_level: str, jurisdiction_name: str, rate: numericString, taxable_base: numericString, tax_collected: numericString,
+  invoice_count: { type: 'integer' }, invoice_taxable_base: numericString, invoice_tax_collected: numericString,
+  pos_taxable_base: numericString, pos_tax_collected: numericString, pos_sale_count: { type: 'integer' },
+}, ['jurisdiction_level', 'jurisdiction_name', 'rate', 'taxable_base', 'tax_collected', 'invoice_count',
+  'invoice_taxable_base', 'invoice_tax_collected', 'pos_taxable_base', 'pos_tax_collected', 'pos_sale_count'], true);
+const filingFormsResponse = obj({
+  location_id: id, location_name: str, from: str, to: str, generated_at: timestamp, form_count: { type: 'integer' },
+  forms: arrayOf(filingFormResponse), total_tax_collected: numericString, note: str,
+}, ['location_id', 'location_name', 'from', 'to', 'generated_at', 'form_count', 'forms', 'total_tax_collected', 'note'], true);
 const valuationResponse = obj({
   location_id: id, as_of: dateString,
   rows: { type: 'array', items: obj({ product_id: id, sku: str, name: str, bulk_quantity: numericString, average_cost: numericString, serialized_units: { type: 'integer' }, value: numericString }, [], true) },
@@ -45,6 +58,21 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     taxLiabilityReport(db, actorOf(request), periodQuery.parse(request.query)));
   app.get('/api/v1/reports/inventory-valuation', { schema: { summary: 'Inventory value at weighted average cost as of a date', querystring: valuationQuerySchema, response: result(valuationResponse) } }, async request =>
     inventoryValuation(db, actorOf(request), valuationQuery.parse(request.query)));
+  app.get('/api/v1/reports/tax-filings', {
+    schema: { summary: 'Sales tax filing forms by jurisdiction for a filing period', querystring: filingQuerySchema, response: result(filingFormsResponse) },
+  }, async request => taxFilingForms(db, actorOf(request), filingQuery.parse(request.query)));
+  app.get('/api/v1/reports/tax-filings/print', {
+    schema: { summary: 'View a print-ready sales tax filing packet', querystring: filingQuerySchema, response: { 200: { type: 'string', description: 'Printable HTML tax filing forms' }, ...errors } },
+  }, async (request, reply) => {
+    const { html, filename, csp } = await taxFilingPacket(db, actorOf(request), filingQuery.parse(request.query));
+    return reply
+      .header('Content-Type', 'text/html; charset=utf-8')
+      .header('Content-Disposition', `inline; filename="${filename}"`)
+      .header('Content-Security-Policy', csp)
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Cache-Control', 'private, no-store')
+      .send(html);
+  });
   app.get('/api/v1/reports/pnl.csv', {
     schema: { summary: 'Download the profit and loss summary as CSV', querystring: periodQuerySchema, response: { 200: { type: 'string', description: 'P&L CSV export with columns section, key, value, count' }, ...errors } },
   }, async (request, reply) => {

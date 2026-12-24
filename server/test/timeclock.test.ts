@@ -8,7 +8,7 @@ import { createDatabase } from '../src/database.js';
 import { migrate } from '../src/migrations.js';
 import { seed } from '../src/seed.js';
 import { createFirstAdmin } from '../src/first-admin.js';
-import { roundTimerMinutes, timerHours } from '../src/timeclock.js';
+import { roundTimerMinutes, timerHours, weeklyOvertimeSplit } from '../src/timeclock.js';
 
 // A new database on the dedicated test server keeps this file independent of other workers.
 const testUrl = process.env.TEST_DATABASE_URL;
@@ -189,14 +189,54 @@ describe('time clock and job timers integration', () => {
     expect(csv.statusCode).toBe(200);
     expect(csv.headers['content-type']).toContain('text/csv');
     const csvLines = csv.body.trim().split('\n');
-    expect(csvLines[0]).toBe('user,clocked_in,clocked_out,break_minutes,worked_minutes,adjustment_minutes,total_minutes');
+    expect(csvLines[0]).toBe('user,clocked_in,clocked_out,week_start,break_minutes,worked_minutes,adjustment_minutes,total_minutes,regular_minutes,overtime_minutes');
     expect(csvLines).toHaveLength(2);
     const cells = (csvLines[1] ?? '').split(',');
     expect(cells[0]).toBe('Time Tech');
     expect(cells[1]).toBe('2026-01-10T09:00:00.000Z');
     expect(cells[2]).toBe('2026-01-10T17:00:00.000Z');
-    expect(cells.slice(3)).toEqual(['30', '450', '10', '460']);
+    expect(cells[3]).toBe('2026-01-05');
+    expect(cells.slice(4)).toEqual(['30', '450', '10', '460', '460', '0']);
     expect((await managerInject({ method: 'GET', url: `/api/v1/timeclock/payroll.csv?location_id=${location}&from=2026-13-40` })).statusCode).toBe(400);
+
+    // Overtime rule: manager-only, defaults to 40 hours (2400 minutes), and validates the threshold.
+    expect((await techInject({ method: 'GET', url: `/api/v1/timeclock/overtime-rule?location_id=${location}` })).statusCode).toBe(403);
+    expect((await counterInject({ method: 'PUT', url: '/api/v1/timeclock/overtime-rule', payload: { location_id: location, weekly_threshold_minutes: 480 } })).statusCode).toBe(403);
+    const defaultRule = await managerInject({ method: 'GET', url: `/api/v1/timeclock/overtime-rule?location_id=${location}` });
+    expect(defaultRule.statusCode).toBe(200);
+    expect(defaultRule.json()).toMatchObject({ location_id: location, weekly_threshold_minutes: 2400, updated_by: null, updated_at: null });
+    for (const bad of [-1, 10081, 480.5]) {
+      expect((await managerInject({ method: 'PUT', url: '/api/v1/timeclock/overtime-rule', payload: { location_id: location, weekly_threshold_minutes: bad } })).statusCode).toBe(400);
+    }
+    const savedRule = await managerInject({ method: 'PUT', url: '/api/v1/timeclock/overtime-rule', payload: { location_id: location, weekly_threshold_minutes: 480 } });
+    expect(savedRule.statusCode).toBe(200);
+    expect(savedRule.json()).toMatchObject({ location_id: location, weekly_threshold_minutes: 480, updated_by: managerUserId });
+    expect(savedRule.json().updated_at).toBeTruthy();
+    const rereadRule = await managerInject({ method: 'GET', url: `/api/v1/timeclock/overtime-rule?location_id=${location}` });
+    expect(rereadRule.json()).toMatchObject({ weekly_threshold_minutes: 480, updated_by: managerUserId });
+
+    // Weekly split with a 480-minute threshold: 8h on Monday, then 3.5h on Tuesday with a 30-minute break,
+    // then 4h on Monday 2026-02-09 in a new week.
+    const overtimeShifts: { clockedIn: string; clockedOut: string; break?: [string, string] }[] = [
+      { clockedIn: '2026-02-02T08:00:00Z', clockedOut: '2026-02-02T16:00:00Z' },
+      { clockedIn: '2026-02-03T08:00:00Z', clockedOut: '2026-02-03T12:00:00Z', break: ['2026-02-03T10:00:00Z', '2026-02-03T10:30:00Z'] },
+      { clockedIn: '2026-02-09T08:00:00Z', clockedOut: '2026-02-09T12:00:00Z' },
+    ];
+    for (const shift of overtimeShifts) {
+      const inserted = (await sql<{ id: string }>`INSERT INTO shift_entries(organization_id, location_id, user_id, clocked_in_at, clocked_out_at, note)
+        VALUES (${orgId}, ${location}, ${techUserId}, ${shift.clockedIn}, ${shift.clockedOut}, 'Overtime test shift') RETURNING id`.execute(db)).rows[0];
+      if (!inserted) throw new Error('Overtime shift insert failed');
+      if (shift.break) await sql`INSERT INTO shift_breaks(organization_id, location_id, shift_entry_id, started_at, ended_at)
+        VALUES (${orgId}, ${location}, ${inserted.id}, ${shift.break[0]}, ${shift.break[1]})`.execute(db);
+    }
+    const overtimeCsv = await managerInject({ method: 'GET', url: `/api/v1/timeclock/payroll.csv?location_id=${location}&from=2026-02-02&to=2026-02-09` });
+    expect(overtimeCsv.statusCode).toBe(200);
+    const overtimeRows = overtimeCsv.body.trim().split('\n').map(line => line.split(','));
+    expect(overtimeRows.slice(1)).toEqual([
+      ['Time Tech', '2026-02-02T08:00:00.000Z', '2026-02-02T16:00:00.000Z', '2026-02-02', '0', '480', '0', '480', '480', '0'],
+      ['Time Tech', '2026-02-03T08:00:00.000Z', '2026-02-03T12:00:00.000Z', '2026-02-02', '30', '210', '0', '210', '0', '210'],
+      ['Time Tech', '2026-02-09T08:00:00.000Z', '2026-02-09T12:00:00.000Z', '2026-02-09', '0', '240', '0', '240', '240', '0'],
+    ]);
 
     // Job timers: start, duplicate rejection, wrong location, stop, rounding, and labor lines.
     const timer1 = await techInject({ method: 'POST', url: '/api/v1/timeclock/timers/start', payload: { work_order_id: workOrderId, note: 'First' } });
@@ -256,7 +296,7 @@ describe('time clock and job timers integration', () => {
 
     // Audit rows exist for time clock writes.
     const actions = (await sql<{ action: string }>`SELECT action FROM audit_logs`.execute(db)).rows.map(row => row.action);
-    for (const action of ['timeclock.shift.clock_in', 'timeclock.break.start', 'timeclock.break.end', 'timeclock.shift.clock_out', 'timeclock.shift.clock_out_other', 'timeclock.shift.adjust', 'timeclock.timer.start', 'timeclock.timer.stop']) {
+    for (const action of ['timeclock.shift.clock_in', 'timeclock.break.start', 'timeclock.break.end', 'timeclock.shift.clock_out', 'timeclock.shift.clock_out_other', 'timeclock.shift.adjust', 'timeclock.timer.start', 'timeclock.timer.stop', 'timeclock.overtime_rule.update']) {
       expect(actions).toContain(action);
     }
   }, 30_000);
@@ -273,5 +313,13 @@ describe('time clock and job timers integration', () => {
     expect(timerHours(6)).toBe('0.100');
     expect(timerHours(18)).toBe('0.300');
     expect(timerHours(60)).toBe('1.000');
+  });
+
+  it('splits weekly minutes into regular and overtime at the threshold', () => {
+    expect(weeklyOvertimeSplit(0, 480, 2400)).toEqual({ regular: 480, overtime: 0 });
+    expect(weeklyOvertimeSplit(2300, 200, 2400)).toEqual({ regular: 100, overtime: 100 });
+    expect(weeklyOvertimeSplit(2400, 60, 2400)).toEqual({ regular: 0, overtime: 60 });
+    expect(weeklyOvertimeSplit(0, 300, 0)).toEqual({ regular: 0, overtime: 300 });
+    expect(weeklyOvertimeSplit(100, -20, 2400)).toEqual({ regular: 0, overtime: 0 });
   });
 });

@@ -11,6 +11,7 @@ type CurrentShift = { shift: Shift | null; open_break: OpenBreak | null };
 type Timer = { id: string; work_order_id: string; work_order_number?: string; started_at: string; note: string | null };
 type WorkOrder = { id: string; number: string; stage: string; customer_name: string };
 type Efficiency = { user_id: string; user_name: string; timer_minutes: number; timer_hours: string; timer_count: number; labor_line_count: number };
+type OvertimeRule = { location_id: string; weekly_threshold_minutes: number; updated_by: string | null; updated_at: string | null };
 
 const json = (method: string, body?: unknown): RequestInit => ({ method, ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
 const msg = (error: unknown) => error instanceof Error ? error.message : 'Request failed.';
@@ -36,6 +37,7 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
   const [adjustShiftId, setAdjustShiftId] = useState('');
   const [adjustMinutes, setAdjustMinutes] = useState('');
   const [adjustReason, setAdjustReason] = useState('');
+  const [overtimeHours, setOvertimeHours] = useState('40');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -74,6 +76,15 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
     reload(controller.signal).catch(err => { if (!controller.signal.aborted) setError(msg(err)); });
     return () => controller.abort();
   }, [locationId, from, to, canManage]);
+
+  useEffect(() => {
+    if (!locationId || !canManage) return;
+    const controller = new AbortController();
+    request<OvertimeRule>(`/api/v1/timeclock/overtime-rule?location_id=${encodeURIComponent(locationId)}`, { signal: controller.signal })
+      .then(rule => { if (!controller.signal.aborted) setOvertimeHours(String(rule.weekly_threshold_minutes / 60)); })
+      .catch(err => { if (!controller.signal.aborted) setError(msg(err)); });
+    return () => controller.abort();
+  }, [locationId, canManage]);
 
   useEffect(() => { onBusyChange(busy); }, [busy, onBusyChange]);
 
@@ -188,6 +199,15 @@ export function Timeclock({ locationId, canWrite, canManage, request, onBusyChan
     {canManage && <section>
       <h2>Payroll and adjustments</h2>
       <p><button type="button" disabled={busy || !locationId} onClick={() => void downloadCsv()}>Download payroll CSV</button></p>
+      <p>The payroll CSV splits each user's minutes by Monday-to-Sunday week in the location timezone. Minutes above the weekly overtime threshold are overtime.</p>
+
+      <h3>Weekly overtime</h3>
+      <form onSubmit={(event) => { event.preventDefault(); const minutes = Math.round(Number(overtimeHours) * 60); if (!Number.isFinite(minutes)) return; void run(async () => {
+        await request('/api/v1/timeclock/overtime-rule', json('PUT', { location_id: locationId, weekly_threshold_minutes: minutes }));
+      }, 'Overtime rule saved.'); }}>
+        <label>Overtime after (hours per week)<input inputMode="decimal" value={overtimeHours} onChange={(e) => setOvertimeHours(e.target.value)} required /></label>
+        <button type="submit" disabled={busy || !locationId || !overtimeHours.trim()}>Save overtime rule</button>
+      </form>
 
       <h3>Clock out another user</h3>
       <form onSubmit={(event) => { event.preventDefault(); if (!closeUserId) return; void run(async () => {

@@ -27,6 +27,11 @@ export const timerStartInput = z.object({ work_order_id: uuid, note: optionalTex
 export const timerStopInput = z.object({ unit_price: decimal(2).optional() }).strict();
 export const shiftListQuery = z.object({ location_id: uuid, from: isoDate.optional(), to: isoDate.optional(), user_id: uuid.optional() }).strict();
 export const reportQuery = z.object({ location_id: uuid, from: isoDate.optional(), to: isoDate.optional() }).strict();
+export const overtimeRuleQuery = z.object({ location_id: uuid }).strict();
+export const overtimeRuleInput = z.object({
+  location_id: uuid,
+  weekly_threshold_minutes: z.number().int().min(0).max(10080),
+}).strict();
 
 // Job timer rounding: elapsed minutes round to the nearest 6 minutes (0.1 hour), half-up.
 // A timer that ran records at least 6 minutes. The result is always a positive multiple of 6.
@@ -38,6 +43,18 @@ export function roundTimerMinutes(elapsedMinutes: number): number {
 // Hours with 3 decimals for a work_order_lines quantity. Multiples of 6 minutes are exact tenths of an hour.
 export function timerHours(roundedMinutes: number): string {
   return (roundedMinutes / 60).toFixed(3);
+}
+// Weekly overtime: splits one shift's minutes into regular and overtime minutes within its Monday-to-Sunday week.
+// priorMinutes is the user's total minutes earlier in the same week; minutes above the threshold are overtime.
+export function weeklyOvertimeSplit(priorMinutes: number, shiftMinutes: number, thresholdMinutes: number): { regular: number; overtime: number } {
+  if (!Number.isFinite(priorMinutes) || !Number.isFinite(shiftMinutes) || !Number.isFinite(thresholdMinutes)) {
+    throw new Error('Overtime minutes must be finite numbers');
+  }
+  const prior = Math.max(0, priorMinutes);
+  const shift = Math.max(0, shiftMinutes);
+  const threshold = Math.max(0, thresholdMinutes);
+  const regular = Math.max(0, Math.min(prior + shift, threshold) - Math.min(prior, threshold));
+  return { regular, overtime: shift - regular };
 }
 
 const csvCell = (value: string | number): string => {
@@ -184,26 +201,62 @@ export async function addShiftAdjustment(db: Kysely<unknown>, p: Principal, shif
   });
 }
 
+export type OvertimeRule = { location_id: string; weekly_threshold_minutes: number; updated_by: string | null; updated_at: string | null };
+const defaultOvertimeMinutes = 2400;
+
+export async function getOvertimeRule(db: DB, p: Principal, location: string): Promise<OvertimeRule> {
+  await access(db, p, 'timeclock.manage', location);
+  const row = (await sql<OvertimeRule>`SELECT location_id, weekly_threshold_minutes, updated_by, updated_at::text AS updated_at
+    FROM overtime_rules WHERE organization_id=${p.orgId} AND location_id=${location}`.execute(db)).rows[0];
+  return row ?? { location_id: location, weekly_threshold_minutes: defaultOvertimeMinutes, updated_by: null, updated_at: null };
+}
+
+export async function updateOvertimeRule(db: Kysely<unknown>, p: Principal, input: z.infer<typeof overtimeRuleInput>): Promise<OvertimeRule> {
+  return db.transaction().execute(async trx => {
+    const location = await access(trx, p, 'timeclock.manage', input.location_id);
+    const before = (await sql<OvertimeRule>`SELECT location_id, weekly_threshold_minutes, updated_by, updated_at::text AS updated_at
+      FROM overtime_rules WHERE organization_id=${p.orgId} AND location_id=${location}`.execute(trx)).rows[0] ?? null;
+    const row = (await sql<OvertimeRule>`INSERT INTO overtime_rules(organization_id, location_id, weekly_threshold_minutes, updated_by)
+      VALUES (${p.orgId}, ${location}, ${input.weekly_threshold_minutes}, ${actorId(p)})
+      ON CONFLICT(location_id) DO UPDATE SET weekly_threshold_minutes=EXCLUDED.weekly_threshold_minutes, updated_by=EXCLUDED.updated_by, updated_at=now()
+      RETURNING location_id, weekly_threshold_minutes, updated_by, updated_at::text AS updated_at`.execute(trx)).rows[0];
+    if (!row) throw new Error('Overtime rule update failed');
+    await audit(trx, p, 'timeclock.overtime_rule.update', 'location', location, location, { before, after: row });
+    return row;
+  });
+}
 // Payroll export: one row per closed shift. Worked minutes are shift minutes minus break minutes.
 // Total minutes add the shift adjustments. A negative total becomes zero.
+// Minutes are grouped per user by Monday-to-Sunday week in the location timezone; minutes above the
+// location overtime threshold are overtime.
 export async function payrollCsv(db: DB, p: Principal, q: z.infer<typeof reportQuery>): Promise<string> {
   const location = await access(db, p, 'timeclock.manage', q.location_id);
-  const rows = (await sql<{ user_name: string; clocked_in_at: Date; clocked_out_at: Date; shift_minutes: number; break_minutes: number; adjustment_minutes: number }>`SELECT
-      u.display_name AS user_name, s.clocked_in_at, s.clocked_out_at,
+  const rule = (await sql<{ weekly_threshold_minutes: number }>`SELECT weekly_threshold_minutes FROM overtime_rules
+    WHERE organization_id=${p.orgId} AND location_id=${location}`.execute(db)).rows[0];
+  const threshold = rule?.weekly_threshold_minutes ?? defaultOvertimeMinutes;
+  const rows = (await sql<{ user_id: string; user_name: string; clocked_in_at: Date; clocked_out_at: Date; week_start: string; shift_minutes: number; break_minutes: number; adjustment_minutes: number }>`SELECT
+      s.user_id, u.display_name AS user_name, s.clocked_in_at, s.clocked_out_at,
+      to_char(date_trunc('week', s.clocked_in_at AT TIME ZONE l.timezone), 'YYYY-MM-DD') AS week_start,
       FLOOR(EXTRACT(EPOCH FROM (s.clocked_out_at - s.clocked_in_at)) / 60)::int AS shift_minutes,
       COALESCE((SELECT sum(FLOOR(EXTRACT(EPOCH FROM (b.ended_at - b.started_at)) / 60)) FROM shift_breaks b
         WHERE b.shift_entry_id=s.id AND b.ended_at IS NOT NULL), 0)::int AS break_minutes,
       COALESCE((SELECT sum(a.minutes) FROM shift_adjustments a WHERE a.shift_entry_id=s.id), 0)::int AS adjustment_minutes
     FROM shift_entries s JOIN users u ON u.id=s.user_id
+    JOIN locations l ON l.id=s.location_id AND l.organization_id=s.organization_id
     WHERE s.organization_id=${p.orgId} AND s.location_id=${location} AND s.clocked_out_at IS NOT NULL
       AND (${q.from ?? null}::date IS NULL OR s.clocked_in_at >= ${q.from ?? null}::date)
       AND (${q.to ?? null}::date IS NULL OR s.clocked_in_at < (${q.to ?? null}::date + interval '1 day'))
     ORDER BY u.display_name, s.clocked_in_at, s.id`.execute(db)).rows;
-  const lines = ['user,clocked_in,clocked_out,break_minutes,worked_minutes,adjustment_minutes,total_minutes'];
+  const lines = ['user,clocked_in,clocked_out,week_start,break_minutes,worked_minutes,adjustment_minutes,total_minutes,regular_minutes,overtime_minutes'];
+  const usedByWeek = new Map<string, number>();
   for (const row of rows) {
     const worked = Math.max(0, row.shift_minutes - row.break_minutes);
     const total = Math.max(0, worked + row.adjustment_minutes);
-    lines.push([row.user_name, iso(row.clocked_in_at), iso(row.clocked_out_at), row.break_minutes, worked, row.adjustment_minutes, total].map(csvCell).join(','));
+    const weekKey = `${row.user_id}:${row.week_start}`;
+    const prior = usedByWeek.get(weekKey) ?? 0;
+    const split = weeklyOvertimeSplit(prior, total, threshold);
+    usedByWeek.set(weekKey, prior + total);
+    lines.push([row.user_name, iso(row.clocked_in_at), iso(row.clocked_out_at), row.week_start, row.break_minutes, worked, row.adjustment_minutes, total, split.regular, split.overtime].map(csvCell).join(','));
   }
   return `${lines.join('\n')}\n`;
 }

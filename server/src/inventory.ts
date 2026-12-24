@@ -462,6 +462,49 @@ export async function releaseOnlineOrderReservations(trx:Transaction<unknown>,p:
   }
   return rows.length;
 }
+// Restocks the items shipped for an online order. Every online_sale movement for the order is reversed
+// into the same bin (or the same serialized unit back to in_stock) at the average cost used at ship.
+export type OnlineOrderReturnInput = {locationId:string;orderId:string};
+export async function returnOnlineOrderStock(trx:Transaction<unknown>,p:Principal,input:OnlineOrderReturnInput):Promise<void> {
+  const products=(await sql<{product_id:string}>`SELECT DISTINCT product_id FROM inventory_movements
+    WHERE organization_id=${p.orgId} AND location_id=${input.locationId} AND reference_type='online_order'
+      AND reference_id=${input.orderId} AND movement_type='online_sale'
+    ORDER BY product_id`.execute(trx)).rows.map(row=>row.product_id);
+  for(const productId of products) {
+    const prod=(await sql<{product_type:string}>`SELECT product_type FROM products WHERE organization_id=${p.orgId} AND id=${productId}`.execute(trx)).rows[0];
+    if(!prod) throw new PlatformError('Product not found',404);
+    await stockLock(trx,p,input.locationId,productId);
+    const moves=(await sql<{bin_id:string|null;inventory_unit_id:string|null;quantity_delta:string;unit_cost:string}>`SELECT bin_id,inventory_unit_id,quantity_delta::text AS quantity_delta,unit_cost::text AS unit_cost
+      FROM inventory_movements WHERE organization_id=${p.orgId} AND location_id=${input.locationId} AND product_id=${productId}
+        AND reference_type='online_order' AND reference_id=${input.orderId} AND movement_type='online_sale'
+      ORDER BY sequence`.execute(trx)).rows;
+    if(prod.product_type==='part_bulk') {
+      for(const move of moves) {
+        if(move.inventory_unit_id) throw new PlatformError('Bulk returns cannot reference a serialized unit',409);
+        const qty=String(Number((-Number(move.quantity_delta)).toFixed(3)));
+        const average=await receiveCost(trx,p,input.locationId,productId,qty,move.unit_cost);
+        await sql`INSERT INTO stock_levels(organization_id,location_id,product_id,bin_id) VALUES (${p.orgId},${input.locationId},${productId},${move.bin_id}) ON CONFLICT(location_id,product_id,bin_id) DO NOTHING`.execute(trx);
+        const level=await sql`UPDATE stock_levels SET quantity_on_hand=quantity_on_hand+${qty}::numeric,updated_at=now()
+          WHERE location_id=${input.locationId} AND product_id=${productId} AND bin_id IS NOT DISTINCT FROM ${move.bin_id}::uuid RETURNING id`.execute(trx);
+        if(!level.rows.length) throw new Error('Return stock update failed');
+        await movement(trx,p,input.locationId,productId,move.bin_id,null,'online_return',qty,average,null,'online_order',input.orderId,move.unit_cost);
+      }
+      continue;
+    }
+    if(prod.product_type==='part_serialized') {
+      for(const move of moves) {
+        if(!move.inventory_unit_id) throw new PlatformError('Serialized returns need a unit',409);
+        const unit=(await sql<{unit_cost:string}>`UPDATE inventory_units SET status='in_stock' WHERE id=${move.inventory_unit_id} AND organization_id=${p.orgId}
+          AND location_id=${input.locationId} AND product_id=${productId} AND status='sold' RETURNING unit_cost`.execute(trx)).rows[0];
+        if(!unit) throw new PlatformError('Returned unit is not sold',409);
+        const average=await receiveCost(trx,p,input.locationId,productId,'1',unit.unit_cost);
+        await movement(trx,p,input.locationId,productId,move.bin_id,move.inventory_unit_id,'online_return','1',average,null,'online_order',input.orderId,unit.unit_cost);
+      }
+      continue;
+    }
+    throw new PlatformError('Product does not track stock',409);
+  }
+}
 // Puts a sold item back into sellable stock. Restock only; defective items use posDefectiveUnit.
 export async function posRestockStock(trx:Transaction<unknown>,p:Principal,input:PosStockInput,sourceCost:string):Promise<void> {
   const prod=await product(trx,p,input.productId,true);

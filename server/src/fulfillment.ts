@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { sql, type Kysely, type Transaction } from 'kysely';
 import { z } from 'zod';
 import { auditAuth, orgId, requirePermission, type Principal } from './auth.js';
-import { reserveOnlineOrderStock, releaseOnlineOrderReservations, shipOnlineOrderStock } from './inventory.js';
+import { reserveOnlineOrderStock, releaseOnlineOrderReservations, shipOnlineOrderStock, returnOnlineOrderStock } from './inventory.js';
 import { PlatformError, uuid } from './platform.js';
 
 type DB = Kysely<unknown> | Transaction<unknown>;
@@ -43,6 +43,7 @@ export type CommerceWebhookInput = z.infer<typeof commerceWebhookInput>;
 export const fulfillmentStatusFilter = z.enum(['open', ...orderStatuses, 'all']);
 export const listFulfillmentQuery = z.object({ location_id: uuid, status: fulfillmentStatusFilter.optional() }).strict();
 export const advanceOrderInput = z.object({ to: z.enum(['picking', 'packed', 'shipped', 'cancelled']) }).strict();
+export const returnOrderInput = z.object({ note: z.string().trim().max(4000).nullable().optional() }).strict();
 
 export function webhookSecret(): string | null {
   const value = process.env.COMMERCE_WEBHOOK_SECRET;
@@ -66,7 +67,8 @@ async function access(db: DB, p: Principal | null, permission: string, location:
 }
 
 const orderColumns = sql`o.id, o.organization_id, o.location_id, o.source, o.external_id, o.status, o.customer_name,
-  o.currency_code, o.total::text AS total, o.received_at, o.shipped_at, o.created_at, o.updated_at`;
+  o.currency_code, o.total::text AS total, o.received_at, o.shipped_at, o.created_at, o.updated_at,
+  (SELECT r.created_at FROM online_order_returns r WHERE r.organization_id=o.organization_id AND r.order_id=o.id) AS returned_at`;
 
 async function orderById(db: DB, org: string, id: string, location?: string): Promise<Row | null> {
   const row = (await sql<Row>`SELECT ${orderColumns} FROM online_orders o
@@ -83,7 +85,10 @@ async function orderDetail(db: DB, org: string, id: string, location?: string): 
   const events = (await sql<Row>`SELECT e.id, e.order_id, e.from_status, e.to_status, e.actor_user_id, u.display_name AS actor_name,
     e.actor_type, e.created_at FROM online_order_events e LEFT JOIN users u ON u.id=e.actor_user_id
     WHERE e.organization_id=${org} AND e.order_id=${id} ORDER BY e.created_at, e.id`.execute(db)).rows;
-  return { ...order, lines, events };
+  const returns = (await sql<Row>`SELECT r.id, r.order_id, r.note, r.actor_user_id, u.display_name AS actor_name, r.actor_type, r.restocked, r.created_at
+    FROM online_order_returns r LEFT JOIN users u ON u.id=r.actor_user_id
+    WHERE r.organization_id=${org} AND r.order_id=${id} ORDER BY r.created_at, r.id`.execute(db)).rows;
+  return { ...order, lines, events, returns };
 }
 
 export async function listFulfillmentOrders(db: Kysely<unknown>, p: Principal | null, location: string, status: z.infer<typeof fulfillmentStatusFilter>): Promise<Row[]> {
@@ -132,6 +137,26 @@ export async function advanceFulfillmentOrder(db: Kysely<unknown>, p: Principal 
     const event = (await sql<Row>`INSERT INTO online_order_events(organization_id,location_id,order_id,from_status,to_status,actor_user_id,actor_type)
       VALUES (${actor.orgId},${location},${id},${current.status},${to},${actor.userId},${actor.kind === 'session' ? 'user' : 'api_key'}) RETURNING id`.execute(trx)).rows[0];
     await auditAuth(trx, actor, 'fulfillment.advance', 'online_order', id, location, { from: current.status, to, event_id: event?.id });
+    return orderDetail(trx, actor.orgId, id, location);
+  });
+}
+
+export async function returnFulfillmentOrder(db: Kysely<unknown>, p: Principal | null, location: string, id: string, input: z.infer<typeof returnOrderInput>): Promise<Row> {
+  const actor = await access(db, p, 'fulfillment.write', location);
+  return db.transaction().execute(async trx => {
+    const current = (await sql<{ id: string; status: OrderStatus }>`SELECT id, status FROM online_orders
+      WHERE organization_id=${actor.orgId} AND location_id=${location} AND id=${id} FOR UPDATE`.execute(trx)).rows[0];
+    if (!current) throw new PlatformError('Online order not found', 404);
+    if (current.status !== 'shipped') throw new PlatformError('Only shipped orders can be returned', 409);
+    const returned = (await sql`SELECT id FROM online_order_returns WHERE organization_id=${actor.orgId} AND order_id=${id}`.execute(trx)).rows[0];
+    if (returned) throw new PlatformError('Online order is already returned', 409);
+    // Restock the shipped movements in this same transaction, then record the return once.
+    await returnOnlineOrderStock(trx, actor, { locationId: location, orderId: id });
+    const row = (await sql<Row>`INSERT INTO online_order_returns(organization_id, location_id, order_id, note, actor_user_id, actor_type, restocked)
+      VALUES (${actor.orgId}, ${location}, ${id}, ${input.note ?? null}, ${actor.kind === 'session' ? actor.userId : null}, ${actor.kind === 'session' ? 'user' : 'api_key'}, true)
+      RETURNING id`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Online order return creation failed');
+    await auditAuth(trx, actor, 'fulfillment.return', 'online_order', id, location, { return_id: row.id, restocked: true, note: input.note ?? null });
     return orderDetail(trx, actor.orgId, id, location);
   });
 }

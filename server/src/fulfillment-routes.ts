@@ -4,8 +4,8 @@ import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import {
-  advanceOrderInput, commerceWebhookInput, listFulfillmentQuery, orderStatuses, validSignature, webhookSecret,
-  listFulfillmentOrders, getFulfillmentOrder, advanceFulfillmentOrder, receiveCommerceWebhook,
+  advanceOrderInput, commerceWebhookInput, returnOrderInput, listFulfillmentQuery, orderStatuses, validSignature, webhookSecret,
+  listFulfillmentOrders, getFulfillmentOrder, advanceFulfillmentOrder, returnFulfillmentOrder, receiveCommerceWebhook,
 } from './fulfillment.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -29,8 +29,8 @@ const statusEnum = [...orderStatuses];
 const orderResponse = obj({
   id, organization_id: id, location_id: id, source: str, external_id: str,
   status: { type: 'string', enum: statusEnum }, customer_name: str, currency_code: str, total: numericString,
-  received_at: timestamp, shipped_at: nullableTimestamp, created_at: timestamp, updated_at: timestamp,
-}, ['id', 'organization_id', 'location_id', 'source', 'external_id', 'status', 'customer_name', 'currency_code', 'total', 'received_at', 'shipped_at', 'created_at', 'updated_at'], true);
+  received_at: timestamp, shipped_at: nullableTimestamp, created_at: timestamp, updated_at: timestamp, returned_at: nullableTimestamp,
+}, ['id', 'organization_id', 'location_id', 'source', 'external_id', 'status', 'customer_name', 'currency_code', 'total', 'received_at', 'shipped_at', 'created_at', 'updated_at', 'returned_at'], true);
 const orderListResponse = obj({
   ...orderResponse.properties, line_count: { type: 'integer' },
 }, [...(orderResponse.required as string[]), 'line_count'], true);
@@ -42,9 +42,13 @@ const orderEventResponse = obj({
   id, order_id: id, from_status: nullableString, to_status: { type: 'string', enum: statusEnum },
   actor_user_id: nullableId, actor_name: nullableString, actor_type: { type: 'string', enum: ['user', 'api_key', 'system'] }, created_at: timestamp,
 }, ['id', 'order_id', 'from_status', 'to_status', 'actor_user_id', 'actor_name', 'actor_type', 'created_at'], true);
+const orderReturnResponse = obj({
+  id, order_id: id, note: nullableString, actor_user_id: nullableId, actor_name: nullableString,
+  actor_type: { type: 'string', enum: ['user', 'api_key'] }, restocked: { type: 'boolean' }, created_at: timestamp,
+}, ['id', 'order_id', 'note', 'actor_user_id', 'actor_name', 'actor_type', 'restocked', 'created_at'], true);
 const orderDetailResponse = obj({
-  ...orderResponse.properties, lines: arrayOf(orderLineResponse), events: arrayOf(orderEventResponse),
-}, [...(orderResponse.required as string[]), 'lines', 'events'], true);
+  ...orderResponse.properties, lines: arrayOf(orderLineResponse), events: arrayOf(orderEventResponse), returns: arrayOf(orderReturnResponse),
+}, [...(orderResponse.required as string[]), 'lines', 'events', 'returns'], true);
 
 const webhookBody = obj({
   event_id: { type: 'string', minLength: 1, maxLength: 200 },
@@ -59,6 +63,7 @@ const webhookParams = obj({ source: { type: 'string', pattern: '^[a-z0-9][a-z0-9
 
 const listQuery = obj({ location_id: id, status: { type: 'string', enum: ['open', ...statusEnum, 'all'] } }, ['location_id']);
 const advanceBody = obj({ to: { type: 'string', enum: ['picking', 'packed', 'shipped', 'cancelled'] } }, ['to']);
+const returnBody = obj({ note: { type: ['string', 'null'], maxLength: 4000 } }, []);
 
 export async function registerFulfillmentRoutes(app: FastifyInstance, db: Kysely<unknown>): Promise<void> {
   const actorOf = (request: FastifyRequest) => {
@@ -116,5 +121,11 @@ export async function registerFulfillmentRoutes(app: FastifyInstance, db: Kysely
     const location = z.object({ location_id: uuid }).parse(request.query).location_id;
     const body = advanceOrderInput.parse(request.body);
     return advanceFulfillmentOrder(db, actorOf(request), location, parsedId(request), body.to);
+  });
+  app.post('/api/v1/fulfillment/orders/:id/return', {
+    schema: { summary: 'Mark a shipped online order returned and restock its shipped items once', params, querystring: obj({ location_id: id }, ['location_id']), body: returnBody, response: result(orderDetailResponse) },
+  }, async request => {
+    const location = z.object({ location_id: uuid }).parse(request.query).location_id;
+    return returnFulfillmentOrder(db, actorOf(request), location, parsedId(request), returnOrderInput.parse(request.body ?? {}));
   });
 }

@@ -309,5 +309,52 @@ describe('commerce webhook and fulfillment queue', () => {
     const reservationList = await counterInject({ method: 'GET', url: `/api/v1/inventory/reservations?location_id=${location}` });
     expect(reservationList.statusCode).toBe(200);
     expect(reservationList.json().some((row: { reference_type: string; reference_id: string }) => row.reference_type === 'online_order' && row.reference_id === serialOrderId)).toBe(true);
+
+    // Returns: Tech cannot return, cross-location return is denied, and unshipped orders cannot be returned.
+    expect((await techInject({ method: 'POST', url: `/api/v1/fulfillment/orders/${orderId}/return?location_id=${location}`, payload: {} })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: `/api/v1/fulfillment/orders/${thirdId}/return?location_id=${otherLocation}`, payload: {} })).statusCode).toBe(403);
+    expect((await counterInject({ method: 'POST', url: `/api/v1/fulfillment/orders/${serialCancelId}/return?location_id=${location}`, payload: {} })).statusCode).toBe(409);
+    const returned = await counterInject({ method: 'POST', url: `/api/v1/fulfillment/orders/${orderId}/return?location_id=${location}`, payload: { note: 'Customer changed mind' } });
+    expect(returned.statusCode).toBe(200);
+    expect(returned.json()).toMatchObject({
+      status: 'shipped', returned_at: expect.any(String),
+      returns: [{ order_id: orderId, note: 'Customer changed mind', actor_type: 'user', actor_name: 'Fulfill Counter', restocked: true }],
+    });
+    // The two shipped units return to the original bin at the ship-time cost with one return movement.
+    const stockAfterReturn = await counterInject({ method: 'GET', url: `/api/v1/inventory/stock?location_id=${location}&product_id=${productId}` });
+    expect(stockAfterReturn.json()[0].quantity_on_hand).toBe('4.000');
+    expect(Number(stockAfterReturn.json()[0].available)).toBe(4);
+    const returnMovements = (await sql<{ n: number; delta: string; bin_id: string | null; source_cost: string; unit_cost: string }>`SELECT count(*)::int AS n, max(quantity_delta)::text AS delta, max(bin_id::text) AS bin_id,
+      max(source_unit_cost)::text AS source_cost, max(unit_cost)::text AS unit_cost FROM inventory_movements
+      WHERE reference_type='online_order' AND reference_id=${orderId} AND movement_type='online_return'`.execute(database)).rows[0];
+    expect(returnMovements).toEqual({ n: 1, delta: '2.000', bin_id: binId, source_cost: '5.000000', unit_cost: '5.000000' });
+    // A returned order cannot be returned a second time.
+    const duplicateReturn = await counterInject({ method: 'POST', url: `/api/v1/fulfillment/orders/${orderId}/return?location_id=${location}`, payload: {} });
+    expect(duplicateReturn.statusCode).toBe(409);
+    expect(duplicateReturn.json().error).toContain('already returned');
+    // The shipped list shows the return time only for the returned order.
+    const shippedList = await counterInject({ method: 'GET', url: `/api/v1/fulfillment/orders?location_id=${location}&status=shipped` });
+    expect(shippedList.statusCode).toBe(200);
+    expect(shippedList.json().find((row: { id: string }) => row.id === orderId).returned_at).toBeTruthy();
+    expect(shippedList.json().find((row: { id: string }) => row.id === thirdId).returned_at).toBeNull();
+
+    // Returning a shipped serialized order puts the unit back in stock and records a return movement.
+    const serialReturned = await counterInject({ method: 'POST', url: `/api/v1/fulfillment/orders/${serialOrderId}/return?location_id=${location}`, payload: {} });
+    expect(serialReturned.statusCode).toBe(200);
+    expect(serialReturned.json().returns).toHaveLength(1);
+    expect(await unitStatuses()).toEqual([{ serial_number: 'SN-A1', status: 'in_stock' }, { serial_number: 'SN-A2', status: 'in_stock' }]);
+    const serialReturnMovement = (await sql<{ n: number; delta: string; unit_id: string | null; source_cost: string }>`SELECT count(*)::int AS n, max(quantity_delta)::text AS delta,
+      max(inventory_unit_id::text) AS unit_id, max(source_unit_cost)::text AS source_cost FROM inventory_movements
+      WHERE reference_type='online_order' AND reference_id=${serialOrderId} AND movement_type='online_return'`.execute(database)).rows[0];
+    expect(serialReturnMovement).toEqual({ n: 1, delta: '1.000', unit_id: serialReservation?.inventory_unit_id, source_cost: '40.000000' });
+    // An open serialized order cannot be returned; cancelling it releases its reservation.
+    const serialOpen = await sendWebhook(serialPayload('evt-12', 'ext-serial-4', '1'));
+    expect(serialOpen.statusCode).toBe(201);
+    expect((await counterInject({ method: 'POST', url: `/api/v1/fulfillment/orders/${serialOpen.json().id}/return?location_id=${location}`, payload: {} })).statusCode).toBe(409);
+    expect((await advanceSerial(serialOpen.json().id, 'cancelled')).statusCode).toBe(200);
+    expect(await unitStatuses()).toEqual([{ serial_number: 'SN-A1', status: 'in_stock' }, { serial_number: 'SN-A2', status: 'in_stock' }]);
+    // Audit rows exist for the two successful returns.
+    const returnAudits = (await sql<{ n: number }>`SELECT count(*)::int AS n FROM audit_logs WHERE action='fulfillment.return'`.execute(database)).rows[0]?.n;
+    expect(returnAudits).toBe(2);
   });
 });

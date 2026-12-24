@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useState } from 'react';
 
 type Request = <T>(url: string, init?: RequestInit) => Promise<T>;
 type Expense = {
   id: string; expense_date: string; vendor_name: string | null; category: string; description: string;
-  amount: string; tax_amount: string; voided: boolean; void_reason: string | null;
+  amount: string; tax_amount: string; voided: boolean; void_reason: string | null; receipt_count: number;
 };
+type Receipt = { id: string; filename: string; mime_type: string; byte_size: number; created_at: string };
 type Vendor = { id: string; name: string };
 type Pnl = {
   revenue: string; cogs: string; expenses: string; net: string; notes: string[];
@@ -24,6 +25,62 @@ const json = (method: string, body?: unknown): RequestInit => ({ method, ...(bod
 const today = () => new Date().toISOString().slice(0, 10);
 const monthStart = () => `${today().slice(0, 8)}01`;
 
+function ExpenseReceiptPanel({ expenseId, canWrite, request, onUploaded }: {
+  expenseId: string; canWrite: boolean; request: Request; onUploaded: () => void;
+}) {
+  const [receipts, setReceipts] = useState<Receipt[]>([]);
+  const [file, setFile] = useState<File | null>(null);
+  const [fileKey, setFileKey] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const load = useCallback(async (signal?: AbortSignal) => {
+    setReceipts(await request<Receipt[]>(`/api/v1/expenses/${encodeURIComponent(expenseId)}/receipts`, { signal }));
+  }, [expenseId, request]);
+  useEffect(() => {
+    const controller = new AbortController();
+    setReceipts([]); setError(''); setFile(null); setFileKey(value => value + 1);
+    void load(controller.signal).catch((reason: unknown) => { if (!controller.signal.aborted) setError(msg(reason)); });
+    return () => controller.abort();
+  }, [load]);
+  async function upload(event: React.FormEvent) {
+    event.preventDefault();
+    if (!file) return;
+    setBusy(true); setError('');
+    try {
+      if (!['image/png', 'image/jpeg', 'image/webp', 'application/pdf'].includes(file.type)) throw new Error('Choose a PNG, JPEG, WebP, or PDF file.');
+      if (file.size > 2 * 1024 * 1024) throw new Error('The receipt must be 2 MiB or smaller.');
+      const data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Could not read the receipt.'));
+        reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('Could not read the receipt.'));
+        reader.readAsDataURL(file);
+      });
+      await request(`/api/v1/expenses/${encodeURIComponent(expenseId)}/receipts`, json('POST', {
+        filename: file.name, mime_type: file.type, data_base64: data.split(',')[1],
+      }));
+      setFile(null); setFileKey(value => value + 1);
+      await load();
+      onUploaded();
+    } catch (reason) { setError(msg(reason)); } finally { setBusy(false); }
+  }
+  return <div className="photo-section">
+    <h3>Receipts</h3>
+    {error && <p className="alert error" role="alert">{error}</p>}
+    {receipts.length === 0 ? <p>No receipts.</p> : <ul className="photo-list">{receipts.map(receipt => <li key={receipt.id}>
+      <a href={`/api/v1/expense-receipts/${encodeURIComponent(receipt.id)}/content`} target="_blank" rel="noreferrer">
+        {receipt.mime_type.startsWith('image/') ? <img src={`/api/v1/expense-receipts/${encodeURIComponent(receipt.id)}/content`} alt={receipt.filename} /> : receipt.filename}
+      </a>
+      <span>{receipt.filename} ({Math.ceil(receipt.byte_size / 1024)} KB)</span>
+    </li>)}</ul>}
+    {canWrite && <form className="location-form" onSubmit={event => void upload(event)}>
+      <label className="field">Receipt (PNG, JPEG, WebP, or PDF; maximum 2 MiB)
+        <input key={fileKey} type="file" accept="image/png,image/jpeg,image/webp,application/pdf" required onChange={event => setFile(event.target.files?.[0] ?? null)} />
+      </label>
+      <div><button disabled={busy || !file}>Upload receipt</button></div>
+    </form>}
+  </div>;
+}
+
 export function Reports({ locationId, canExpenseWrite, canExpenseManage, canReports, request, onBusyChange }: {
   locationId: string | null; canExpenseWrite: boolean; canExpenseManage: boolean; canReports: boolean; request: Request; onBusyChange: (busy: boolean) => void;
 }) {
@@ -40,6 +97,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [busy, setBusy] = useState(false);
   const [voidingId, setVoidingId] = useState<string | null>(null);
   const [voidReason, setVoidReason] = useState('');
+  const [openReceiptsId, setOpenReceiptsId] = useState<string | null>(null);
 
   async function run(action: () => Promise<void>) {
     setBusy(true); onBusyChange(true); setError(null);
@@ -114,24 +172,40 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
         </form>}
         <table>
           <thead><tr><th>Date</th><th>Vendor</th><th>Category</th><th>Description</th><th>Amount</th><th>Tax</th><th>Status</th><th></th></tr></thead>
-          <tbody>{expenses.map(expense => <tr key={expense.id}>
-            <td>{expense.expense_date}</td><td>{expense.vendor_name ?? '-'}</td><td>{expense.category}</td><td>{expense.description}</td>
-            <td>{expense.amount}</td><td>{expense.tax_amount}</td>
-            <td>{expense.voided ? `Voided: ${expense.void_reason ?? ''}` : 'Active'}</td>
-            <td>{canExpenseManage && !expense.voided && (voidingId === expense.id
-              ? <form onSubmit={event => void voidExpense(event, expense)} aria-label={`Void expense ${expense.description}`} className="row-actions">
-                <label className="field">Reason for voiding<input required maxLength={400} value={voidReason} disabled={busy} onChange={event => setVoidReason(event.target.value)} /></label>
-                <button disabled={busy || !voidReason.trim()}>Confirm void</button>
-                <button type="button" className="secondary" disabled={busy} onClick={() => { setVoidingId(null); setVoidReason(''); }}>Cancel</button>
-              </form>
-              : <button type="button" className="secondary" disabled={busy} onClick={() => { setVoidingId(expense.id); setVoidReason(''); }}>Void</button>)}</td>
-          </tr>)}</tbody>
+          <tbody>{expenses.map(expense => <Fragment key={expense.id}>
+            <tr>
+              <td>{expense.expense_date}</td><td>{expense.vendor_name ?? '-'}</td><td>{expense.category}</td><td>{expense.description}</td>
+              <td>{expense.amount}</td><td>{expense.tax_amount}</td>
+              <td>{expense.voided ? `Voided: ${expense.void_reason ?? ''}` : 'Active'}</td>
+              <td><div className="row-actions">
+                <button type="button" className="secondary" disabled={busy} onClick={() => setOpenReceiptsId(openReceiptsId === expense.id ? null : expense.id)}>
+                  Receipts ({expense.receipt_count})
+                </button>
+                {canExpenseManage && !expense.voided && (voidingId === expense.id
+                  ? <form onSubmit={event => void voidExpense(event, expense)} aria-label={`Void expense ${expense.description}`} className="row-actions">
+                    <label className="field">Reason for voiding<input required maxLength={400} value={voidReason} disabled={busy} onChange={event => setVoidReason(event.target.value)} /></label>
+                    <button disabled={busy || !voidReason.trim()}>Confirm void</button>
+                    <button type="button" className="secondary" disabled={busy} onClick={() => { setVoidingId(null); setVoidReason(''); }}>Cancel</button>
+                  </form>
+                  : <button type="button" className="secondary" disabled={busy} onClick={() => { setVoidingId(expense.id); setVoidReason(''); }}>Void</button>)}
+              </div></td>
+            </tr>
+            {openReceiptsId === expense.id && <tr><td colSpan={8}>
+              <ExpenseReceiptPanel expenseId={expense.id} canWrite={canExpenseWrite} request={request} onUploaded={() => {
+                if (locationId) void request<Expense[]>(`/api/v1/expenses?location_id=${locationId}&from=${from}&to=${to}`).then(setExpenses).catch(caught => setError(msg(caught)));
+              }} />
+            </td></tr>}
+          </Fragment>)}</tbody>
         </table>
       </>}
 
       {canReports && <>
         <h2>Reports</h2>
-        <button type="button" onClick={() => void loadReports()} disabled={busy}>Run P&amp;L and tax report</button>
+        <div className="toolbar">
+          <button type="button" onClick={() => void loadReports()} disabled={busy}>Run P&amp;L and tax report</button>
+          {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download P&amp;L CSV</a>}
+          {locationId && <a href={`/api/v1/reports/tax-liability.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax CSV</a>}
+        </div>
         {pnl && <section aria-label="P and L summary">
           <h3>P&amp;L summary</h3>
           <dl>

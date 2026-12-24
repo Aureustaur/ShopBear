@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { sql, type Kysely, type Transaction } from 'kysely';
 import { z } from 'zod';
 import { auditAuth, requirePermission, type Principal } from './auth.js';
@@ -38,7 +39,8 @@ async function access(db: DB, p: Principal | null, permission: string, location:
 
 const expenseColumns = sql`e.id, e.organization_id, e.location_id, e.expense_date::text AS expense_date, e.vendor_id,
   v.name::text AS vendor_name, e.category, e.description, e.amount::text AS amount, e.tax_amount::text AS tax_amount,
-  e.created_by, e.created_at, (ev.id IS NOT NULL) AS voided, ev.reason AS void_reason`;
+  e.created_by, e.created_at, (ev.id IS NOT NULL) AS voided, ev.reason AS void_reason,
+  (SELECT count(*)::int FROM expense_receipts er WHERE er.organization_id=e.organization_id AND er.expense_id=e.id) AS receipt_count`;
 
 export async function createExpense(db: Kysely<unknown>, p: Principal | null, input: CreateExpenseInput): Promise<Row> {
   const actor = await access(db, p, 'expenses.write', input.location_id);
@@ -54,7 +56,7 @@ export async function createExpense(db: Kysely<unknown>, p: Principal | null, in
         amount::text AS amount, tax_amount::text AS tax_amount, created_by, created_at`.execute(trx)).rows[0];
     if (!row || typeof row.id !== 'string') throw new Error('Expense creation failed');
     await auditAuth(trx, actor, 'expense.create', 'expense', row.id, input.location_id, row);
-    return { ...row, vendor_name: null, voided: false, void_reason: null };
+    return { ...row, vendor_name: null, voided: false, void_reason: null, receipt_count: 0 };
   });
 }
 
@@ -86,4 +88,88 @@ export async function voidExpense(db: Kysely<unknown>, p: Principal | null, id: 
     await auditAuth(trx, actor, 'expense.void', 'expense', id, expense.location_id, row);
     return row;
   });
+}
+
+export const expenseReceiptMimeTypes = ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'] as const;
+export type ExpenseReceiptMimeType = (typeof expenseReceiptMimeTypes)[number];
+
+export const expenseReceiptUploadInput = z.object({
+  filename: z.string().min(1).max(255).refine(value => !Array.from(value).some(char => {
+    const code = char.codePointAt(0) ?? 0;
+    return code < 32 || code === 127;
+  }), 'Use a file name without control characters'),
+  mime_type: z.enum(expenseReceiptMimeTypes),
+  data_base64: z.string().min(1).max(2796204).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/, 'Use valid base64 data'),
+}).strict();
+export type ExpenseReceiptUploadInput = z.infer<typeof expenseReceiptUploadInput>;
+
+async function expenseRecord(db: DB, p: Principal, id: string): Promise<{ id: string; location_id: string }> {
+  const row = (await sql<{ id: string; location_id: string }>`SELECT id, location_id FROM expenses
+    WHERE organization_id=${p.orgId} AND id=${id}`.execute(db)).rows[0];
+  if (!row) throw new PlatformError('Expense not found', 404);
+  return row;
+}
+
+function validateReceipt(input: ExpenseReceiptUploadInput): Buffer {
+  const data = Buffer.from(input.data_base64, 'base64');
+  const png = data.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'));
+  const jpg = data.length >= 4 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+  const webp = data.length >= 12 && data.toString('ascii', 0, 4) === 'RIFF' && data.toString('ascii', 8, 12) === 'WEBP';
+  const pdf = data.length >= 5 && data.toString('ascii', 0, 5) === '%PDF-';
+  const matches = (input.mime_type === 'image/png' && png) || (input.mime_type === 'image/jpeg' && jpg) ||
+    (input.mime_type === 'image/webp' && webp) || (input.mime_type === 'application/pdf' && pdf);
+  if (!data.length || data.length > 2097152 || data.toString('base64') !== input.data_base64 || !matches) {
+    throw new PlatformError('Upload a PNG, JPEG, WebP, or PDF receipt up to 2 MiB');
+  }
+  return data;
+}
+
+export async function listExpenseReceipts(db: Kysely<unknown>, p: Principal | null, expenseId: string): Promise<Row[]> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const expense = await expenseRecord(db, p, expenseId);
+  await access(db, p, 'expenses.read', expense.location_id);
+  return (await sql<Row>`SELECT r.id, r.organization_id, r.location_id, r.expense_id, m.original_filename AS filename,
+      m.mime_type, m.byte_size, r.uploaded_by, r.created_at
+    FROM expense_receipts r JOIN media_assets m ON m.id=r.media_asset_id AND m.organization_id=r.organization_id
+    WHERE r.organization_id=${p.orgId} AND r.expense_id=${expenseId}
+    ORDER BY r.created_at, r.id`.execute(db)).rows;
+}
+
+export async function createExpenseReceipt(db: Kysely<unknown>, p: Principal | null, expenseId: string, input: ExpenseReceiptUploadInput): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const expense = await expenseRecord(trx, actor, expenseId);
+    await access(trx, actor, 'expenses.write', expense.location_id);
+    const voided = (await sql<{ voided: boolean }>`SELECT EXISTS(SELECT 1 FROM expense_voids
+      WHERE organization_id=${actor.orgId} AND expense_id=${expenseId}) AS voided`.execute(trx)).rows[0]?.voided;
+    if (voided) throw new PlatformError('Expense is voided', 409);
+    const data = validateReceipt(input);
+    const mediaId = randomUUID();
+    const hash = createHash('sha256').update(data).digest('hex');
+    const actorId = actor.kind === 'session' ? actor.userId : null;
+    await sql`INSERT INTO media_assets(id, organization_id, location_id, kind, original_filename, storage_key, mime_type, byte_size, sha256, content, uploaded_by)
+      VALUES (${mediaId}, ${actor.orgId}, ${expense.location_id}, 'expense_receipt', ${input.filename}, ${mediaId}, ${input.mime_type},
+        ${data.length}, ${hash}, ${data}, ${actorId})`.execute(trx);
+    const row = (await sql<Row>`INSERT INTO expense_receipts(organization_id, location_id, expense_id, media_asset_id, uploaded_by)
+      VALUES (${actor.orgId}, ${expense.location_id}, ${expenseId}, ${mediaId}, ${actorId})
+      RETURNING id, organization_id, location_id, expense_id, uploaded_by, created_at`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Receipt creation failed');
+    const result = { ...row, filename: input.filename, mime_type: input.mime_type, byte_size: data.length };
+    await auditAuth(trx, actor, 'expense.receipt.create', 'expense_receipt', row.id, expense.location_id, result);
+    return result;
+  });
+}
+
+export async function expenseReceiptContent(db: Kysely<unknown>, p: Principal | null, id: string): Promise<{ content: Buffer; mime_type: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const receipt = (await sql<{ location_id: string; media_asset_id: string; mime_type: string }>`SELECT r.location_id, r.media_asset_id, m.mime_type
+    FROM expense_receipts r JOIN media_assets m ON m.id=r.media_asset_id AND m.organization_id=r.organization_id
+    WHERE r.organization_id=${p.orgId} AND r.id=${id}`.execute(db)).rows[0];
+  if (!receipt) throw new PlatformError('Receipt not found', 404);
+  await access(db, p, 'expenses.read', receipt.location_id);
+  const asset = (await sql<{ content: Buffer }>`SELECT content FROM media_assets
+    WHERE organization_id=${p.orgId} AND id=${receipt.media_asset_id}`.execute(db)).rows[0];
+  if (!asset) throw new PlatformError('Receipt not found', 404);
+  return { content: asset.content, mime_type: receipt.mime_type };
 }

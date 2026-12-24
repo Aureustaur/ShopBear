@@ -178,6 +178,48 @@ export async function taxLiabilityReport(db: Kysely<unknown>, p: Principal | nul
   };
 }
 
+// CSV export helper: quotes commas, quotes, and newlines, and blocks spreadsheet formulas in text cells.
+export function csvCell(value: unknown): string {
+  let text = value === null || value === undefined ? '' : String(value);
+  if (/^[=+@\t\r]/.test(text) || (text.startsWith('-') && !/^-\d+(?:\.\d+)?$/.test(text))) text = `'${text}`;
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+export async function pnlCsv(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<string> {
+  const report = await pnlReport(db, p, q);
+  const lines = ['section,key,value,count'];
+  const add = (section: string, key: unknown, value: unknown, count: unknown = '') => {
+    lines.push([section, key, value, count].map(csvCell).join(','));
+  };
+  add('report', 'location_id', report.location_id);
+  add('report', 'from', report.from ?? '');
+  add('report', 'to', report.to ?? '');
+  for (const key of ['revenue', 'cogs', 'expenses', 'net']) add('summary', key, report[key]);
+  const detail = report.detail;
+  if (typeof detail === 'object' && detail !== null) {
+    for (const [key, value] of Object.entries(detail as Row)) add('detail', key, value);
+  }
+  const categories = Array.isArray(report.expenses_by_category) ? report.expenses_by_category as Row[] : [];
+  for (const row of categories) add('expense_category', row.category, row.amount, row.count);
+  return `${lines.join('\n')}\n`;
+}
+
+export async function taxLiabilityCsv(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<string> {
+  const report = await taxLiabilityReport(db, p, q);
+  const lines = ['jurisdiction_level,jurisdiction_name,rate,taxable_base,tax_collected,invoice_count,invoice_taxable_base,invoice_tax_collected,pos_taxable_base,pos_tax_collected,pos_sale_count'];
+  const rows = Array.isArray(report.rows) ? report.rows as Row[] : [];
+  let taxableBaseCents = 0;
+  for (const row of rows) {
+    lines.push([
+      row.jurisdiction_level, row.jurisdiction_name, row.rate, row.taxable_base, row.tax_collected, row.invoice_count,
+      row.invoice_taxable_base, row.invoice_tax_collected, row.pos_taxable_base, row.pos_tax_collected, row.pos_sale_count,
+    ].map(csvCell).join(','));
+    taxableBaseCents += Math.round(Number(row.taxable_base ?? 0) * 100);
+  }
+  lines.push(['TOTAL', '', '', (taxableBaseCents / 100).toFixed(2), report.total_tax_collected ?? '0.00', '', '', '', '', '', ''].map(csvCell).join(','));
+  return `${lines.join('\n')}\n`;
+}
+
 // Inventory valuation at weighted average cost (inventory_costs), for quantity on hand at the as-of date.
 // Quantity on hand uses the current stock_levels table for bulk products. Serialized units use each unit cost.
 // Movements after the as-of date are reversed so the report reflects the as-of date.

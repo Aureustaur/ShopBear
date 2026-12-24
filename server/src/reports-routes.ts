@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Kysely } from 'kysely';
 import { principal } from './auth-routes.js';
 import { PlatformError } from './platform.js';
-import { inventoryValuation, pnlReport, periodQuery, taxLiabilityReport, valuationQuery } from './reports.js';
+import { inventoryValuation, pnlCsv, pnlReport, periodQuery, taxLiabilityCsv, taxLiabilityReport, valuationQuery } from './reports.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
 const str = { type: 'string' };
@@ -45,4 +45,16 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     taxLiabilityReport(db, actorOf(request), periodQuery.parse(request.query)));
   app.get('/api/v1/reports/inventory-valuation', { schema: { summary: 'Inventory value at weighted average cost as of a date', querystring: valuationQuerySchema, response: result(valuationResponse) } }, async request =>
     inventoryValuation(db, actorOf(request), valuationQuery.parse(request.query)));
+  app.get('/api/v1/reports/pnl.csv', {
+    schema: { summary: 'Download the profit and loss summary as CSV', querystring: periodQuerySchema, response: { 200: { type: 'string', description: 'P&L CSV export with columns section, key, value, count' }, ...errors } },
+  }, async (request, reply) => {
+    const csv = await pnlCsv(db, actorOf(request), periodQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="pnl.csv"').send(csv);
+  });
+  app.get('/api/v1/reports/tax-liability.csv', {
+    schema: { summary: 'Download the tax liability report as CSV', querystring: periodQuerySchema, response: { 200: { type: 'string', description: 'Tax liability CSV by jurisdiction' }, ...errors } },
+  }, async (request, reply) => {
+    const csv = await taxLiabilityCsv(db, actorOf(request), periodQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="tax-liability.csv"').send(csv);
+  });
 }

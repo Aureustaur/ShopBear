@@ -3,7 +3,10 @@ import type { Kysely } from 'kysely';
 import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
-import { createExpense, createExpenseInput, expenseCategories, expenseListQuery, listExpenses, voidExpense, voidExpenseInput } from './expenses.js';
+import {
+  createExpense, createExpenseInput, expenseCategories, expenseListQuery, listExpenses, voidExpense, voidExpenseInput,
+  expenseReceiptMimeTypes, expenseReceiptUploadInput, listExpenseReceipts, createExpenseReceipt, expenseReceiptContent,
+} from './expenses.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
 const str = { type: 'string' };
@@ -15,7 +18,7 @@ const numericString = { type: 'string', description: 'Decimal value returned as 
 const dateString = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Date as YYYY-MM-DD' };
 const moneySchema = { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }], description: 'Money amount, up to two decimal places' };
 const error = obj({ error: str }, ['error']);
-const errors = { 400: error, 401: error, 403: error, 404: error, 409: error, 503: error };
+const errors = { 400: error, 401: error, 403: error, 404: error, 409: error, 413: error, 503: error };
 const result = (schema: object, status = 200): Record<number, object> => ({ ...errors, [status]: schema });
 const arrayOf = (items: object) => ({ type: 'array', items });
 const params = obj({ id }, ['id']);
@@ -34,8 +37,20 @@ const expenseResponse = obj({
   id, organization_id: id, location_id: id, expense_date: dateString, vendor_id: nullableId, vendor_name: nullableString,
   category: { type: 'string', enum: [...expenseCategories] }, description: str, amount: numericString, tax_amount: numericString,
   created_by: nullableId, created_at: timestamp, voided: { type: 'boolean' }, void_reason: nullableString,
-}, ['id', 'organization_id', 'location_id', 'expense_date', 'vendor_id', 'vendor_name', 'category', 'description', 'amount', 'tax_amount', 'created_by', 'created_at', 'voided', 'void_reason'], true);
+  receipt_count: { type: 'integer' },
+}, ['id', 'organization_id', 'location_id', 'expense_date', 'vendor_id', 'vendor_name', 'category', 'description', 'amount', 'tax_amount', 'created_by', 'created_at', 'voided', 'void_reason', 'receipt_count'], true);
 const voidResponse = obj({ id, expense_id: id, reason: str, created_at: timestamp }, ['id', 'expense_id', 'reason', 'created_at'], true);
+const receiptResponse = obj({
+  id, organization_id: id, location_id: id, expense_id: id, filename: str,
+  mime_type: { type: 'string', enum: [...expenseReceiptMimeTypes] }, byte_size: { type: 'integer' },
+  uploaded_by: nullableId, created_at: timestamp,
+}, ['id', 'organization_id', 'location_id', 'expense_id', 'filename', 'mime_type', 'byte_size', 'uploaded_by', 'created_at'], true);
+const receiptUploadBody = obj({
+  filename: { type: 'string', minLength: 1, maxLength: 255 },
+  mime_type: { type: 'string', enum: [...expenseReceiptMimeTypes] },
+  data_base64: { type: 'string', minLength: 1, maxLength: 2796204, description: 'Canonical base64 encoding of a receipt up to 2 MiB' },
+}, ['filename', 'mime_type', 'data_base64']);
+const receiptExtensions: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'application/pdf': 'pdf' };
 
 export async function registerExpenseRoutes(app: FastifyInstance, db: Kysely<unknown>): Promise<void> {
   const actorOf = (request: FastifyRequest) => {
@@ -51,5 +66,24 @@ export async function registerExpenseRoutes(app: FastifyInstance, db: Kysely<unk
   app.post('/api/v1/expenses/:id/void', { schema: { summary: 'Void an expense (manager only). The original row stays and reports skip it.', params, body: voidBody, response: result(voidResponse, 201) } }, async (request, reply) => {
     const body = voidExpenseInput.parse(request.body);
     return reply.code(201).send(await voidExpense(db, actorOf(request), parsedId(request), body.reason));
+  });
+  app.get('/api/v1/expenses/:id/receipts', { schema: { summary: 'List receipt photos and PDFs for an expense', params, response: result(arrayOf(receiptResponse)) } }, async request =>
+    listExpenseReceipts(db, actorOf(request), parsedId(request)));
+  app.post('/api/v1/expenses/:id/receipts', {
+    bodyLimit: 2800000,
+    schema: { summary: 'Upload a receipt image or PDF up to 2 MiB for an expense', params, body: receiptUploadBody, response: result(receiptResponse, 201) },
+  }, async (request, reply) => {
+    const input = expenseReceiptUploadInput.parse(request.body);
+    return reply.code(201).send(await createExpenseReceipt(db, principal(request) ?? null, parsedId(request), input));
+  });
+  app.get('/api/v1/expense-receipts/:id/content', { schema: { summary: 'Download an expense receipt photo or PDF', params, response: result({ type: 'string', format: 'binary' }) } }, async (request, reply) => {
+    const id = parsedId(request);
+    const receipt = await expenseReceiptContent(db, principal(request) ?? null, id);
+    return reply.type(receipt.mime_type)
+      .header('Content-Disposition', `attachment; filename="receipt-${id}.${receiptExtensions[receipt.mime_type] ?? 'bin'}"`)
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Content-Security-Policy', "default-src 'none'; sandbox")
+      .header('Cache-Control', 'private, no-store')
+      .send(receipt.content);
   });
 }

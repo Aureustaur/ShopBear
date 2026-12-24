@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { auditAuth, requirePermission, type Principal } from './auth.js';
 import { PlatformError, getBranding } from './platform.js';
 import { invoicePdf } from './invoice-pdf.js';
+import { invoicePrintCsp, invoicePrintHtml } from './invoice-print.js';
 import { invoiceView, type InvoiceView } from './invoices.js';
 
 type DB = Kysely<unknown> | Transaction<unknown>;
@@ -444,6 +445,15 @@ export async function invoicePdfDownload(db: DB, p: Principal | null, id: string
   const { invoice, branding, location } = await documentData(db, p.orgId, row.location_id, id);
   const number = oneLine(invoice.number) || 'invoice';
   return { pdf: invoicePdf(invoice, branding, location), filename: `invoice-${number.replace(/[^0-9A-Za-z_-]/g, '')}.pdf` };
+}
+
+export async function invoicePrintPage(db: DB, p: Principal | null, id: string): Promise<{ html: string; filename: string; csp: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const row = await invoiceLocation(db, p, id);
+  await requirePermission(db, p, 'invoices.read', row.location_id);
+  const { invoice, branding, location } = await documentData(db, p.orgId, row.location_id, id);
+  const number = oneLine(invoice.number) || 'invoice';
+  return { html: invoicePrintHtml(invoice, branding, location), filename: `invoice-${number.replace(/[^0-9A-Za-z_-]/g, '')}.html`, csp: invoicePrintCsp };
 }
 
 export async function queueInvoiceEmail(db: DB, p: Principal | null, invoiceId: string, input: SendInvoiceEmailInput): Promise<Row> {

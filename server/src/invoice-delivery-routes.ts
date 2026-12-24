@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import {
-  invoicePdfDownload, queueInvoiceEmail, listInvoiceDeliveries, sendInvoiceEmailInput,
+  invoicePdfDownload, invoicePrintPage, queueInvoiceEmail, listInvoiceDeliveries, sendInvoiceEmailInput,
 } from './invoice-delivery.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -52,6 +52,23 @@ export async function registerInvoiceDeliveryRoutes(app: FastifyInstance, db: Ky
       .header('Content-Disposition', `attachment; filename="${filename}"`)
       .header('Content-Length', String(pdf.length))
       .send(pdf);
+  });
+
+  app.get('/api/v1/invoices/:id/print', {
+    schema: {
+      summary: 'View a print-ready white-label invoice built from the frozen snapshot',
+      params,
+      response: { 200: { type: 'string', description: 'Printable HTML invoice document' }, ...errors },
+    },
+  }, async (request, reply) => {
+    const { html, filename, csp } = await invoicePrintPage(db, actorOf(request), parsedId(request));
+    return reply
+      .header('Content-Type', 'text/html; charset=utf-8')
+      .header('Content-Disposition', `inline; filename="${filename}"`)
+      .header('Content-Security-Policy', csp)
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Cache-Control', 'private, no-store')
+      .send(html);
   });
 
   app.post('/api/v1/invoices/:id/email', {

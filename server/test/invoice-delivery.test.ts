@@ -10,6 +10,7 @@ import { migrate } from '../src/migrations.js';
 import { seed } from '../src/seed.js';
 import { createFirstAdmin } from '../src/first-admin.js';
 import { processInvoiceEmailQueue } from '../src/invoice-delivery.js';
+import { invoicePrintCsp } from '../src/invoice-print.js';
 
 // A new database on the dedicated test server keeps this file independent of other workers.
 const testUrl = process.env.TEST_DATABASE_URL;
@@ -275,6 +276,54 @@ describe('invoice PDF generation and email delivery', () => {
       expect(pdfText).toContain('200.00');
       expect(pdfText).toContain('Page 1 of 1');
       expect(pdfText).not.toContain('ShopBear');
+
+      // Printable HTML view uses the same snapshot and branding with safe headers.
+      expect((await server.inject({ method: 'GET', url: `/api/v1/invoices/${invoiceId}/print` })).statusCode).toBe(401);
+      const printRes = await techInject({ method: 'GET', url: `/api/v1/invoices/${invoiceId}/print` });
+      expect(printRes.statusCode).toBe(200);
+      expect(String(printRes.headers['content-type'])).toMatch(/^text\/html; charset=utf-8/);
+      expect(printRes.headers['content-disposition']).toBe('inline; filename="invoice-1.html"');
+      expect(printRes.headers['content-security-policy']).toBe(invoicePrintCsp);
+      expect(printRes.headers['x-content-type-options']).toBe('nosniff');
+      expect(printRes.headers['cache-control']).toBe('private, no-store');
+      expect(invoicePrintCsp).toContain("default-src 'none'");
+      expect(invoicePrintCsp).toMatch(/script-src 'sha256-[A-Za-z0-9+/=]+'/);
+      const printHtml = printRes.body;
+      expect(printHtml).toContain('<!doctype html>');
+      expect(printHtml).toContain('@media print');
+      expect(printHtml).toContain('Acme Auto Shop');
+      expect(printHtml).toContain('Acme invoice header');
+      expect(printHtml).toContain('Acme invoice footer');
+      expect(printHtml).toContain('Acme email footer');
+      expect(printHtml).toContain('TX-999');
+      expect(printHtml).toContain('1 Main St');
+      expect(printHtml).toContain('Buyer Co');
+      expect(printHtml).toContain('Acme bumper');
+      expect(printHtml).toContain('Install labor');
+      expect(printHtml).toContain('No. 1');
+      expect(printHtml).toContain('250.00');
+      expect(printHtml).toContain('Payments');
+      expect(printHtml).toContain('Subtotal');
+      expect(printHtml).toContain('Balance due');
+      expect(printHtml).toContain('Print invoice');
+      expect(printHtml).not.toContain('ShopBear');
+
+      // HTML output escapes snapshot text and shows the void reason.
+      const escapeInvoice = await counterInject({
+        method: 'POST', url: '/api/v1/invoices',
+        payload: { location_id: branch, lines: [{ description: '<script>alert(1)</script> & "quote"', product_type: 'service', quantity: '1', unit_price: '10.00' }] },
+      });
+      expect(escapeInvoice.statusCode).toBe(201);
+      const escapeId: string = escapeInvoice.json().id;
+      expect((await counterInject({ method: 'POST', url: `/api/v1/invoices/${escapeId}/void`, payload: { reason: '<b>mistake</b>' } })).statusCode).toBe(200);
+      const escapedRes = await techInject({ method: 'GET', url: `/api/v1/invoices/${escapeId}/print` });
+      expect(escapedRes.statusCode).toBe(200);
+      const escapedHtml = escapedRes.body;
+      expect(escapedHtml).not.toContain('<script>alert(1)</script>');
+      expect(escapedHtml).not.toContain('<b>mistake</b>');
+      expect(escapedHtml).toContain('&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quote&quot;');
+      expect(escapedHtml).toContain('&lt;b&gt;mistake&lt;/b&gt;');
+      expect(escapedHtml).toContain('VOID');
 
       expect((await techInject({ method: 'POST', url: `/api/v1/invoices/${invoiceId}/email`, payload: {} })).statusCode).toBe(403);
       expect((await techInject({ method: 'GET', url: `/api/v1/invoices/${invoiceId}/deliveries` })).statusCode).toBe(200);

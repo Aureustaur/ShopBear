@@ -222,6 +222,7 @@ export function Invoices({ locationId, canWrite, canTax, request, onBusyChange }
         </dl>
         <div className="row-actions">
           <a href={`/api/v1/invoices/${encodeURIComponent(selected.id)}/pdf`}>Download PDF</a>
+          <a href={`/api/v1/invoices/${encodeURIComponent(selected.id)}/print`} target="_blank" rel="noopener noreferrer">Print invoice</a>
         </div>
         {canWrite && <form onSubmit={(event) => { event.preventDefault(); void run(async () => {
           await request<Delivery>(`/api/v1/invoices/${encodeURIComponent(selected.id)}/email`, json('POST', {

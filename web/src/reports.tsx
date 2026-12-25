@@ -36,6 +36,10 @@ type RecurringExpense = {
   frequency: string; next_due_date: string; is_active: boolean;
 };
 
+const cashFlowLabels: Record<string, string> = {
+  pos_sales: 'POS sales', invoice_payments: 'Invoice payments', deposits_received: 'Customer deposits received',
+  pos_refunds: 'POS refunds', deposit_refunds: 'Deposit refunds', expenses: 'Expenses',
+};
 const categories = ['rent', 'utilities', 'insurance', 'supplies', 'parts_purchase', 'fees', 'other'] as const;
 const frequencies = ['weekly', 'monthly', 'quarterly', 'yearly'] as const;
 const msg = (error: unknown) => error instanceof Error ? error.message : 'Request failed.';
@@ -388,24 +392,24 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           </dl>
           {[['Inflows', cashFlow.inflows], ['Outflows', cashFlow.outflows]].map(([label, rows]) => <Fragment key={String(label)}>
             <h4>{String(label)}</h4>
-            {(rows as CashFlowRow[]).length === 0 ? <p>None in this period.</p> : <table>
+            {(rows as CashFlowRow[]).length === 0 ? <p>None in this period.</p> : <div className="table-wrap" role="region" aria-label={`${String(label)} table`} tabIndex={0}><table>
               <thead><tr><th>Category</th><th>Method</th><th>Amount</th><th>Count</th></tr></thead>
               <tbody>{(rows as CashFlowRow[]).map(row => <tr key={`${row.category}-${row.method}`}>
-                <td>{row.category}</td><td>{row.method}</td><td>{row.amount}</td><td>{row.count}</td>
+                <td>{cashFlowLabels[row.category] ?? row.category.replaceAll('_', ' ')}</td><td>{row.method.replaceAll('_', ' ')}</td><td>{row.amount}</td><td>{row.count}</td>
               </tr>)}</tbody>
-            </table>}
+            </table></div>}
           </Fragment>)}
           <p>{cashFlow.notes.join(' ')}</p>
         </section>}
         {ecommerce && <section aria-label="E-commerce revenue">
           <h3>E-commerce revenue</h3>
-          {ecommerce.rows.length === 0 ? <p>No shipped online orders in this period.</p> : <table>
+          {ecommerce.rows.length === 0 ? <p>No shipped online orders in this period.</p> : <div className="table-wrap" role="region" aria-label="E-commerce revenue table" tabIndex={0}><table>
             <thead><tr><th>Source</th><th>Currency</th><th>Orders</th><th>Gross</th><th>Returns</th><th>Returned</th><th>Net</th></tr></thead>
             <tbody>{ecommerce.rows.map(row => <tr key={`${row.source}-${row.currency_code}`}>
               <td>{row.source}</td><td>{row.currency_code}</td><td>{row.order_count}</td><td>{row.gross_revenue}</td>
               <td>{row.returned_count}</td><td>{row.returned_revenue}</td><td>{row.net_revenue}</td>
             </tr>)}</tbody>
-          </table>}
+          </table></div>}
           {ecommerce.by_currency.map(row => <p key={row.currency_code}>
             {row.currency_code} total: gross {row.gross_revenue}, returned {row.returned_revenue}, net {row.net_revenue}.
           </p>)}

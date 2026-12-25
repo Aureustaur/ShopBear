@@ -108,6 +108,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [draft, setDraft] = useState({ expense_date: today(), vendor_id: '', category: 'other', description: '', amount: '', tax_amount: '' });
   const [pnl, setPnl] = useState<Pnl | null>(null);
+  const [accrualPnl, setAccrualPnl] = useState<Pnl | null>(null);
   const [tax, setTax] = useState<TaxReport | null>(null);
   const [cashFlow, setCashFlow] = useState<CashFlow | null>(null);
   const [ecommerce, setEcommerce] = useState<EcommerceRevenue | null>(null);
@@ -230,14 +231,15 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   async function loadReports() {
     if (!locationId) return;
     await run(async () => {
-      const [p, t, f, c, e] = await Promise.all([
+      const [p, a, t, f, c, e] = await Promise.all([
         request<Pnl>(`/api/v1/reports/pnl?location_id=${locationId}&from=${from}&to=${to}`),
+        request<Pnl>(`/api/v1/reports/accrual-pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<TaxReport>(`/api/v1/reports/tax-liability?location_id=${locationId}&from=${from}&to=${to}`),
         request<FilingForms>(`/api/v1/reports/tax-filings?location_id=${locationId}&from=${from}&to=${to}`),
         request<CashFlow>(`/api/v1/reports/cash-flow?location_id=${locationId}&from=${from}&to=${to}`),
         request<EcommerceRevenue>(`/api/v1/reports/ecommerce-revenue?location_id=${locationId}&from=${from}&to=${to}`),
       ]);
-      setPnl(p); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e);
+      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e);
       setValuation(await request<Valuation>(`/api/v1/reports/inventory-valuation?location_id=${locationId}&as_of=${asOf}`));
     });
   }
@@ -335,21 +337,23 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
       {canReports && <>
         <h2>Reports</h2>
         <div className="toolbar">
-          <button type="button" onClick={() => void loadReports()} disabled={busy}>Run P&amp;L and tax report</button>
-          {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download P&amp;L CSV</a>}
+          <button type="button" onClick={() => void loadReports()} disabled={busy}>Run reports</button>
+          {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download payment-based invoice P&amp;L CSV</a>}
+          {locationId && <a href={`/api/v1/reports/accrual-pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
           {locationId && <a href={`/api/v1/reports/ecommerce-revenue.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-filings/print?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`} target="_blank" rel="noopener noreferrer">Open tax filing forms</a>}
-          {locationId && <a href={`/api/v1/reports/pnl.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download P&amp;L PDF</a>}
+          {locationId && <a href={`/api/v1/reports/pnl.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download payment-based invoice P&amp;L PDF</a>}
+          {locationId && <a href={`/api/v1/reports/accrual-pnl.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L PDF</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow PDF</a>}
           {locationId && <a href={`/api/v1/reports/ecommerce-revenue.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce PDF</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax PDF</a>}
           {locationId && <a href={`/api/v1/reports/inventory-valuation.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download valuation PDF</a>}
           {locationId && <a href={`/api/v1/reports/tax-filings.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax forms PDF</a>}
         </div>
-        {pnl && <section aria-label="P and L summary">
-          <h3>P&amp;L summary</h3>
+        {pnl && <section aria-label="Payment-based invoice P and L summary">
+          <h3>P&amp;L summary: invoice payments</h3>
           <dl>
             <dt>Revenue</dt><dd>{pnl.revenue}</dd>
             <dt>COGS</dt><dd>{pnl.cogs}</dd>
@@ -357,6 +361,23 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <dt>Net</dt><dd>{pnl.net}</dd>
           </dl>
           <p>{pnl.notes.join(' ')}</p>
+        </section>}
+        {accrualPnl && <section aria-label="Accrual P and L summary">
+          <h3>Accrual P&amp;L summary</h3>
+          <dl>
+            <dt>Revenue</dt><dd>{accrualPnl.revenue}</dd>
+            <dt>COGS</dt><dd>{accrualPnl.cogs}</dd>
+            <dt>Expenses</dt><dd>{accrualPnl.expenses}</dd>
+            <dt>Net</dt><dd>{accrualPnl.net}</dd>
+          </dl>
+          <h4>Expenses by category</h4>
+          {accrualPnl.expenses_by_category.length === 0 ? <p>No expenses in this period.</p> : <table>
+            <thead><tr><th>Category</th><th>Amount</th><th>Count</th></tr></thead>
+            <tbody>{accrualPnl.expenses_by_category.map(row => <tr key={row.category}>
+              <td>{row.category}</td><td>{row.amount}</td><td>{row.count}</td>
+            </tr>)}</tbody>
+          </table>}
+          <p>{accrualPnl.notes.join(' ')}</p>
         </section>}
         {cashFlow && <section aria-label="Cash flow">
           <h3>Cash flow</h3>

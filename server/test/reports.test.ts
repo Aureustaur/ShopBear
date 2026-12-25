@@ -61,6 +61,7 @@ describe('expenses and financial reports integration', () => {
   it('records expenses, voids them, reports P&L, tax, valuation, and enforces access rules', async () => {
     if (!app || !db) throw new Error('Reports test setup failed');
     const server = app;
+    const database = db;
     const login = await server.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { origin: 'http://localhost:80' }, payload: { email: 'report-admin@example.test', password } });
     expect(login.statusCode).toBe(200);
     const cookie = String(login.headers['set-cookie']).split(';')[0];
@@ -288,6 +289,78 @@ describe('expenses and financial reports integration', () => {
     expect((await techInject({ method: 'GET', url: `/api/v1/reports/inventory-valuation.pdf?location_id=${location}` })).statusCode).toBe(403);
     expect((await managerInject({ method: 'GET', url: `/api/v1/reports/tax-filings.pdf?location_id=${location}&from=2026-12-31&to=2026-12-01` })).statusCode).toBe(400);
     expect((await managerInject({ method: 'GET', url: '/api/v1/reports/pnl.pdf?location_id=00000000-0000-4000-8000-000000000000' })).statusCode).toBe(403);
+
+    // The existing sale, refund, paid invoice, and expense also appear on the accrual basis.
+    const accrualExisting = await managerInject({ method: 'GET', url: `/api/v1/reports/accrual-pnl?location_id=${location}&from=2000-01-01&to=2100-01-01` });
+    expect(accrualExisting.statusCode).toBe(200);
+    expect(accrualExisting.json()).toMatchObject({ revenue: '120.00', cogs: '45.00', expenses: '30.00', net: '45.00' });
+
+    // Accrual P&L uses immutable dated snapshots. Historical rows are inserted only in this
+    // isolated test database because the invoice API does not accept backdated timestamps.
+    const secondLocation = await inject({ method: 'POST', url: '/api/v1/locations', payload: { name: 'Other report location', code: 'RPT-OTHER', timezone: 'UTC' } });
+    expect(secondLocation.statusCode).toBe(201);
+    const secondLocationId: string = secondLocation.json().id;
+    const orgId = (await sql<{ organization_id: string }>`SELECT organization_id FROM locations WHERE id=${location}`.execute(db)).rows[0]?.organization_id;
+    if (!orgId) throw new Error('Missing organization');
+    const addInvoice = async (home: string, number: number, subtotal: string, tax: string, cost: string) => {
+      const row = (await sql<{ id: string }>`INSERT INTO invoices
+        (organization_id, location_id, number, customer_name, customer_tax_exempt, location_name, subtotal, tax_total, total, created_at)
+        VALUES (${orgId}, ${home}, ${number}, 'Accrual customer', false, 'Accrual location', ${subtotal}::numeric, ${tax}::numeric,
+          ${subtotal}::numeric + ${tax}::numeric, '2001-06-01 12:00:00+00') RETURNING id`.execute(database)).rows[0];
+      if (!row) throw new Error('Missing accrual invoice');
+      await sql`INSERT INTO invoice_lines
+        (organization_id, location_id, invoice_id, line_no, product_type, description, quantity, unit_price, unit_cost, line_subtotal, taxable, tax_amount)
+        VALUES (${orgId}, ${home}, ${row.id}, 1, 'part_bulk', 'Accrual part', 2, ${subtotal}::numeric / 2, ${cost}::numeric / 2, ${subtotal}::numeric, true, ${tax}::numeric)`.execute(database);
+      return row.id;
+    };
+    const laterVoidId = await addInvoice(location, 9001, '100.00', '10.00', '40.00');
+    await addInvoice(location, 9002, '80.00', '8.00', '24.00'); // unpaid
+    const partialId = await addInvoice(location, 9003, '60.00', '6.00', '10.00');
+    const samePeriodVoidId = await addInvoice(location, 9004, '30.00', '3.00', '5.00');
+    await addInvoice(secondLocationId, 9001, '500.00', '50.00', '200.00');
+    await sql`INSERT INTO invoice_voids (organization_id, location_id, invoice_id, reason, created_at) VALUES
+      (${orgId}, ${location}, ${samePeriodVoidId}, 'Same period', '2001-07-01 12:00:00+00'),
+      (${orgId}, ${location}, ${laterVoidId}, 'Later period', '2002-07-01 12:00:00+00')`.execute(db);
+    const accrualUrl = (from: string, to: string, suffix = '') => `/api/v1/reports/accrual-pnl${suffix}?location_id=${location}&from=${from}&to=${to}`;
+    const issuePeriod = await managerInject({ method: 'GET', url: accrualUrl('2001-01-01', '2001-12-31') });
+    expect(issuePeriod.statusCode).toBe(200);
+    expect(issuePeriod.json()).toMatchObject({ revenue: '240.00', cogs: '74.00', expenses: '0.00', net: '166.00',
+      detail: { invoice_issued_revenue: '270.00', invoice_voided_revenue: '30.00', invoice_issued_cost: '79.00', invoice_voided_cost: '5.00' } });
+    // A partial payment in the issue period must not change recognized revenue or cost.
+    await sql`INSERT INTO invoice_payments (organization_id, location_id, invoice_id, amount, method, created_at)
+      VALUES (${orgId}, ${location}, ${partialId}, 20.00, 'cash', '2001-08-01 12:00:00+00')`.execute(db);
+    const afterPartial = await managerInject({ method: 'GET', url: accrualUrl('2001-01-01', '2001-12-31') });
+    expect(afterPartial.statusCode).toBe(200);
+    expect(afterPartial.json()).toMatchObject({ revenue: '240.00', cogs: '74.00', expenses: '0.00', net: '166.00',
+      detail: { invoice_issued_revenue: '270.00', invoice_voided_revenue: '30.00', invoice_issued_cost: '79.00', invoice_voided_cost: '5.00' } });
+    const voidPeriod = await managerInject({ method: 'GET', url: accrualUrl('2002-01-01', '2002-12-31') });
+    expect(voidPeriod.statusCode).toBe(200);
+    expect(voidPeriod.json()).toMatchObject({ revenue: '-100.00', cogs: '-40.00', expenses: '0.00', net: '-60.00',
+      detail: { invoice_issued_revenue: '0.00', invoice_voided_revenue: '100.00', invoice_issued_cost: '0.00', invoice_voided_cost: '40.00' } });
+    const bothPeriods = await managerInject({ method: 'GET', url: accrualUrl('2001-01-01', '2002-12-31') });
+    expect(bothPeriods.statusCode).toBe(200);
+    expect(bothPeriods.json()).toMatchObject({ revenue: '140.00', cogs: '34.00', expenses: '0.00', net: '106.00',
+      detail: { invoice_issued_revenue: '270.00', invoice_voided_revenue: '130.00', invoice_issued_cost: '79.00', invoice_voided_cost: '45.00' } });
+    const otherAccrual = await inject({ method: 'GET', url: `/api/v1/reports/accrual-pnl?location_id=${secondLocationId}&from=2001-01-01&to=2002-12-31` });
+    expect(otherAccrual.statusCode).toBe(200);
+    expect(otherAccrual.json()).toMatchObject({ revenue: '500.00', cogs: '200.00', expenses: '0.00', net: '300.00' });
+    for (const suffix of ['', '.csv', '.pdf']) {
+      expect((await managerInject({ method: 'GET', url: `/api/v1/reports/accrual-pnl${suffix}?location_id=${secondLocationId}` })).statusCode).toBe(403);
+      expect((await counterInject({ method: 'GET', url: `/api/v1/reports/accrual-pnl${suffix}?location_id=${location}` })).statusCode).toBe(403);
+      expect((await techInject({ method: 'GET', url: `/api/v1/reports/accrual-pnl${suffix}?location_id=${location}` })).statusCode).toBe(403);
+      expect((await server.inject({ method: 'GET', url: `/api/v1/reports/accrual-pnl${suffix}?location_id=${location}` })).statusCode).toBe(401);
+    }
+    const accrualCsv = await managerInject({ method: 'GET', url: accrualUrl('2001-01-01', '2002-12-31', '.csv') });
+    expect(accrualCsv.statusCode).toBe(200);
+    expect(accrualCsv.headers['content-type']).toContain('text/csv');
+    expect(accrualCsv.body).toContain('summary,revenue,140.00');
+    expect(accrualCsv.body).toContain('detail,invoice_voided_cost,45.00');
+    const accrualPdf = await managerInject({ method: 'GET', url: accrualUrl('2001-01-01', '2002-12-31', '.pdf') });
+    expect(accrualPdf.statusCode).toBe(200);
+    expect(accrualPdf.headers['content-type']).toContain('application/pdf');
+    expect(accrualPdf.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect(accrualPdf.rawPayload.toString('latin1')).toContain('Harbor Repair');
+    expect(accrualPdf.rawPayload.toString('latin1')).toContain('140.00');
 
     // Audit rows exist for expense writes.
     const audit = (await sql<{ action: string }>`SELECT action FROM audit_logs WHERE action IN ('expense.create','expense.void')`.execute(db)).rows.map(row => row.action);

@@ -3,7 +3,7 @@ import type { Kysely } from 'kysely';
 import { principal } from './auth-routes.js';
 import { PlatformError } from './platform.js';
 import {
-  cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
+  accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   inventoryValuation, inventoryValuationPdf, pnlCsv, pnlPdf, pnlReport, periodQuery,
   taxFilingForms, taxFilingPacket, taxFilingsPdf, taxLiabilityCsv, taxLiabilityPdf, taxLiabilityReport, valuationQuery,
 } from './reports.js';
@@ -77,6 +77,8 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
 
   app.get('/api/v1/reports/pnl', { schema: { summary: 'Profit and loss summary for a location and date range', querystring: periodQuerySchema, response: result(pnlResponse) } }, async request =>
     pnlReport(db, actorOf(request), periodQuery.parse(request.query)));
+  app.get('/api/v1/reports/accrual-pnl', { schema: { summary: 'Accrual profit and loss summary for a location and date range', querystring: periodQuerySchema, response: result(pnlResponse) } }, async request =>
+    accrualPnlReport(db, actorOf(request), periodQuery.parse(request.query)));
   app.get('/api/v1/reports/tax-liability', { schema: { summary: 'Invoice sales tax collected by jurisdiction and rate', querystring: periodQuerySchema, response: result(taxResponse) } }, async request =>
     taxLiabilityReport(db, actorOf(request), periodQuery.parse(request.query)));
   app.get('/api/v1/reports/inventory-valuation', { schema: { summary: 'Inventory value at weighted average cost as of a date', querystring: valuationQuerySchema, response: result(valuationResponse) } }, async request =>
@@ -112,6 +114,12 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     const csv = await ecommerceRevenueCsv(db, actorOf(request), periodQuery.parse(request.query));
     return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="ecommerce-revenue.csv"').send(csv);
   });
+  app.get('/api/v1/reports/accrual-pnl.csv', {
+    schema: { summary: 'Download the accrual profit and loss summary as CSV', querystring: periodQuerySchema, response: { 200: { type: 'string', description: 'Accrual P&L CSV export with columns section, key, value, count' }, ...errors } },
+  }, async (request, reply) => {
+    const csv = await accrualPnlCsv(db, actorOf(request), periodQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="accrual-pnl.csv"').send(csv);
+  });
   app.get('/api/v1/reports/pnl.csv', {
     schema: { summary: 'Download the profit and loss summary as CSV', querystring: periodQuerySchema, response: { 200: { type: 'string', description: 'P&L CSV export with columns section, key, value, count' }, ...errors } },
   }, async (request, reply) => {
@@ -138,6 +146,12 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     schema: { summary: 'Download the profit and loss summary as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
   }, async (request, reply) => {
     const { pdf, filename } = await pnlPdf(db, actorOf(request), periodQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
+  app.get('/api/v1/reports/accrual-pnl.pdf', {
+    schema: { summary: 'Download the accrual profit and loss summary as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await accrualPnlPdf(db, actorOf(request), periodQuery.parse(request.query));
     return sendPdf(reply, pdf, filename);
   });
   app.get('/api/v1/reports/cash-flow.pdf', {

@@ -117,6 +117,77 @@ export async function pnlReport(db: Kysely<unknown>, p: Principal | null, q: Per
   };
 }
 
+// Accrual P&L recognizes invoice subtotals and line costs on creation and reverses them on void.
+// The source amounts and all arithmetic are kept in PostgreSQL numeric until rounded to cents.
+export async function accrualPnlReport(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<Row> {
+  const actor = await access(db, p, q.location_id);
+  const from = q.from ?? DEFAULT_FROM;
+  const to = q.to ?? DEFAULT_TO;
+  const org = actor.orgId;
+  const loc = q.location_id;
+  const totals = (await sql<Row>`WITH invoice_costs AS (
+      SELECT l.invoice_id, round(sum(l.quantity * COALESCE(l.unit_cost, 0)),2) AS cost
+      FROM invoice_lines l WHERE l.organization_id=${org} AND l.location_id=${loc}
+      GROUP BY l.invoice_id
+    ), amounts AS (SELECT
+      (SELECT COALESCE(sum(s.total),0) FROM pos_sales s
+        WHERE s.organization_id=${org} AND s.location_id=${loc} AND s.created_at::date BETWEEN ${from}::date AND ${to}::date) AS pos_gross_sales,
+      (SELECT COALESCE(sum(r.total),0) FROM pos_refunds r
+        WHERE r.organization_id=${org} AND r.location_id=${loc} AND r.created_at::date BETWEEN ${from}::date AND ${to}::date) AS pos_refunds,
+      (SELECT COALESCE(sum(s.tax_amount),0) FROM pos_sales s
+        WHERE s.organization_id=${org} AND s.location_id=${loc} AND s.created_at::date BETWEEN ${from}::date AND ${to}::date) AS pos_sales_tax,
+      (SELECT COALESCE(sum(rt.tax_amount),0) FROM pos_refund_tax_lines rt JOIN pos_refunds r ON r.id=rt.refund_id
+        WHERE rt.organization_id=${org} AND rt.location_id=${loc} AND r.created_at::date BETWEEN ${from}::date AND ${to}::date) AS pos_refund_tax,
+      (SELECT COALESCE(sum(l.quantity*l.unit_cost),0) FROM pos_sale_lines l JOIN pos_sales s ON s.id=l.sale_id
+        WHERE l.organization_id=${org} AND l.location_id=${loc} AND s.created_at::date BETWEEN ${from}::date AND ${to}::date) AS pos_sold_cost,
+      (SELECT COALESCE(sum(rl.quantity*sl.unit_cost),0) FROM pos_refund_lines rl
+        JOIN pos_sale_lines sl ON sl.id=rl.sale_line_id JOIN pos_refunds r ON r.id=rl.refund_id
+        WHERE rl.organization_id=${org} AND rl.location_id=${loc} AND rl.disposition='restock'
+          AND r.created_at::date BETWEEN ${from}::date AND ${to}::date) AS pos_restocked_cost,
+      (SELECT COALESCE(sum(i.subtotal),0) FROM invoices i
+        WHERE i.organization_id=${org} AND i.location_id=${loc} AND i.created_at::date BETWEEN ${from}::date AND ${to}::date) AS invoice_issued_revenue,
+      (SELECT COALESCE(sum(i.subtotal),0) FROM invoice_voids v JOIN invoices i ON i.id=v.invoice_id
+        WHERE v.organization_id=${org} AND v.location_id=${loc} AND v.created_at::date BETWEEN ${from}::date AND ${to}::date) AS invoice_voided_revenue,
+      (SELECT round(COALESCE(sum(c.cost),0),2) FROM invoices i LEFT JOIN invoice_costs c ON c.invoice_id=i.id
+        WHERE i.organization_id=${org} AND i.location_id=${loc} AND i.created_at::date BETWEEN ${from}::date AND ${to}::date) AS invoice_issued_cost,
+      (SELECT round(COALESCE(sum(c.cost),0),2) FROM invoice_voids v JOIN invoices i ON i.id=v.invoice_id LEFT JOIN invoice_costs c ON c.invoice_id=i.id
+        WHERE v.organization_id=${org} AND v.location_id=${loc} AND v.created_at::date BETWEEN ${from}::date AND ${to}::date) AS invoice_voided_cost,
+      (SELECT COALESCE(sum(e.amount),0) FROM expenses e LEFT JOIN expense_voids ev ON ev.expense_id=e.id
+        WHERE e.organization_id=${org} AND e.location_id=${loc} AND ev.id IS NULL
+          AND e.expense_date BETWEEN ${from}::date AND ${to}::date) AS expenses
+    ), calculated AS (SELECT *,
+      pos_gross_sales - pos_refunds - pos_sales_tax + pos_refund_tax + invoice_issued_revenue - invoice_voided_revenue AS revenue,
+      round(pos_sold_cost - pos_restocked_cost + invoice_issued_cost - invoice_voided_cost,2) AS cogs
+      FROM amounts)
+    SELECT revenue::numeric(30,2)::text AS revenue, cogs::numeric(30,2)::text AS cogs,
+      expenses::numeric(30,2)::text AS expenses, (revenue-cogs-expenses)::numeric(30,2)::text AS net,
+      pos_gross_sales::numeric(30,2)::text AS pos_gross_sales, pos_refunds::numeric(30,2)::text AS pos_refunds,
+      (pos_sales_tax-pos_refund_tax)::numeric(30,2)::text AS pos_sales_tax_excluded, pos_refund_tax::numeric(30,2)::text AS pos_refund_tax_excluded,
+      pos_sold_cost::numeric(30,2)::text AS pos_sold_cost, pos_restocked_cost::numeric(30,2)::text AS pos_restocked_cost,
+      invoice_issued_revenue::numeric(30,2)::text AS invoice_issued_revenue, invoice_voided_revenue::numeric(30,2)::text AS invoice_voided_revenue,
+      invoice_issued_cost::numeric(30,2)::text AS invoice_issued_cost, invoice_voided_cost::numeric(30,2)::text AS invoice_voided_cost
+    FROM calculated`.execute(db)).rows[0];
+  if (!totals) throw new Error('Accrual P&L totals not returned');
+  const categories = (await sql<Row>`SELECT e.category, sum(e.amount)::text AS amount, count(*)::int AS count
+    FROM expenses e LEFT JOIN expense_voids ev ON ev.expense_id=e.id
+    WHERE e.organization_id=${org} AND e.location_id=${loc} AND ev.id IS NULL
+      AND e.expense_date BETWEEN ${from}::date AND ${to}::date
+    GROUP BY e.category ORDER BY e.category`.execute(db)).rows;
+  const detailKeys = ['pos_gross_sales', 'pos_refunds', 'pos_sales_tax_excluded', 'pos_refund_tax_excluded',
+    'pos_sold_cost', 'pos_restocked_cost', 'invoice_issued_revenue', 'invoice_voided_revenue', 'invoice_issued_cost', 'invoice_voided_cost'];
+  return {
+    location_id: loc, from: q.from ?? null, to: q.to ?? null,
+    revenue: totals.revenue, cogs: totals.cogs, expenses: totals.expenses, net: totals.net,
+    detail: Object.fromEntries(detailKeys.map(key => [key, totals[key]])), expenses_by_category: categories,
+    notes: [
+      'Invoice subtotals and line costs are recorded on invoice creation and reversed on the void date, regardless of payment. Invoice tax is excluded. Missing invoice costs count as zero.',
+      'POS sales and refunds use their transaction dates and exclude net sales tax. Restocked returns reverse cost; defective returns do not. Online orders are excluded. Cost detail is rounded for display; invoice costs are rounded per invoice.',
+      'Expenses use the expense date and exclude voided expenses. Editing or voiding an expense can change past reports. Parts purchase expenses may overlap with item costs.',
+      'Transaction dates use the database session time zone. Invoice creation may not be the date work was completed. This is not a complete accounting ledger; payables, adjustments and closed periods are not tracked.',
+    ],
+  };
+}
+
 // Tax liability uses frozen invoice_tax_lines and POS tax snapshots (pos_sale_tax_lines minus pos_refund_tax_lines).
 // Voided invoices are excluded. POS amounts are net of refunds.
 export async function taxLiabilityReport(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<Row> {
@@ -317,6 +388,26 @@ export async function pnlCsv(db: Kysely<unknown>, p: Principal | null, q: Period
   return `${lines.join('\n')}\n`;
 }
 
+export async function accrualPnlCsv(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<string> {
+  const report = await accrualPnlReport(db, p, q);
+  const lines = ['section,key,value,count'];
+  const add = (section: string, key: unknown, value: unknown, count: unknown = '') => {
+    lines.push([section, key, value, count].map(csvCell).join(','));
+  };
+  add('report', 'location_id', report.location_id);
+  add('report', 'from', report.from ?? '');
+  add('report', 'to', report.to ?? '');
+  for (const key of ['revenue', 'cogs', 'expenses', 'net']) add('summary', key, report[key]);
+  if (typeof report.detail === 'object' && report.detail !== null) {
+    for (const [key, value] of Object.entries(report.detail as Row)) add('detail', key, value);
+  }
+  const categories = Array.isArray(report.expenses_by_category) ? report.expenses_by_category as Row[] : [];
+  for (const row of categories) add('expense_category', row.category, row.amount, row.count);
+  const notes = Array.isArray(report.notes) ? report.notes : [];
+  for (const note of notes) add('note', '', note);
+  return `${lines.join('\n')}\n`;
+}
+
 export async function taxLiabilityCsv(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<string> {
   const report = await taxLiabilityReport(db, p, q);
   const lines = ['jurisdiction_level,jurisdiction_name,rate,taxable_base,tax_collected,invoice_count,invoice_taxable_base,invoice_tax_collected,pos_taxable_base,pos_tax_collected,pos_sale_count'];
@@ -475,6 +566,42 @@ export async function pnlPdf(db: Kysely<unknown>, p: Principal | null, q: Period
   return {
     pdf: reportPdf({ title: 'Profit and Loss', subtitle: `Period ${rangeLabel(q.from, q.to, 'All dates')}`, sections }, branding, location),
     filename: `pnl-${fromTag}-${toTag}.pdf`,
+  };
+}
+
+export async function accrualPnlPdf(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await accrualPnlReport(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const detail = typeof report.detail === 'object' && report.detail !== null ? report.detail as Row : {};
+  const categories = Array.isArray(report.expenses_by_category) ? report.expenses_by_category as Row[] : [];
+  const notes = Array.isArray(report.notes) ? report.notes.map(note => ({ kind: 'note' as const, text: String(note) })) : [];
+  const labels: Record<string, string> = { ...pnlDetailLabels,
+    invoice_issued_revenue: 'Invoice revenue on creation', invoice_voided_revenue: 'Invoice revenue reversed on void',
+    invoice_issued_cost: 'Invoice cost on creation', invoice_voided_cost: 'Invoice cost reversed on void' };
+  const sections: PdfSection[] = [
+    { kind: 'heading', text: 'Summary' },
+    { kind: 'summary', rows: [
+      { label: 'Revenue', value: oneLineValue(report.revenue) },
+      { label: 'Cost of goods sold', value: oneLineValue(report.cogs) },
+      { label: 'Expenses', value: oneLineValue(report.expenses) },
+      { label: 'Net', value: oneLineValue(report.net), strong: true },
+    ] },
+    { kind: 'heading', text: 'Breakdown' },
+    { kind: 'table', table: {
+      columns: [{ label: 'Item', width: 392 }, { label: 'Amount', width: 140, align: 'right' }],
+      rows: Object.entries(detail).map(([key, value]) => [labels[key] ?? key, oneLineValue(value)]),
+    } },
+    { kind: 'heading', text: 'Expenses by category' },
+    { kind: 'table', table: {
+      columns: [{ label: 'Category', width: 352 }, { label: 'Amount', width: 110, align: 'right' }, { label: 'Count', width: 70, align: 'right' }],
+      rows: categories.map(row => [oneLineValue(row.category), oneLineValue(row.amount), oneLineValue(row.count)]),
+    } },
+    ...notes,
+  ];
+  return {
+    pdf: reportPdf({ title: 'Accrual Profit and Loss', subtitle: `Period ${rangeLabel(q.from, q.to, 'All dates')}`, sections }, branding, location),
+    filename: `accrual-pnl-${q.from ?? 'all'}-${q.to ?? 'all'}.pdf`,
   };
 }
 

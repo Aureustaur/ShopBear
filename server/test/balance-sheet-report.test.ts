@@ -86,7 +86,8 @@ describe('balance sheet report', () => {
       opening_cash: '0.00', pos_cash_sales: '0.00', pos_cash_refunds: '0.00', cash: '0.00',
       invoice_receivables: '0.00', inventory: '0.00', total_assets: '0.00',
       store_credit: '0.00', customer_deposits: '0.00', total_liabilities: '0.00',
-      owner_contributions: '0.00', owner_draws: '0.00', opening_owner_equity: '0.00', owner_equity: '0.00', check: '0.00',
+      owner_contributions: '0.00', owner_draws: '0.00', opening_owner_equity: '0.00', owner_equity: '0.00',
+      sales_tax_collected: '0.00', sales_tax_remitted: '0.00', sales_tax_owed: '0.00', check: '0.00',
     });
     expect(empty.json().notes.length).toBeGreaterThan(0);
 
@@ -141,23 +142,47 @@ describe('balance sheet report', () => {
     expect(invoice.statusCode).toBe(201);
     expect((await managerInject({ method: 'POST', url: '/api/v1/invoice-deposits', payload: { location_id: location, customer_id: customer.json().id, amount: '30.00', method: 'cash' } })).statusCode).toBe(201);
 
+    // Sales tax: 10% state rule added after the earlier sales. A new 50.00 invoice adds 5.00 tax.
+    expect((await inject({ method: 'PUT', url: `/api/v1/locations/${location}`, payload: { region: 'CA', county: 'Tax County', city: 'Tax City' } })).statusCode).toBe(200);
+    expect((await inject({ method: 'PUT', url: '/api/v1/tax/rules', payload: { location_id: location, rules: [
+      { level: 'state', name: 'CA', rate: '0.10', effective_from: '2020-01-01' },
+    ] } })).statusCode).toBe(200);
+    const taxedInvoice = await managerInject({ method: 'POST', url: '/api/v1/invoices', payload: { location_id: location, customer_id: customer.json().id, apply_deposits: false, lines: [{ description: 'Taxed repair', quantity: '1', unit_price: '50.00', unit_cost: '0.0000', product_type: 'part_bulk' }] } });
+    expect(taxedInvoice.statusCode).toBe(201);
+    expect(taxedInvoice.json()).toMatchObject({ tax_total: '5.00', total: '55.00' });
+
+    // Sales tax remittances included as of 2026-12-31: state payment 2.00. A voided payment and a later payment are excluded.
+    const remittancesUrl = `/api/v1/reports/sales-tax-remittances?location_id=${location}`;
+    expect((await managerInject({ method: 'POST', url: remittancesUrl,
+      payload: { remittance_date: '2026-06-01', jurisdiction_level: 'state', jurisdiction_name: 'CA', amount: '2.00', note: 'Partial payment' } })).statusCode).toBe(201);
+    const voidedRemittance = await managerInject({ method: 'POST', url: remittancesUrl,
+      payload: { remittance_date: '2026-06-02', jurisdiction_level: 'state', jurisdiction_name: 'CA', amount: '1.00' } });
+    expect(voidedRemittance.statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: `/api/v1/reports/sales-tax-remittances/${voidedRemittance.json().id}/void`,
+      payload: { reason: 'Wrong amount' } })).statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: remittancesUrl,
+      payload: { remittance_date: '2027-01-05', jurisdiction_level: 'state', jurisdiction_name: 'CA', amount: '1.00' } })).statusCode).toBe(201);
+
     // Known dataset as of 2026-12-31:
     // Cash = 100.00 opening + 40.00 POS cash sales - 20.00 POS cash refunds + 30.00 contributions - 10.00 draws = 140.00.
-    // Inventory = 9 units at 5.00 = 45.00. Receivables = 100.00. Liabilities = 30.00 deposits.
+    // Inventory = 9 units at 5.00 = 45.00. Receivables = 100.00 + 55.00 taxed invoice = 155.00.
+    // Sales tax collected = 5.00, remitted = 2.00, owed = 3.00. Liabilities = 30.00 deposits + 3.00 tax owed = 33.00.
     // Equity = -40.00 opening + 30.00 contributions - 10.00 draws = -20.00.
-    // Total assets = 140.00 + 100.00 + 45.00 = 285.00. Check = 285.00 - 30.00 - (-20.00) = 275.00.
+    // Total assets = 140.00 + 155.00 + 45.00 = 340.00. Check = 340.00 - 33.00 - (-20.00) = 327.00.
     const report = await managerInject({ method: 'GET', url: reportUrl('2026-12-31') });
     expect(report.statusCode).toBe(200);
     expect(report.json()).toMatchObject({
       location_id: location, as_of: '2026-12-31', opening_as_of: '2026-01-01',
       opening_cash: '100.00', pos_cash_sales: '40.00', pos_cash_refunds: '20.00',
       owner_contributions: '30.00', owner_draws: '10.00', cash: '140.00',
-      invoice_receivables: '100.00', inventory: '45.00', total_assets: '285.00',
-      store_credit: '0.00', customer_deposits: '30.00', total_liabilities: '30.00',
-      opening_owner_equity: '-40.00', owner_equity: '-20.00', check: '275.00',
+      invoice_receivables: '155.00', inventory: '45.00', total_assets: '340.00',
+      store_credit: '0.00', customer_deposits: '30.00',
+      sales_tax_collected: '5.00', sales_tax_remitted: '2.00', sales_tax_owed: '3.00', total_liabilities: '33.00',
+      opening_owner_equity: '-40.00', owner_equity: '-20.00', check: '327.00',
     });
     expect(report.json().notes.join(' ')).toContain('not a complete balance sheet');
     expect(report.json().notes.join(' ')).toContain('contributions');
+    expect(report.json().notes.join(' ')).toContain('Sales tax owed');
 
     // The as-of date cannot be before the opening date, and the default date is today.
     expect((await managerInject({ method: 'GET', url: reportUrl('2025-12-31') })).statusCode).toBe(400);
@@ -176,11 +201,15 @@ describe('balance sheet report', () => {
     expect(csvText).toContain('assets,owner_contributions,30.00');
     expect(csvText).toContain('assets,owner_draws,10.00');
     expect(csvText).toContain('assets,cash,140.00');
-    expect(csvText).toContain('assets,total_assets,285.00');
-    expect(csvText).toContain('liabilities,total_liabilities,30.00');
+    expect(csvText).toContain('assets,total_assets,340.00');
+    expect(csvText).toContain('tax,sales_tax_collected,5.00');
+    expect(csvText).toContain('tax,sales_tax_remitted,2.00');
+    expect(csvText).toContain('tax,sales_tax_owed,3.00');
+    expect(csvText).toContain('liabilities,sales_tax_owed,3.00');
+    expect(csvText).toContain('liabilities,total_liabilities,33.00');
     expect(csvText).toContain('equity,opening_owner_equity,-40.00');
     expect(csvText).toContain('equity,owner_equity,-20.00');
-    expect(csvText).toContain('check,assets_minus_liabilities_minus_equity,275.00');
+    expect(csvText).toContain('check,assets_minus_liabilities_minus_equity,327.00');
     expect(csvText).toContain('note,,');
 
     // PDF: white-label document with the report filename.

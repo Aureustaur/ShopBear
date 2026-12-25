@@ -3,7 +3,7 @@ import type { Kysely } from 'kysely';
 import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
-import { balanceSheetCsv, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, saveBalanceSheetOpening, voidBalanceSheetOwnerMovement } from './balance-sheet.js';
+import { balanceSheetCsv, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createSalesTaxRemittance, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, voidBalanceSheetOwnerMovement, voidSalesTaxRemittance } from './balance-sheet.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
@@ -118,12 +118,14 @@ const balanceSheetResponse = obj({
   location_id: id, as_of: dateString, opening_as_of: { type: ['string', 'null'] },
   opening_cash: numericString, pos_cash_sales: numericString, pos_cash_refunds: numericString, cash: numericString,
   invoice_receivables: numericString, inventory: numericString, total_assets: numericString,
-  store_credit: numericString, customer_deposits: numericString, total_liabilities: numericString,
+  store_credit: numericString, customer_deposits: numericString,
+  sales_tax_collected: numericString, sales_tax_remitted: numericString, sales_tax_owed: numericString, total_liabilities: numericString,
   owner_contributions: numericString, owner_draws: numericString,
   opening_owner_equity: numericString, owner_equity: numericString, check: numericString, notes: arrayOf(str),
 }, ['location_id', 'as_of', 'opening_as_of', 'opening_cash', 'pos_cash_sales', 'pos_cash_refunds',
   'owner_contributions', 'owner_draws', 'cash',
-  'invoice_receivables', 'inventory', 'total_assets', 'store_credit', 'customer_deposits', 'total_liabilities',
+  'invoice_receivables', 'inventory', 'total_assets', 'store_credit', 'customer_deposits',
+  'sales_tax_collected', 'sales_tax_remitted', 'sales_tax_owed', 'total_liabilities',
   'opening_owner_equity', 'owner_equity', 'check', 'notes']);
 const ownerMovementRow = obj({
   id, location_id: id, movement_date: dateString, kind: { type: 'string', enum: ['contribution', 'draw'] }, amount: numericString,
@@ -139,6 +141,22 @@ const ownerMovementBody = obj({
   note: { type: 'string', maxLength: 400 },
 }, ['movement_date', 'kind', 'amount']);
 const ownerMovementVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
+const taxRemittanceRow = obj({
+  id, location_id: id, remittance_date: dateString,
+  jurisdiction_level: { type: 'string', enum: ['state', 'county', 'city'] }, jurisdiction_name: str, amount: numericString,
+  note: { type: ['string', 'null'] }, entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
+  voided: { type: 'boolean' }, void_reason: { type: ['string', 'null'] },
+}, ['id', 'location_id', 'remittance_date', 'jurisdiction_level', 'jurisdiction_name', 'amount', 'note', 'entered_by', 'entered_at', 'voided', 'void_reason']);
+const taxRemittancesResponse = obj({
+  location_id: id, remittances: arrayOf(taxRemittanceRow), notes: arrayOf(str),
+}, ['location_id', 'remittances', 'notes']);
+const taxRemittanceBody = obj({
+  remittance_date: dateString, jurisdiction_level: { type: 'string', enum: ['state', 'county', 'city'] },
+  jurisdiction_name: { type: 'string', minLength: 1, maxLength: 200 },
+  amount: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', exclusiveMinimum: 0 }], description: 'Money amount, up to two decimal places, more than zero' },
+  note: { type: 'string', maxLength: 400 },
+}, ['remittance_date', 'jurisdiction_level', 'jurisdiction_name', 'amount']);
+const taxRemittanceVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
 const openingWriteBody = obj({
   as_of: dateString,
   cash_amount: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }], description: 'Money amount, up to two decimal places' },
@@ -368,6 +386,14 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   app.post('/api/v1/reports/balance-sheet-owner-movements/:id/void', {
     schema: { summary: 'Void an owner contribution or draw (manager only)', params, body: ownerMovementVoidBody, response: result(ownerMovementRow, 201) },
   }, async (request, reply) => reply.code(201).send(await voidBalanceSheetOwnerMovement(db, actorOf(request), parsedId(request), balanceSheetOwnerMovementVoidInput.parse(request.body).reason)));
+  app.get('/api/v1/reports/sales-tax-remittances', { schema: { summary: 'Sales tax remittances paid to tax authorities for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(taxRemittancesResponse) } }, async request =>
+    salesTaxRemittancesReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query)));
+  app.post('/api/v1/reports/sales-tax-remittances', {
+    schema: { summary: 'Record a sales tax remittance for a location (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: taxRemittanceBody, response: result(taxRemittanceRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await createSalesTaxRemittance(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, salesTaxRemittanceInput.parse(request.body))));
+  app.post('/api/v1/reports/sales-tax-remittances/:id/void', {
+    schema: { summary: 'Void a sales tax remittance (manager only)', params, body: taxRemittanceVoidBody, response: result(taxRemittanceRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await voidSalesTaxRemittance(db, actorOf(request), parsedId(request), salesTaxRemittanceVoidInput.parse(request.body).reason)));
   app.get('/api/v1/reports/balance-sheet', { schema: { summary: 'Balance sheet as of a date: assets, liabilities, owner equity, and check line', querystring: valuationQuerySchema, response: result(balanceSheetResponse) } }, async request =>
     balanceSheetReport(db, actorOf(request), valuationQuery.parse(request.query)));
   app.get('/api/v1/reports/balance-sheet.csv', {

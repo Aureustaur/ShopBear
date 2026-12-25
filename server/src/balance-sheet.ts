@@ -2,7 +2,7 @@ import { sql, type Kysely } from 'kysely';
 import { z } from 'zod';
 import { auditAuth, requirePermission, type Principal } from './auth.js';
 import { PlatformError, getBranding, uuid } from './platform.js';
-import { csvCell, inventoryValuation, invoiceReceivablesReport, liabilityBalancesReport, type ValuationQuery } from './reports.js';
+import { csvCell, inventoryValuation, invoiceReceivablesReport, liabilityBalancesReport, taxActivityReport, type ValuationQuery } from './reports.js';
 import { reportPdf, type PdfSection } from './report-pdf.js';
 
 type Row = Record<string, unknown>;
@@ -41,6 +41,22 @@ export const balanceSheetOwnerMovementVoidInput = z.object({
 }).strict();
 export type BalanceSheetOwnerMovementVoidInput = z.infer<typeof balanceSheetOwnerMovementVoidInput>;
 
+// Manager-only: record a sales tax payment to a tax authority.
+export const salesTaxRemittanceInput = z.object({
+  remittance_date: isoDate,
+  jurisdiction_level: z.enum(['state', 'county', 'city']),
+  jurisdiction_name: z.string().trim().min(1).max(200),
+  amount: moneyInput(false).refine(value => Number(value) > 0, 'Amount must be more than zero'),
+  note: z.string().trim().max(400).optional(),
+}).strict();
+export type SalesTaxRemittanceInput = z.infer<typeof salesTaxRemittanceInput>;
+
+// Manager-only: void a sales tax remittance with a reason.
+export const salesTaxRemittanceVoidInput = z.object({
+  reason: z.string().trim().min(1).max(400),
+}).strict();
+export type SalesTaxRemittanceVoidInput = z.infer<typeof salesTaxRemittanceVoidInput>;
+
 const NOTES = [
   'Opening amounts are entered by hand. They are not calculated from the ledger.',
   'Owner contributions and draws after the opening date are tracked separately.',
@@ -53,12 +69,21 @@ const MOVEMENT_NOTES = [
   'Voided movements stay in the list and are skipped by the balance sheet.',
 ];
 
+const REMITTANCE_NOTES = [
+  'Sales tax remittances reduce sales tax owed on the balance sheet. Record the amount paid to each tax authority and the date it was paid.',
+  'Remittances on or before the as-of date reduce sales tax owed. Voided remittances stay in the list and are skipped by the balance sheet.',
+  'Remittances do not change the cash line; bank accounts are not tracked.',
+];
+
 const OPENING_COLUMNS = sql`location_id, as_of::text AS as_of,
   cash_amount::text AS cash_amount, owner_equity_amount::text AS owner_equity_amount,
   entered_by, entered_at`;
 
 const MOVEMENT_COLUMNS = sql`m.id, m.location_id, m.movement_date::text AS movement_date, m.kind, m.amount::text AS amount,
   m.note, m.entered_by, m.entered_at, v.id IS NOT NULL AS voided, v.reason AS void_reason`;
+
+const REMITTANCE_COLUMNS = sql`r.id, r.location_id, r.remittance_date::text AS remittance_date, r.jurisdiction_level,
+  r.jurisdiction_name, r.amount::text AS amount, r.note, r.entered_by, r.entered_at, v.id IS NOT NULL AS voided, v.reason AS void_reason`;
 
 const cents = (value: unknown): number => Math.round(Number(value ?? 0) * 100);
 const money = (value: number): string => (value / 100).toFixed(2);
@@ -153,6 +178,50 @@ export async function voidBalanceSheetOwnerMovement(db: Kysely<unknown>, p: Prin
   });
 }
 
+export async function salesTaxRemittancesReport(db: Kysely<unknown>, p: Principal | null, q: BalanceSheetOpeningQuery): Promise<Row> {
+  const actor = await access(db, p, 'reports.read', q.location_id);
+  const remittances = (await sql<Row>`SELECT ${REMITTANCE_COLUMNS}
+    FROM sales_tax_remittances r
+    LEFT JOIN sales_tax_remittance_voids v ON v.remittance_id=r.id
+    WHERE r.organization_id=${actor.orgId} AND r.location_id=${q.location_id}
+    ORDER BY r.remittance_date, r.entered_at, r.id`.execute(db)).rows;
+  return { location_id: q.location_id, remittances, notes: REMITTANCE_NOTES };
+}
+
+export async function createSalesTaxRemittance(db: Kysely<unknown>, p: Principal | null, location: string, input: SalesTaxRemittanceInput): Promise<Row> {
+  const actor = await access(db, p, 'reports.manage', location);
+  return db.transaction().execute(async trx => {
+    const note = input.note ? input.note : null;
+    const row = (await sql<Row>`INSERT INTO sales_tax_remittances(organization_id, location_id, remittance_date, jurisdiction_level, jurisdiction_name, amount, note, entered_by, entered_at)
+      VALUES (${actor.orgId}, ${location}, ${input.remittance_date}::date, ${input.jurisdiction_level}, ${input.jurisdiction_name}, ${input.amount}::numeric, ${note}, ${actor.userId}, now())
+      RETURNING id, location_id, remittance_date::text AS remittance_date, jurisdiction_level, jurisdiction_name, amount::text AS amount, note, entered_by, entered_at`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Sales tax remittance save failed');
+    const saved = { ...row, voided: false, void_reason: null };
+    await auditAuth(trx, actor, 'sales_tax_remittance.create', 'sales_tax_remittance', row.id, location, saved);
+    return saved;
+  });
+}
+
+export async function voidSalesTaxRemittance(db: Kysely<unknown>, p: Principal | null, id: string, reason: string): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const remittance = (await sql<Row>`SELECT id, location_id, remittance_date::text AS remittance_date, jurisdiction_level,
+      jurisdiction_name, amount::text AS amount, note, entered_by, entered_at FROM sales_tax_remittances
+      WHERE organization_id=${actor.orgId} AND id=${id} FOR UPDATE`.execute(trx)).rows[0];
+    if (!remittance || typeof remittance.location_id !== 'string') throw new PlatformError('Sales tax remittance not found', 404);
+    const location = remittance.location_id;
+    await access(trx, actor, 'reports.manage', location);
+    const existing = (await sql<{ id: string }>`SELECT id FROM sales_tax_remittance_voids WHERE remittance_id=${id}`.execute(trx)).rows[0];
+    if (existing) throw new PlatformError('Sales tax remittance is already voided', 409);
+    const row = (await sql<Row>`INSERT INTO sales_tax_remittance_voids(organization_id, location_id, remittance_id, reason, voided_by)
+      VALUES (${actor.orgId}, ${location}, ${id}, ${reason}, ${actor.userId}) RETURNING id, reason, voided_by, created_at`.execute(trx)).rows[0];
+    if (!row) throw new Error('Sales tax remittance void failed');
+    await auditAuth(trx, actor, 'sales_tax_remittance.void', 'sales_tax_remittance', id, location, row);
+    return { ...remittance, voided: true, void_reason: row.reason };
+  });
+}
+
 // Balance sheet as of one date, built from the opening amounts and the existing reports.
 // Assets are cash, invoice receivables, and inventory at cost; liabilities are store credit and customer deposits.
 // Owner equity is the entered opening amount. The check line is assets minus liabilities minus equity.
@@ -183,11 +252,18 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
       AND created_at::date <= ${asOf}::date
       AND (${opening?.as_of ?? null}::date IS NULL OR created_at::date > ${opening?.as_of ?? null}::date)`.execute(db)).rows[0];
   if (!posCash) throw new Error('POS cash totals not returned');
+  const remitted = (await sql<{ remitted: string }>`SELECT COALESCE(sum(r.amount), 0)::numeric(30,2)::text AS remitted
+    FROM sales_tax_remittances r
+    WHERE r.organization_id=${actor.orgId} AND r.location_id=${q.location_id}
+      AND r.remittance_date <= ${asOf}::date
+      AND NOT EXISTS (SELECT 1 FROM sales_tax_remittance_voids v WHERE v.remittance_id=r.id)`.execute(db)).rows[0];
+  if (!remitted) throw new Error('Sales tax remittance totals not returned');
   const dated = { location_id: q.location_id, as_of: asOf };
-  const [receivables, valuation, liabilities] = await Promise.all([
+  const [receivables, valuation, liabilities, taxActivity] = await Promise.all([
     invoiceReceivablesReport(db, p, dated),
     inventoryValuation(db, p, dated),
     liabilityBalancesReport(db, p, dated),
+    taxActivityReport(db, p, { location_id: q.location_id, to: asOf }),
   ]);
   const openingCash = cents(opening?.cash_amount ?? 0);
   const openingEquity = cents(opening?.owner_equity_amount ?? 0);
@@ -201,7 +277,10 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
   const totalAssets = cash + invoiceReceivables + inventory;
   const storeCredit = cents(liabilities.store_credit_balance);
   const customerDeposits = cents(liabilities.deposit_balance);
-  const totalLiabilities = storeCredit + customerDeposits;
+  const salesTaxCollected = cents(taxActivity.total_net_tax);
+  const salesTaxRemitted = cents(remitted.remitted);
+  const salesTaxOwed = salesTaxCollected - salesTaxRemitted;
+  const totalLiabilities = storeCredit + customerDeposits + salesTaxOwed;
   const ownerEquity = openingEquity + contributions - draws;
   const check = totalAssets - totalLiabilities - ownerEquity;
   return {
@@ -210,10 +289,13 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
     opening_cash: money(openingCash), pos_cash_sales: money(cashSales), pos_cash_refunds: money(cashRefunds),
     owner_contributions: money(contributions), owner_draws: money(draws), cash: money(cash),
     invoice_receivables: money(invoiceReceivables), inventory: money(inventory), total_assets: money(totalAssets),
-    store_credit: money(storeCredit), customer_deposits: money(customerDeposits), total_liabilities: money(totalLiabilities),
+    store_credit: money(storeCredit), customer_deposits: money(customerDeposits),
+    sales_tax_collected: money(salesTaxCollected), sales_tax_remitted: money(salesTaxRemitted), sales_tax_owed: money(salesTaxOwed),
+    total_liabilities: money(totalLiabilities),
     opening_owner_equity: money(openingEquity), owner_equity: money(ownerEquity), check: money(check),
     notes: [
-      'Assets are cash, invoice receivables, and inventory at weighted average cost. Liabilities are store credit and customer deposits. Sales tax owed is excluded because remittances are not tracked.',
+      'Assets are cash, invoice receivables, and inventory at weighted average cost. Liabilities are store credit, customer deposits, and sales tax owed.',
+      'Sales tax owed is net tax activity through the as-of date (issued invoice tax less voided invoice tax, plus POS sale tax less POS refund tax) minus recorded sales tax remittances through that date. It can be negative when remittances are more than recorded tax activity. Remittances do not change the cash line; bank accounts are not tracked.',
       opening
         ? `Cash is the opening cash at ${opening.as_of} plus POS cash sales less POS cash refunds, owner contributions, and owner draws after that date through the as-of date. POS session opening floats are not added again.`
         : 'No opening amounts are saved, so opening cash and owner equity are zero and all recorded POS cash activity and owner movements through the as-of date are included.',
@@ -233,7 +315,8 @@ export async function balanceSheetCsv(db: Kysely<unknown>, p: Principal | null, 
   for (const key of ['opening_cash', 'pos_cash_sales', 'pos_cash_refunds', 'owner_contributions', 'owner_draws', 'cash']) add('assets', key, report[key]);
   for (const key of ['invoice_receivables', 'inventory']) add('assets', key, report[key]);
   add('assets', 'total_assets', report.total_assets);
-  for (const key of ['store_credit', 'customer_deposits']) add('liabilities', key, report[key]);
+  for (const key of ['sales_tax_collected', 'sales_tax_remitted', 'sales_tax_owed']) add('tax', key, report[key]);
+  for (const key of ['store_credit', 'customer_deposits', 'sales_tax_owed']) add('liabilities', key, report[key]);
   add('liabilities', 'total_liabilities', report.total_liabilities);
   for (const key of ['opening_owner_equity', 'owner_contributions', 'owner_draws', 'owner_equity']) add('equity', key, report[key]);
   add('check', 'assets_minus_liabilities_minus_equity', report.check);
@@ -272,6 +355,9 @@ export async function balanceSheetPdf(db: Kysely<unknown>, p: Principal | null, 
     { kind: 'summary', rows: [
       { label: 'Store credit', value: text(report.store_credit) },
       { label: 'Customer deposits', value: text(report.customer_deposits) },
+      { label: 'Sales tax collected', value: text(report.sales_tax_collected) },
+      { label: 'Sales tax remitted', value: text(report.sales_tax_remitted) },
+      { label: 'Sales tax owed', value: text(report.sales_tax_owed) },
       { label: 'Total liabilities', value: text(report.total_liabilities), strong: true },
     ] },
     { kind: 'heading', text: 'Owner equity and check' },

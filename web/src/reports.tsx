@@ -91,9 +91,16 @@ type BalanceSheet = {
   opening_cash: string; pos_cash_sales: string; pos_cash_refunds: string;
   owner_contributions: string; owner_draws: string; cash: string;
   invoice_receivables: string; inventory: string; total_assets: string;
-  store_credit: string; customer_deposits: string; total_liabilities: string;
+  store_credit: string; customer_deposits: string;
+  sales_tax_collected: string; sales_tax_remitted: string; sales_tax_owed: string; total_liabilities: string;
   opening_owner_equity: string; owner_equity: string; check: string; notes: string[];
 };
+type TaxRemittance = {
+  id: string; location_id: string; remittance_date: string; jurisdiction_level: 'state' | 'county' | 'city';
+  jurisdiction_name: string; amount: string; note: string | null; entered_by: string | null; entered_at: string;
+  voided: boolean; void_reason: string | null;
+};
+type TaxRemittances = { location_id: string; remittances: TaxRemittance[]; notes: string[] };
 type OwnerMovement = {
   id: string; location_id: string; movement_date: string; kind: 'contribution' | 'draw'; amount: string; note: string | null;
   entered_by: string | null; entered_at: string; voided: boolean; void_reason: string | null;
@@ -236,6 +243,13 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [movementMessage, setMovementMessage] = useState<string | null>(null);
   const [voidingMovementId, setVoidingMovementId] = useState<string | null>(null);
   const [movementVoidReason, setMovementVoidReason] = useState('');
+  const [taxRemittances, setTaxRemittances] = useState<TaxRemittances | null>(null);
+  const [remittancesLoading, setRemittancesLoading] = useState(false);
+  const [remittancesError, setRemittancesError] = useState<string | null>(null);
+  const [remittanceDraft, setRemittanceDraft] = useState<{ remittance_date: string; jurisdiction_level: 'state' | 'county' | 'city'; jurisdiction_name: string; amount: string; note: string }>({ remittance_date: today(), jurisdiction_level: 'state', jurisdiction_name: '', amount: '', note: '' });
+  const [remittanceMessage, setRemittanceMessage] = useState<string | null>(null);
+  const [voidingRemittanceId, setVoidingRemittanceId] = useState<string | null>(null);
+  const [remittanceVoidReason, setRemittanceVoidReason] = useState('');
   const [asOf, setAsOf] = useState(today());
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -325,10 +339,50 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     });
   }
 
+  async function loadTaxRemittances() {
+    if (!locationId) return;
+    setRemittancesLoading(true); setRemittancesError(null);
+    try {
+      setTaxRemittances(await request<TaxRemittances>(`/api/v1/reports/sales-tax-remittances?location_id=${encodeURIComponent(locationId)}`));
+    } catch (caught) {
+      setTaxRemittances(null); setRemittancesError(msg(caught));
+    } finally { setRemittancesLoading(false); }
+  }
+
+  async function addTaxRemittance(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      setRemittanceMessage(null);
+      const note = remittanceDraft.note.trim();
+      await request(`/api/v1/reports/sales-tax-remittances?location_id=${encodeURIComponent(locationId)}`, json('POST', {
+        remittance_date: remittanceDraft.remittance_date, jurisdiction_level: remittanceDraft.jurisdiction_level,
+        jurisdiction_name: remittanceDraft.jurisdiction_name, amount: remittanceDraft.amount,
+        ...(note ? { note } : {}),
+      }));
+      setRemittanceDraft({ ...remittanceDraft, jurisdiction_name: '', amount: '', note: '' });
+      setRemittanceMessage('Sales tax remittance saved.');
+      await loadTaxRemittances();
+    });
+  }
+
+  async function voidTaxRemittance(event: React.FormEvent, remittance: TaxRemittance) {
+    event.preventDefault();
+    const reason = remittanceVoidReason.trim();
+    if (!reason) return;
+    await run(async () => {
+      await request(`/api/v1/reports/sales-tax-remittances/${encodeURIComponent(remittance.id)}/void`, json('POST', { reason }));
+      setVoidingRemittanceId(null); setRemittanceVoidReason('');
+      setRemittanceMessage('Sales tax remittance voided.');
+      await loadTaxRemittances();
+    });
+  }
+
   useEffect(() => {
     if (!locationId || !canReports) return;
     void loadOpening();
     void loadOwnerMovements();
+    void loadTaxRemittances();
   }, [locationId, canReports]);
 
   useEffect(() => {
@@ -550,7 +604,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
       {canReports && <>
         <h2>Reports</h2>
         <div className="toolbar">
-          <button type="button" onClick={() => { void loadOpening(); void loadOwnerMovements(); void loadReports(); }} disabled={busy}>Run reports</button>
+          <button type="button" onClick={() => { void loadOpening(); void loadOwnerMovements(); void loadTaxRemittances(); void loadReports(); }} disabled={busy}>Run reports</button>
           {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download payment-based invoice P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/accrual-pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
@@ -646,6 +700,51 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
                 </tr>)}</tbody>
               </table></div>}
             <p>{ownerMovements.notes.join(' ')}</p>
+          </>}
+        </section>}
+        {(remittancesLoading || remittancesError || taxRemittances) && <section aria-label="Sales tax remittances">
+          <h3>Sales tax remittances</h3>
+          {remittancesLoading && <p role="status">Loading sales tax remittances…</p>}
+          {remittancesError && <p className="alert error" role="alert">{remittancesError}</p>}
+          {remittanceMessage && <p role="status">{remittanceMessage}</p>}
+          {canReportsManage && <form onSubmit={event => void addTaxRemittance(event)} aria-label="Add sales tax remittance">
+            <label className="field">Date paid<input type="date" required value={remittanceDraft.remittance_date} disabled={busy}
+              onChange={event => setRemittanceDraft({ ...remittanceDraft, remittance_date: event.target.value })} /></label>
+            <label className="field">Level<select value={remittanceDraft.jurisdiction_level} disabled={busy}
+              onChange={event => setRemittanceDraft({ ...remittanceDraft, jurisdiction_level: event.target.value === 'county' ? 'county' : event.target.value === 'city' ? 'city' : 'state' })}>
+              <option value="state">State</option>
+              <option value="county">County</option>
+              <option value="city">City</option>
+            </select></label>
+            <label className="field">Tax authority name<input required maxLength={200} value={remittanceDraft.jurisdiction_name} disabled={busy}
+              onChange={event => setRemittanceDraft({ ...remittanceDraft, jurisdiction_name: event.target.value })} /></label>
+            <label className="field">Amount paid<input required inputMode="decimal" value={remittanceDraft.amount} disabled={busy}
+              onChange={event => setRemittanceDraft({ ...remittanceDraft, amount: event.target.value })} /></label>
+            <label className="field">Note (optional)<input maxLength={400} value={remittanceDraft.note} disabled={busy}
+              onChange={event => setRemittanceDraft({ ...remittanceDraft, note: event.target.value })} /></label>
+            <button type="submit" disabled={busy}>Add tax remittance</button>
+          </form>}
+          {taxRemittances && taxRemittances.location_id === locationId && <>
+            {taxRemittances.remittances.length === 0 ? <p>No sales tax remittances are saved for this location.</p> :
+              <div className="table-wrap" role="region" aria-label="Sales tax remittances table" tabIndex={0}><table>
+                <thead><tr><th>Date paid</th><th>Level</th><th>Tax authority</th><th>Amount</th><th>Note</th><th>Entered by user ID</th><th>Entered at</th><th>Status</th><th></th></tr></thead>
+                <tbody>{taxRemittances.remittances.map(remittance => <tr key={remittance.id}>
+                  <td>{remittance.remittance_date}</td><td>{remittance.jurisdiction_level}</td><td>{remittance.jurisdiction_name}</td>
+                  <td>{remittance.amount}</td><td>{remittance.note ?? '-'}</td><td>{remittance.entered_by ?? 'Not recorded'}</td>
+                  <td>{remittance.entered_at}</td><td>{remittance.voided ? `Voided: ${remittance.void_reason ?? ''}` : 'Active'}</td>
+                  <td>{canReportsManage && !remittance.voided && (voidingRemittanceId === remittance.id
+                    ? <form onSubmit={event => void voidTaxRemittance(event, remittance)} aria-label={`Void sales tax remittance ${remittance.remittance_date}`} className="row-actions">
+                      <label className="field">Reason for voiding<input required maxLength={400} value={remittanceVoidReason} disabled={busy}
+                        onChange={event => setRemittanceVoidReason(event.target.value)} /></label>
+                      <button disabled={busy || !remittanceVoidReason.trim()}>Confirm void</button>
+                      <button type="button" className="secondary" disabled={busy}
+                        onClick={() => { setVoidingRemittanceId(null); setRemittanceVoidReason(''); }}>Cancel</button>
+                    </form>
+                    : <button type="button" className="secondary" disabled={busy}
+                      onClick={() => { setVoidingRemittanceId(remittance.id); setRemittanceVoidReason(''); }}>Void</button>)}</td>
+                </tr>)}</tbody>
+              </table></div>}
+            <p>{taxRemittances.notes.join(' ')}</p>
           </>}
         </section>}
         {pnl && <section aria-label="Payment-based invoice P and L summary">
@@ -789,6 +888,9 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <dt>Total assets</dt><dd>{balanceSheet.total_assets}</dd>
             <dt>Store credit</dt><dd>{balanceSheet.store_credit}</dd>
             <dt>Customer deposits</dt><dd>{balanceSheet.customer_deposits}</dd>
+            <dt>Sales tax collected</dt><dd>{balanceSheet.sales_tax_collected}</dd>
+            <dt>Sales tax remitted</dt><dd>{balanceSheet.sales_tax_remitted}</dd>
+            <dt>Sales tax owed</dt><dd>{balanceSheet.sales_tax_owed}</dd>
             <dt>Total liabilities</dt><dd>{balanceSheet.total_liabilities}</dd>
             <dt>Opening owner equity</dt><dd>{balanceSheet.opening_owner_equity}</dd>
             <dt>Owner equity</dt><dd>{balanceSheet.owner_equity}</dd>

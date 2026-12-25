@@ -160,6 +160,54 @@ describe('balance sheet opening amounts', () => {
     expect((await inject({ method: 'GET', url: movementsUrl('00000000-0000-4000-8000-000000000000') })).statusCode).toBe(404);
     expect((await server.inject({ method: 'GET', url: movementsUrl(location) })).statusCode).toBe(401);
 
+    // Sales tax remittances: list, add, void, validation, and permissions.
+    const remittanceUrl = (loc: string) => `/api/v1/reports/sales-tax-remittances?location_id=${loc}`;
+    const emptyRemittances = await inject({ method: 'GET', url: remittanceUrl(location) });
+    expect(emptyRemittances.statusCode).toBe(200);
+    expect(emptyRemittances.json()).toMatchObject({ location_id: location, remittances: [] });
+    const remittance = { remittance_date: '2026-04-15', jurisdiction_level: 'state', jurisdiction_name: 'CA', amount: '12.50', note: 'Q1 payment' };
+    expect((await counterInject({ method: 'POST', url: remittanceUrl(location), payload: remittance })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: remittanceUrl(location), payload: { ...remittance, amount: '0.00' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: remittanceUrl(location), payload: { ...remittance, jurisdiction_level: 'federal' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: remittanceUrl(location), payload: { ...remittance, jurisdiction_name: '   ' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: remittanceUrl(location), payload: { ...remittance, remittance_date: '2026-02-30' } })).statusCode).toBe(400);
+    const addedRemittance = await managerInject({ method: 'POST', url: remittanceUrl(location), payload: remittance });
+    expect(addedRemittance.statusCode).toBe(201);
+    expect(addedRemittance.json()).toMatchObject({
+      location_id: location, remittance_date: '2026-04-15', jurisdiction_level: 'state', jurisdiction_name: 'CA',
+      amount: '12.50', note: 'Q1 payment', entered_by: managerId, voided: false, void_reason: null,
+    });
+    const addedCounty = await managerInject({ method: 'POST', url: remittanceUrl(location),
+      payload: { remittance_date: '2026-04-20', jurisdiction_level: 'county', jurisdiction_name: 'Test County', amount: '3.25' } });
+    expect(addedCounty.statusCode).toBe(201);
+    expect(addedCounty.json()).toMatchObject({ jurisdiction_level: 'county', jurisdiction_name: 'Test County', amount: '3.25', note: null });
+    const listedRemittances = await inject({ method: 'GET', url: remittanceUrl(location) });
+    expect(listedRemittances.statusCode).toBe(200);
+    expect(listedRemittances.json().remittances.map((row: { jurisdiction_name: string; amount: string }) => [row.jurisdiction_name, row.amount]))
+      .toEqual([['CA', '12.50'], ['Test County', '3.25']]);
+    expect(listedRemittances.json().notes.length).toBeGreaterThan(0);
+
+    const countyId: string = addedCounty.json().id;
+    const remittanceVoidUrl = `/api/v1/reports/sales-tax-remittances/${countyId}/void`;
+    expect((await counterInject({ method: 'POST', url: remittanceVoidUrl, payload: { reason: 'Entered twice' } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: remittanceVoidUrl, payload: { reason: '   ' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/sales-tax-remittances/00000000-0000-4000-8000-000000000000/void', payload: { reason: 'Missing' } })).statusCode).toBe(404);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/sales-tax-remittances/not-a-uuid/void', payload: { reason: 'Bad id' } })).statusCode).toBe(400);
+    const voidedRemittance = await managerInject({ method: 'POST', url: remittanceVoidUrl, payload: { reason: 'Entered twice' } });
+    expect(voidedRemittance.statusCode).toBe(201);
+    expect(voidedRemittance.json()).toMatchObject({ id: countyId, jurisdiction_name: 'Test County', amount: '3.25', voided: true, void_reason: 'Entered twice' });
+    expect((await managerInject({ method: 'POST', url: remittanceVoidUrl, payload: { reason: 'Again' } })).statusCode).toBe(409);
+    const afterRemittanceVoid = await inject({ method: 'GET', url: remittanceUrl(location) });
+    expect(afterRemittanceVoid.json().remittances.map((row: { jurisdiction_name: string; voided: boolean }) => [row.jurisdiction_name, row.voided]))
+      .toEqual([['CA', false], ['Test County', true]]);
+    const remittanceAudit = await sql<{ action: string }>`SELECT action FROM audit_logs WHERE entity_type='sales_tax_remittance' AND location_id=${location} ORDER BY created_at`.execute(database);
+    expect(remittanceAudit.rows.map(row => row.action)).toEqual([
+      'sales_tax_remittance.create', 'sales_tax_remittance.create', 'sales_tax_remittance.void',
+    ]);
+    expect((await inject({ method: 'POST', url: remittanceUrl('00000000-0000-4000-8000-000000000000'), payload: remittance })).statusCode).toBe(404);
+    expect((await inject({ method: 'GET', url: remittanceUrl('00000000-0000-4000-8000-000000000000') })).statusCode).toBe(404);
+    expect((await server.inject({ method: 'GET', url: remittanceUrl(location) })).statusCode).toBe(401);
+
     // The location check rejects a location that does not exist in this organization.
     const missing = await inject({ method: 'GET', url: url('00000000-0000-4000-8000-000000000000') });
     expect(missing.statusCode).toBe(404);
@@ -171,7 +219,11 @@ describe('balance sheet opening amounts', () => {
     const anonymousWrite = await server.inject({ method: 'PUT', url: url(location), headers: { origin: 'http://localhost:80' }, payload });
     expect(anonymousWrite.statusCode).toBe(401);
 
-    // The migration down-steps remove the owner movement tables, then the permission, then the opening table.
+    // The migration down-steps remove the remittance tables, owner movement tables, permission, then the opening table.
+    await migrate(db, 'down');
+    const remittancesGone = await sql<{ remittances: string | null; voids: string | null }>`SELECT to_regclass('sales_tax_remittances')::text AS remittances,
+      to_regclass('sales_tax_remittance_voids')::text AS voids`.execute(database);
+    expect(remittancesGone.rows[0]).toEqual({ remittances: null, voids: null });
     await migrate(db, 'down');
     const movementsGone = await sql<{ movements: string | null; voids: string | null }>`SELECT to_regclass('balance_sheet_owner_movements')::text AS movements,
       to_regclass('balance_sheet_owner_movement_voids')::text AS voids`.execute(database);
@@ -182,6 +234,7 @@ describe('balance sheet opening amounts', () => {
     await migrate(db, 'down');
     const gone = await sql<{ t: string | null }>`SELECT to_regclass('balance_sheet_openings')::text AS t`.execute(database);
     expect(gone.rows[0]).toEqual({ t: null });
+    await migrate(db, 'up');
     await migrate(db, 'up');
     await migrate(db, 'up');
     await migrate(db, 'up');

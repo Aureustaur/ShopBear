@@ -5,6 +5,11 @@ type Expense = {
   id: string; expense_date: string; vendor_id: string | null; vendor_name: string | null; category: string; description: string;
   amount: string; tax_amount: string; voided: boolean; void_reason: string | null; receipt_count: number;
 };
+type ExpenseHistory = {
+  id: string; sequence: string; event_type: 'baseline' | 'created' | 'updated' | 'voided'; expense_date: string;
+  vendor_id: string | null; category: string; description: string; amount: string; tax_amount: string;
+  void_reason: string | null; recorded_at: string;
+};
 type Receipt = { id: string; filename: string; mime_type: string; byte_size: number; created_at: string };
 type Vendor = { id: string; name: string };
 type Pnl = {
@@ -133,6 +138,36 @@ function ExpenseReceiptPanel({ expenseId, canWrite, request, onUploaded }: {
   </div>;
 }
 
+function ExpenseHistoryPanel({ expenseId, request, revision }: { expenseId: string; request: Request; revision: number }) {
+  const [history, setHistory] = useState<ExpenseHistory[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    setHistory([]); setLoading(true); setError('');
+    void request<ExpenseHistory[]>(`/api/v1/expenses/${encodeURIComponent(expenseId)}/history`, { signal: controller.signal })
+      .then(rows => { if (!controller.signal.aborted) setHistory(rows); })
+      .catch((reason: unknown) => { if (!controller.signal.aborted) setError(msg(reason)); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [expenseId, request, revision]);
+  return <div id={`expense-history-${expenseId}`}>
+    <h3>Expense history</h3>
+    <p>A baseline is the first snapshot of an existing expense. It does not show earlier changes.</p>
+    {loading && <p role="status">Loading history…</p>}
+    {error && <p className="alert error" role="alert">{error}</p>}
+    {!loading && !error && (history.length === 0 ? <p>No history.</p> :
+      <div className="table-wrap" role="region" aria-label="Expense history table" tabIndex={0}><table>
+        <thead><tr><th>Sequence</th><th>Recorded at</th><th>Change</th><th>Expense date</th><th>Vendor ID</th><th>Category</th><th>Description</th><th>Amount</th><th>Tax</th><th>Void reason</th></tr></thead>
+        <tbody>{history.map(row => <tr key={row.id}>
+          <td>{row.sequence}</td><td>{row.recorded_at}</td><td>{row.event_type}</td><td>{row.expense_date}</td>
+          <td>{row.vendor_id ?? '-'}</td><td>{row.category}</td><td>{row.description}</td><td>{row.amount}</td>
+          <td>{row.tax_amount}</td><td>{row.void_reason ?? '-'}</td>
+        </tr>)}</tbody>
+      </table></div>)}
+  </div>;
+}
+
 export function Reports({ locationId, canExpenseWrite, canExpenseManage, canReports, request, onBusyChange }: {
   locationId: string | null; canExpenseWrite: boolean; canExpenseManage: boolean; canReports: boolean; request: Request; onBusyChange: (busy: boolean) => void;
 }) {
@@ -161,6 +196,8 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState({ expense_date: '', vendor_id: '', category: 'other', description: '', amount: '', tax_amount: '' });
   const [openReceiptsId, setOpenReceiptsId] = useState<string | null>(null);
+  const [openHistoryId, setOpenHistoryId] = useState<string | null>(null);
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [recurring, setRecurring] = useState<RecurringExpense[]>([]);
   const [recurringMessage, setRecurringMessage] = useState<string | null>(null);
   const [recurringDraft, setRecurringDraft] = useState({
@@ -202,7 +239,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     if (!reason) return;
     await run(async () => {
       await request(`/api/v1/expenses/${expense.id}/void`, json('POST', { reason }));
-      setVoidingId(null); setVoidReason('');
+      setVoidingId(null); setVoidReason(''); setHistoryRevision(value => value + 1);
       setExpenses(await request<Expense[]>(`/api/v1/expenses?location_id=${locationId}&from=${from}&to=${to}`));
     });
   }
@@ -223,7 +260,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
         expense_date: editDraft.expense_date, vendor_id: editDraft.vendor_id || null, category: editDraft.category,
         description: editDraft.description, amount: editDraft.amount, tax_amount: editDraft.tax_amount || '0',
       }));
-      setEditingId(null);
+      setEditingId(null); setHistoryRevision(value => value + 1);
       setExpenses(await request<Expense[]>(`/api/v1/expenses?location_id=${locationId}&from=${from}&to=${to}`));
     });
   }
@@ -319,6 +356,10 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
                 <button type="button" className="secondary" disabled={busy} onClick={() => setOpenReceiptsId(openReceiptsId === expense.id ? null : expense.id)}>
                   Receipts ({expense.receipt_count})
                 </button>
+                <button type="button" className="secondary" disabled={busy} aria-expanded={openHistoryId === expense.id}
+                  aria-controls={`expense-history-${expense.id}`} onClick={() => setOpenHistoryId(openHistoryId === expense.id ? null : expense.id)}>
+                  History
+                </button>
                 {canExpenseWrite && !expense.voided && <button type="button" className="secondary" disabled={busy} onClick={() => startEdit(expense)}>Edit</button>}
                 {canExpenseManage && !expense.voided && (voidingId === expense.id
                   ? <form onSubmit={event => void voidExpense(event, expense)} aria-label={`Void expense ${expense.description}`} className="row-actions">
@@ -340,6 +381,9 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
                 <button type="submit" disabled={busy}>Save changes</button>
                 <button type="button" className="secondary" disabled={busy} onClick={() => setEditingId(null)}>Cancel</button>
               </form>
+            </td></tr>}
+            {openHistoryId === expense.id && <tr><td colSpan={8}>
+              <ExpenseHistoryPanel expenseId={expense.id} request={request} revision={historyRevision} />
             </td></tr>}
             {openReceiptsId === expense.id && <tr><td colSpan={8}>
               <ExpenseReceiptPanel expenseId={expense.id} canWrite={canExpenseWrite} request={request} onUploaded={() => {

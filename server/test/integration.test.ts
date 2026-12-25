@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { for (let i = 0; i < 31; i++) await migrate(db, 'down'); }
+        if (migrated) { for (let i = 0; i < 32; i++) await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -627,6 +627,16 @@ describe('migration and health integration', () => {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       const schemas = openapi.json().paths;
+      const historyPath = schemas['/api/v1/expenses/{id}/history'];
+      expect(historyPath).toBeDefined();
+      const historySchema = historyPath.get.responses['200'].content['application/json'].schema;
+      expect(historySchema.type).toBe('array');
+      for (const field of ['id', 'sequence', 'event_type', 'expense_date', 'vendor_id', 'category', 'description', 'amount', 'tax_amount', 'void_reason', 'recorded_at']) {
+        expect(historySchema.items.properties).toHaveProperty(field);
+        expect(historySchema.items.required).toContain(field);
+      }
+      expect(historySchema.items.properties.sequence.type).toBe('string');
+      expect(historySchema.items.properties.event_type.enum).toEqual(['baseline', 'created', 'updated', 'voided']);
       const invoiceAgeSchema = schemas['/api/v1/reports/invoice-age'].get.responses['200'].content['application/json'].schema;
       for (const field of ['location_id', 'as_of', 'rows', 'buckets', 'positive_total', 'negative_total', 'net_total', 'notes']) {
         expect(invoiceAgeSchema.properties).toHaveProperty(field);
@@ -663,6 +673,9 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
+    const expenseHistory = await sql<{ history: string | null }>`SELECT to_regclass('expense_history')::text AS history`.execute(db);
+    expect(expenseHistory.rows[0]).toEqual({ history: null });
     await migrate(db, 'down');
     const payrollRuns = await sql<{ runs: string | null; lines: string | null }>`SELECT to_regclass('payroll_runs')::text AS runs, to_regclass('payroll_run_lines')::text AS lines`.execute(db);
     expect(payrollRuns.rows[0]).toEqual({ runs: null, lines: null });

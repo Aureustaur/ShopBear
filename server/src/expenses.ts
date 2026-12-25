@@ -86,6 +86,19 @@ export async function listExpenses(db: Kysely<unknown>, p: Principal | null, q: 
     ORDER BY e.expense_date DESC, e.created_at DESC, e.id`.execute(db)).rows;
 }
 
+// Return recorded snapshots in sequence order. A baseline is only the state at migration time.
+export async function listExpenseHistory(db: Kysely<unknown>, p: Principal | null, id: string): Promise<Row[]> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const expense = await expenseRecord(db, p, id);
+  await access(db, p, 'expenses.read', expense.location_id);
+  return (await sql<Row>`SELECT h.id, h.sequence::text AS sequence, h.event_type, h.expense_date::text AS expense_date,
+      h.vendor_id, h.category, h.description, h.amount::text AS amount, h.tax_amount::text AS tax_amount,
+      h.void_reason, h.recorded_at
+    FROM expense_history h
+    WHERE h.organization_id=${p.orgId} AND h.location_id=${expense.location_id} AND h.expense_id=${id}
+    ORDER BY h.sequence`.execute(db)).rows;
+}
+
 // Edits an active expense and audits the row before and after. Voided expenses and rows posted by a recurring schedule stay locked.
 export async function updateExpense(db: Kysely<unknown>, p: Principal | null, id: string, input: UpdateExpenseInput): Promise<Row> {
   if (!p) throw new PlatformError('Sign in required', 401);
@@ -122,7 +135,7 @@ export async function voidExpense(db: Kysely<unknown>, p: Principal | null, id: 
   if (!p) throw new PlatformError('Sign in required', 401);
   const actor = p;
   return db.transaction().execute(async trx => {
-    const expense = (await sql<{ location_id: string }>`SELECT location_id FROM expenses WHERE organization_id=${actor.orgId} AND id=${id}`.execute(trx)).rows[0];
+    const expense = (await sql<{ location_id: string }>`SELECT location_id FROM expenses WHERE organization_id=${actor.orgId} AND id=${id} FOR UPDATE`.execute(trx)).rows[0];
     if (!expense) throw new PlatformError('Expense not found', 404);
     await access(trx, actor, 'expenses.manage', expense.location_id);
     const existing = (await sql<{ id: string }>`SELECT id FROM expense_voids WHERE expense_id=${id}`.execute(trx)).rows[0];

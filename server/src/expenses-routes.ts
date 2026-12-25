@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import {
-  createExpense, createExpenseInput, expenseCategories, expenseListQuery, listExpenses, updateExpense, updateExpenseInput, voidExpense, voidExpenseInput,
+  createExpense, createExpenseInput, expenseCategories, expenseListQuery, listExpenses, listExpenseHistory, updateExpense, updateExpenseInput, voidExpense, voidExpenseInput,
   expenseReceiptMimeTypes, expenseReceiptUploadInput, listExpenseReceipts, createExpenseReceipt, expenseReceiptContent,
   recurringFrequencies, recurringExpenseInput, recurringExpensePatchInput, postRecurringInput,
   listRecurringExpenses, createRecurringExpense, updateRecurringExpense, postDueRecurringExpenses,
@@ -46,6 +46,12 @@ const expenseResponse = obj({
   receipt_count: { type: 'integer' },
 }, ['id', 'organization_id', 'location_id', 'expense_date', 'vendor_id', 'vendor_name', 'category', 'description', 'amount', 'tax_amount', 'created_by', 'created_at', 'voided', 'void_reason', 'receipt_count'], true);
 const voidResponse = obj({ id, expense_id: id, reason: str, created_at: timestamp }, ['id', 'expense_id', 'reason', 'created_at'], true);
+const expenseHistoryResponse = obj({
+  id, sequence: { type: 'string', pattern: '^\\d+$', description: 'History sequence as a decimal integer string' },
+  event_type: { type: 'string', enum: ['baseline', 'created', 'updated', 'voided'], description: 'A baseline is the expense state at migration, not its prior history' },
+  expense_date: dateString, vendor_id: nullableId, category: { type: 'string', enum: [...expenseCategories] },
+  description: str, amount: numericString, tax_amount: numericString, void_reason: nullableString, recorded_at: timestamp,
+}, ['id', 'sequence', 'event_type', 'expense_date', 'vendor_id', 'category', 'description', 'amount', 'tax_amount', 'void_reason', 'recorded_at']);
 const receiptResponse = obj({
   id, organization_id: id, location_id: id, expense_id: id, filename: str,
   mime_type: { type: 'string', enum: [...expenseReceiptMimeTypes] }, byte_size: { type: 'integer' },
@@ -102,6 +108,8 @@ export async function registerExpenseRoutes(app: FastifyInstance, db: Kysely<unk
     const body = voidExpenseInput.parse(request.body);
     return reply.code(201).send(await voidExpense(db, actorOf(request), parsedId(request), body.reason));
   });
+  app.get('/api/v1/expenses/:id/history', { schema: { summary: 'List recorded expense snapshots in sequence order', params, response: result(arrayOf(expenseHistoryResponse)) } }, async request =>
+    listExpenseHistory(db, actorOf(request), parsedId(request)));
   app.get('/api/v1/expenses/:id/receipts', { schema: { summary: 'List receipt photos and PDFs for an expense', params, response: result(arrayOf(receiptResponse)) } }, async request =>
     listExpenseReceipts(db, actorOf(request), parsedId(request)));
   app.post('/api/v1/expenses/:id/receipts', {

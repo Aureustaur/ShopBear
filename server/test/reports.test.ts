@@ -8,7 +8,7 @@ import { createDatabase } from '../src/database.js';
 import { migrate } from '../src/migrations.js';
 import { seed } from '../src/seed.js';
 import { createFirstAdmin } from '../src/first-admin.js';
-import { inventoryValuation, invoiceAgeReport, invoiceReceivablesReport, storeCreditReport } from '../src/reports.js';
+import { expenseHistoryReport, inventoryValuation, invoiceAgeReport, invoiceReceivablesReport, storeCreditReport } from '../src/reports.js';
 
 // A new database on the dedicated test server keeps this file independent of other workers.
 const testUrl = process.env.TEST_DATABASE_URL;
@@ -987,6 +987,117 @@ describe('expenses and financial reports integration', () => {
     expect(agePdf.rawPayload.toString('latin1')).toContain('120.06');
     expect(agePdf.rawPayload.toString('latin1')).toContain('-5.01');
     expect(agePdf.rawPayload.toString('latin1')).toContain('115.05');
+
+    // Recorded expense snapshots are inserted only in this isolated database. The normal
+    // insert trigger remains enabled; future-dated fixtures model history across the cutoff.
+    const makeHistoryExpense = async (home: string, description: string) => {
+      const result = (await sql<{ id: string }>`INSERT INTO expenses
+        (organization_id, location_id, expense_date, category, description, amount, tax_amount)
+        VALUES (${orgId}, ${home}, '1900-01-01', 'other', ${description}, 1, 0) RETURNING id`.execute(database)).rows[0];
+      if (!result) throw new Error('Missing expense history fixture');
+      return result.id;
+    };
+    const addSnapshot = async (home: string, expenseId: string, event: string, recorded: string,
+      expenseDate: string, amount: string, description: string, reason: string | null = null, tax = '0.00') => {
+      await sql`INSERT INTO expense_history (organization_id, location_id, expense_id, event_type, recorded_at,
+          expense_date, category, description, amount, tax_amount, void_reason)
+        VALUES (${orgId}, ${home}, ${expenseId}, ${event}, ${recorded}::timestamptz,
+          ${expenseDate}::date, 'supplies', ${description}, ${amount}::numeric, ${tax}::numeric, ${reason})`.execute(database);
+    };
+    const movedIn = await makeHistoryExpense(location, 'Moved in');
+    await addSnapshot(location, movedIn, 'updated', '2100-01-01 00:00:00+00', '2099-01-10', '10.01', 'Moved in, "sample"', null, '1.00');
+    await addSnapshot(location, movedIn, 'updated', '2100-01-11 00:00:00+00', '2099-01-09', '11.00', 'Later edit');
+    const movedOut = await makeHistoryExpense(location, 'Moved out');
+    await addSnapshot(location, movedOut, 'updated', '2099-12-31 00:00:00+00', '2099-01-15', '100.00', 'Previously in range');
+    await addSnapshot(location, movedOut, 'updated', '2100-01-10 23:59:59+00', '2099-01-21', '101.00', 'Moved out');
+    const endBoundary = await makeHistoryExpense(location, 'End boundary');
+    await addSnapshot(location, endBoundary, 'updated', '2100-01-10 23:59:59+00', '2099-01-20', '20.02', 'End boundary');
+    const voidBefore = await makeHistoryExpense(location, 'Voided before');
+    await addSnapshot(location, voidBefore, 'updated', '2100-01-01 12:00:00+00', '2099-01-12', '100.00', 'Voided before');
+    await addSnapshot(location, voidBefore, 'voided', '2100-01-10 00:00:00+00', '2099-01-12', '100.00', 'Voided before', 'Voided');
+    const voidAfter = await makeHistoryExpense(location, 'Voided later');
+    await addSnapshot(location, voidAfter, 'updated', '2100-01-01 12:00:00+00', '2099-01-13', '30.03', 'Voided later');
+    await addSnapshot(location, voidAfter, 'voided', '2100-01-11 00:00:00+00', '2099-01-13', '30.03', 'Voided later', 'Later');
+    const uncertain = await makeHistoryExpense(location, 'Uncertain order');
+    await addSnapshot(location, uncertain, 'updated', '2100-01-11 00:00:00+00', '2099-01-14', '39.00', 'Excluded earlier sequence');
+    await addSnapshot(location, uncertain, 'updated', '2100-01-10 23:59:59+00', '2099-01-14', '40.04', 'Uncertain order');
+    const uncertainOutside = await makeHistoryExpense(location, 'Uncertain outside range');
+    await addSnapshot(location, uncertainOutside, 'updated', '2100-01-11 00:00:00+00', '2099-01-25', '1.00', 'Outside excluded');
+    await addSnapshot(location, uncertainOutside, 'updated', '2100-01-10 12:00:00+00', '2099-01-25', '2.00', 'Outside included');
+    const ordered = await makeHistoryExpense(location, 'In order');
+    await addSnapshot(location, ordered, 'updated', '2100-01-10 12:00:00+00', '2099-01-15', '50.05', 'In order');
+    await addSnapshot(location, ordered, 'updated', '2100-01-11 00:00:00+00', '2099-01-15', '51.00', 'Later in order');
+    const baselineAvailable = await makeHistoryExpense(location, 'Available baseline');
+    await addSnapshot(location, baselineAvailable, 'baseline', '2099-12-01 00:00:00+00', '2099-01-16', '12.34', 'Available baseline');
+    const baselineVoided = await makeHistoryExpense(location, 'Voided baseline');
+    await addSnapshot(location, baselineVoided, 'baseline', '2099-12-01 00:00:00+00', '2099-01-16', '50.00', 'Voided baseline', 'Already voided');
+    const lateBaseline = await makeHistoryExpense(location, 'Late baseline outside range');
+    await addSnapshot(location, lateBaseline, 'baseline', '2100-01-11 00:00:00+00', '1900-01-01', '90.00', 'Late baseline');
+    const lateVoidedBaseline = await makeHistoryExpense(location, 'Late voided baseline');
+    await addSnapshot(location, lateVoidedBaseline, 'baseline', '2100-01-11 00:00:00+00', '1900-01-01', '90.00', 'Late voided baseline', 'Before migration');
+    const laterCreation = await makeHistoryExpense(location, 'Later creation');
+    await addSnapshot(location, laterCreation, 'created', '2100-01-11 00:00:00+00', '2099-01-15', '60.00', 'Later creation');
+    const elsewhere = await makeHistoryExpense(secondLocationId, 'Other location history');
+    await addSnapshot(secondLocationId, elsewhere, 'updated', '2100-01-11 00:00:00+00', '2099-01-15', '60.00', 'Other excluded');
+    await addSnapshot(secondLocationId, elsewhere, 'updated', '2100-01-10 00:00:00+00', '2099-01-15', '70.00', 'Other included');
+    const otherBaseline = await makeHistoryExpense(secondLocationId, 'Other late baseline');
+    await addSnapshot(secondLocationId, otherBaseline, 'baseline', '2100-01-11 00:00:00+00', '1900-01-01', '90.00', 'Other baseline');
+
+    const historicalUrl = (suffix = '', home = location, from = '2099-01-10', to = '2099-01-20', asOf = '2100-01-10') =>
+      `/api/v1/reports/expense-history${suffix}?location_id=${home}&from=${from}&to=${to}&as_of=${asOf}`;
+    const historical = await managerInject({ method: 'GET', url: historicalUrl() });
+    expect(historical.statusCode).toBe(200);
+    expect(historical.json()).toMatchObject({ location_id: location, from: '2099-01-10', to: '2099-01-20', as_of: '2100-01-10',
+      total_amount: '162.49', expense_count: 6, missing_baseline_count: 2, order_uncertain_count: 2 });
+    expect(historical.json().notes).toEqual(expect.arrayContaining([expect.any(String)]));
+    expect(historical.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ expense_id: movedIn, expense_date: '2099-01-10', category: 'supplies', description: 'Moved in, "sample"', amount: '10.01', tax_amount: '1.00', event_type: 'updated', order_uncertain: false }),
+      expect.objectContaining({ expense_id: endBoundary, expense_date: '2099-01-20', amount: '20.02', order_uncertain: false }),
+      expect.objectContaining({ expense_id: voidAfter, amount: '30.03', order_uncertain: false }),
+      expect.objectContaining({ expense_id: uncertain, amount: '40.04', order_uncertain: true }),
+      expect.objectContaining({ expense_id: ordered, amount: '50.05', order_uncertain: false }),
+      expect.objectContaining({ expense_id: baselineAvailable, amount: '12.34', event_type: 'baseline', order_uncertain: false }),
+    ]));
+    expect(historical.json().rows).toHaveLength(6);
+    for (const id of [movedOut, voidBefore, baselineVoided, lateBaseline, lateVoidedBaseline, laterCreation, elsewhere, uncertainOutside]) {
+      expect(historical.json().rows.map((row: { expense_id: string }) => row.expense_id)).not.toContain(id);
+    }
+    expect(Date.parse(historical.json().rows.find((row: { expense_id: string }) => row.expense_id === uncertain).recorded_at)).not.toBeNaN();
+    const beforeCreation = await managerInject({ method: 'GET', url: historicalUrl('', location, '1900-01-01', '2100-12-31', '1900-01-01') });
+    expect(beforeCreation.statusCode).toBe(200);
+    expect(beforeCreation.json().rows.map((row: { expense_id: string }) => row.expense_id)).not.toContain(laterCreation);
+    const afterHistorical = await managerInject({ method: 'GET', url: historicalUrl('', location, '2099-01-10', '2099-01-20', '2100-01-11') });
+    expect(afterHistorical.statusCode).toBe(200);
+    expect(afterHistorical.json()).toMatchObject({ missing_baseline_count: 0, order_uncertain_count: 0 });
+    expect(afterHistorical.json().rows.map((row: { expense_id: string }) => row.expense_id)).not.toContain(voidAfter);
+    const otherHistorical = await inject({ method: 'GET', url: historicalUrl('', secondLocationId) });
+    expect(otherHistorical.statusCode).toBe(200);
+    expect(otherHistorical.json()).toMatchObject({ total_amount: '70.00', expense_count: 1, missing_baseline_count: 1, order_uncertain_count: 1 });
+    await expect(expenseHistoryReport(database, { kind: 'session', id: adminUser.id, userId: adminUser.id,
+      orgId: '00000000-0000-4000-8000-000000000001', locationId: location, authMethod: 'password', scopes: [] },
+    { location_id: location, from: '2099-01-10', to: '2099-01-20', as_of: '2100-01-10' })).rejects.toMatchObject({ status: 404 });
+    for (const suffix of ['', '.csv', '.pdf']) {
+      expect((await managerInject({ method: 'GET', url: historicalUrl(suffix, location, '2099-01-20', '2099-01-10') })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'GET', url: historicalUrl(suffix, location, '2099-02-30', '2099-03-01') })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'GET', url: historicalUrl(suffix, location, '2099-01-10', '2099-01-20', '2100-02-30') })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'GET', url: historicalUrl(suffix, secondLocationId) })).statusCode).toBe(403);
+      expect((await counterInject({ method: 'GET', url: historicalUrl(suffix) })).statusCode).toBe(403);
+      expect((await techInject({ method: 'GET', url: historicalUrl(suffix) })).statusCode).toBe(403);
+      expect((await server.inject({ method: 'GET', url: historicalUrl(suffix) })).statusCode).toBe(401);
+    }
+    const historicalCsv = await managerInject({ method: 'GET', url: historicalUrl('.csv') });
+    expect(historicalCsv.statusCode).toBe(200);
+    expect(historicalCsv.headers['content-type']).toContain('text/csv');
+    expect(historicalCsv.body).toContain('"Moved in, ""sample"""');
+    expect(historicalCsv.body).toContain('summary,total_amount,162.49');
+    expect(historicalCsv.body).toContain('summary,missing_baseline_count,2');
+    expect(historicalCsv.body).toContain('summary,order_uncertain_count,2');
+    const historicalPdf = await managerInject({ method: 'GET', url: historicalUrl('.pdf') });
+    expect(historicalPdf.statusCode).toBe(200);
+    expect(historicalPdf.headers['content-type']).toContain('application/pdf');
+    expect(historicalPdf.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect(historicalPdf.rawPayload.toString('latin1')).toContain('Harbor Repair');
+    expect(historicalPdf.rawPayload.toString('latin1')).toContain('162.49');
 
     // Audit rows exist for expense writes.
     const audit = (await sql<{ action: string }>`SELECT action FROM audit_logs WHERE action IN ('expense.create','expense.void')`.execute(db)).rows.map(row => row.action);

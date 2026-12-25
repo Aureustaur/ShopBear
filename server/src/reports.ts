@@ -17,10 +17,13 @@ export const periodQuery = z.object({ location_id: uuid, from: isoDate.optional(
 export const storeCreditQuery = periodQuery.refine(q => !q.from || !q.to || q.from <= q.to, 'from must not be after to');
 export const customerDepositsQuery = storeCreditQuery;
 export const valuationQuery = z.object({ location_id: uuid, as_of: isoDate.optional() }).strict();
+export const expenseHistoryQuery = z.object({ location_id: uuid, from: isoDate.optional(), to: isoDate.optional(), as_of: isoDate.optional() }).strict()
+  .refine(q => !q.from || !q.to || q.from <= q.to, 'from must not be after to');
 export const filingQuery = z.object({ location_id: uuid, from: isoDate, to: isoDate }).strict()
   .refine(q => q.from <= q.to, 'from must not be after to');
 export type PeriodQuery = z.infer<typeof periodQuery>;
 export type ValuationQuery = z.infer<typeof valuationQuery>;
+export type ExpenseHistoryQuery = z.infer<typeof expenseHistoryQuery>;
 export type FilingQuery = z.infer<typeof filingQuery>;
 
 // Money sums use whole cents in SQL (numeric), so the result has no float drift.
@@ -499,6 +502,53 @@ export async function customerDepositsReport(db: Kysely<unknown>, p: Principal |
   };
 }
 
+// Select the last recorded state before filtering by expense date; later changes can move an expense between periods.
+export async function expenseHistoryReport(db: Kysely<unknown>, p: Principal | null, q: ExpenseHistoryQuery): Promise<Row> {
+  if (q.from && q.to && q.from > q.to) throw new PlatformError('from must not be after to', 400);
+  const actor = await access(db, p, q.location_id);
+  const result = (await sql<Row>`WITH cutoff AS (
+      SELECT COALESCE(${q.as_of ?? null}::date, CURRENT_DATE) AS as_of
+    ), history AS (
+      SELECT h.* FROM expense_history h
+      WHERE h.organization_id=${actor.orgId} AND h.location_id=${q.location_id}
+    ), selected AS (
+      SELECT DISTINCT ON (h.expense_id) h.* FROM history h CROSS JOIN cutoff
+      WHERE h.recorded_at::date <= cutoff.as_of
+      ORDER BY h.expense_id, h.sequence DESC
+    ), states AS (
+      SELECT s.*, EXISTS (SELECT 1 FROM history h CROSS JOIN cutoff
+        WHERE h.expense_id=s.expense_id AND h.sequence < s.sequence AND h.recorded_at::date > cutoff.as_of) AS order_uncertain
+      FROM selected s
+    ), visible AS (
+      SELECT * FROM states
+      WHERE event_type <> 'voided' AND void_reason IS NULL
+        AND expense_date BETWEEN ${q.from ?? DEFAULT_FROM}::date AND ${q.to ?? DEFAULT_TO}::date
+    )
+    SELECT to_char(cutoff.as_of, 'YYYY-MM-DD') AS as_of,
+      COALESCE((SELECT json_agg(json_build_object(
+        'expense_id', expense_id, 'expense_date', to_char(expense_date, 'YYYY-MM-DD'),
+        'category', category, 'description', description, 'amount', amount::numeric(30,2)::text,
+        'tax_amount', tax_amount::numeric(30,2)::text, 'event_type', event_type,
+        'recorded_at', recorded_at, 'order_uncertain', order_uncertain
+      ) ORDER BY expense_date, expense_id) FROM visible), '[]'::json) AS rows,
+      (SELECT COALESCE(sum(amount),0)::numeric(30,2)::text FROM visible) AS total_amount,
+      (SELECT count(*)::int FROM visible) AS expense_count,
+      (SELECT count(DISTINCT expense_id)::int FROM history h WHERE h.event_type='baseline' AND h.recorded_at::date > cutoff.as_of) AS missing_baseline_count,
+      (SELECT count(*)::int FROM states WHERE order_uncertain) AS order_uncertain_count
+    FROM cutoff`.execute(db)).rows[0];
+  if (!result) throw new Error('Expense history report not returned');
+  return {
+    location_id: q.location_id, from: q.from ?? null, to: q.to ?? null, as_of: result.as_of,
+    rows: result.rows, total_amount: result.total_amount, expense_count: result.expense_count,
+    missing_baseline_count: result.missing_baseline_count, order_uncertain_count: result.order_uncertain_count,
+    notes: [
+      'Starting snapshots show only the state at upgrade. Earlier edits and void timing are unknown, even when the selected date is after the starting snapshot. Starting snapshots after the selected date are excluded and counted across the whole location.',
+      'Recorded dates use the database session time zone; timestamps use transaction-start time, not commit time. Late commits may change this report. An excluded later-dated snapshot with an earlier sequence makes the selected state uncertain; the warning count covers the whole location, including voided and out-of-range expenses.',
+      'The total sums recorded expense amounts. Tax amounts are shown separately and are not added; the records do not establish whether an amount includes tax. This is not a complete historical record or a full profit and loss report.',
+    ],
+  };
+}
+
 // Shared dated invoice balances keep the receivables and invoice age reports consistent.
 function invoiceBalanceCtes(org: string, loc: string, asOf: string | undefined) {
   return sql`WITH cutoff AS (
@@ -649,6 +699,20 @@ export async function invoiceReceivablesCsv(db: Kysely<unknown>, p: Principal | 
     row.total, row.payments, row.applied, row.unapplied, row.balance_due]);
   const notes = Array.isArray(report.notes) ? report.notes : [];
   for (const note of notes) add(['note', '', note]);
+  return `${lines.join('\n')}\n`;
+}
+
+export async function expenseHistoryCsv(db: Kysely<unknown>, p: Principal | null, q: ExpenseHistoryQuery): Promise<string> {
+  const report = await expenseHistoryReport(db, p, q);
+  const lines = ['section,key,value,expense_id,expense_date,category,description,amount,tax_amount,event_type,recorded_at,order_uncertain'];
+  const add = (values: unknown[]) => lines.push(values.map(csvCell).join(','));
+  for (const key of ['location_id', 'from', 'to', 'as_of']) add(['report', key, report[key] ?? '']);
+  for (const key of ['total_amount', 'expense_count', 'missing_baseline_count', 'order_uncertain_count']) add(['summary', key, report[key]]);
+  for (const row of Array.isArray(report.rows) ? report.rows as Row[] : []) {
+    add(['expense', '', '', row.expense_id, row.expense_date, row.category, row.description,
+      row.amount, row.tax_amount, row.event_type, row.recorded_at, row.order_uncertain]);
+  }
+  for (const note of Array.isArray(report.notes) ? report.notes : []) add(['note', '', note]);
   return `${lines.join('\n')}\n`;
 }
 
@@ -1119,6 +1183,34 @@ export async function invoiceReceivablesPdf(db: Kysely<unknown>, p: Principal | 
     pdf: reportPdf({ title: 'Invoice Receivables', subtitle: `As of ${asOf}`, sections }, branding, location),
     filename: `invoice-receivables-${asOf}.pdf`,
   };
+}
+
+export async function expenseHistoryPdf(db: Kysely<unknown>, p: Principal | null, q: ExpenseHistoryQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await expenseHistoryReport(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const rows = Array.isArray(report.rows) ? report.rows as Row[] : [];
+  const notes = Array.isArray(report.notes) ? report.notes.map(note => ({ kind: 'note' as const, text: String(note) })) : [];
+  const asOf = oneLineValue(report.as_of);
+  const sections: PdfSection[] = [
+    { kind: 'heading', text: 'Recorded expense states' },
+    { kind: 'summary', rows: [
+      { label: 'Expense total', value: oneLineValue(report.total_amount), strong: true },
+      { label: 'Expenses in range', value: oneLineValue(report.expense_count) },
+      { label: 'Location-wide starting snapshots after selected date', value: oneLineValue(report.missing_baseline_count) },
+      { label: 'Location-wide uncertain record order', value: oneLineValue(report.order_uncertain_count) },
+    ] },
+    ...(rows.length === 0 ? [{ kind: 'note' as const, text: 'No recorded active expenses in this date range.' }] : [{ kind: 'table' as const, table: {
+      columns: [{ label: 'Expense date', width: 72 }, { label: 'Category', width: 72 }, { label: 'Description', width: 156 },
+        { label: 'Amount', width: 75, align: 'right' as const }, { label: 'Tax', width: 67, align: 'right' as const },
+        { label: 'Uncertain', width: 90, align: 'right' as const }],
+      rows: rows.map(row => [oneLineValue(row.expense_date), oneLineValue(row.category), oneLineValue(row.description),
+        oneLineValue(row.amount), oneLineValue(row.tax_amount), row.order_uncertain ? 'Yes' : 'No']),
+    } }]),
+    ...notes,
+  ];
+  return { pdf: reportPdf({ title: 'Expense History', subtitle: `As of ${asOf}; ${rangeLabel(q.from, q.to, 'All expense dates')}`, sections }, branding, location),
+    filename: `expense-history-${asOf}.pdf` };
 }
 
 export async function invoiceAgePdf(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<{ pdf: Buffer; filename: string }> {

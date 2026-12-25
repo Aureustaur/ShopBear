@@ -5,6 +5,7 @@ import { PlatformError } from './platform.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
+  expenseHistoryCsv, expenseHistoryPdf, expenseHistoryQuery, expenseHistoryReport,
   inventoryValuation, inventoryValuationPdf, invoiceAgeCsv, invoiceAgePdf, invoiceAgeReport, invoiceReceivablesCsv, invoiceReceivablesPdf, invoiceReceivablesReport,
   pnlCsv, pnlPdf, pnlReport, periodQuery,
   storeCreditCsv, storeCreditPdf, storeCreditQuery, storeCreditReport,
@@ -24,6 +25,7 @@ const arrayOf = (items: object) => ({ type: 'array', items });
 const periodQuerySchema = obj({ location_id: id, from: dateString, to: dateString }, ['location_id']);
 const filingQuerySchema = obj({ location_id: id, from: dateString, to: dateString }, ['location_id', 'from', 'to']);
 const valuationQuerySchema = obj({ location_id: id, as_of: dateString }, ['location_id']);
+const expenseHistoryQuerySchema = obj({ location_id: id, from: dateString, to: dateString, as_of: dateString }, ['location_id']);
 
 const pnlResponse = obj({
   location_id: id, from: { type: ['string', 'null'] }, to: { type: ['string', 'null'] },
@@ -74,6 +76,17 @@ const customerDepositsResponse = obj({
   refunded_count: { type: 'integer' }, notes: arrayOf(str),
 }, ['location_id', 'from', 'to', 'opening_balance', 'received', 'applied', 'unapplied', 'refunded',
   'closing_balance', 'received_count', 'applied_count', 'unapplied_count', 'refunded_count', 'notes']);
+const expenseHistoryRow = obj({
+  expense_id: id, expense_date: dateString, category: str, description: str, amount: numericString,
+  tax_amount: numericString, event_type: { type: 'string', enum: ['baseline', 'created', 'updated'] },
+  recorded_at: timestamp, order_uncertain: { type: 'boolean' },
+}, ['expense_id', 'expense_date', 'category', 'description', 'amount', 'tax_amount', 'event_type', 'recorded_at', 'order_uncertain']);
+const expenseHistoryResponse = obj({
+  location_id: id, from: { type: ['string', 'null'] }, to: { type: ['string', 'null'] }, as_of: dateString,
+  rows: arrayOf(expenseHistoryRow), total_amount: numericString, expense_count: { type: 'integer' },
+  missing_baseline_count: { type: 'integer', description: 'Location-wide count of starting snapshots after the selected date' },
+  order_uncertain_count: { type: 'integer', description: 'Location-wide count of selected states with uncertain record order' }, notes: arrayOf(str),
+}, ['location_id', 'from', 'to', 'as_of', 'rows', 'total_amount', 'expense_count', 'missing_baseline_count', 'order_uncertain_count', 'notes']);
 const invoiceReceivablesRow = obj({
   invoice_id: id, number: str, customer_name: { type: ['string', 'null'] }, issued_date: dateString,
   total: numericString, payments: numericString, applied: numericString, unapplied: numericString, balance_due: numericString,
@@ -130,6 +143,14 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   }, async (request, reply) => {
     const csv = await taxActivityCsv(db, actorOf(request), storeCreditQuery.parse(request.query));
     return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="tax-activity.csv"').send(csv);
+  });
+  app.get('/api/v1/reports/expense-history', { schema: { summary: 'Recorded expense states as of a date', querystring: expenseHistoryQuerySchema, response: result(expenseHistoryResponse) } }, async request =>
+    expenseHistoryReport(db, actorOf(request), expenseHistoryQuery.parse(request.query)));
+  app.get('/api/v1/reports/expense-history.csv', {
+    schema: { summary: 'Download recorded expense states as CSV', querystring: expenseHistoryQuerySchema, response: { 200: { type: 'string', description: 'Expense history CSV with location-wide warnings, rows, and notes' }, ...errors } },
+  }, async (request, reply) => {
+    const csv = await expenseHistoryCsv(db, actorOf(request), expenseHistoryQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="expense-history.csv"').send(csv);
   });
   app.get('/api/v1/reports/inventory-valuation', { schema: { summary: 'Inventory value at weighted average cost as of a date', querystring: valuationQuerySchema, response: result(valuationResponse) } }, async request =>
     inventoryValuation(db, actorOf(request), valuationQuery.parse(request.query)));
@@ -270,6 +291,12 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     schema: { summary: 'Download the tax liability report as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
   }, async (request, reply) => {
     const { pdf, filename } = await taxLiabilityPdf(db, actorOf(request), periodQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
+  app.get('/api/v1/reports/expense-history.pdf', {
+    schema: { summary: 'Download recorded expense states as a white-label PDF', querystring: expenseHistoryQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await expenseHistoryPdf(db, actorOf(request), expenseHistoryQuery.parse(request.query));
     return sendPdf(reply, pdf, filename);
   });
   app.get('/api/v1/reports/invoice-age.pdf', {

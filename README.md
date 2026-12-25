@@ -273,7 +273,15 @@ Customer or walk-in deposits are recorded on the invoice page and can be applied
 
 The expense history API and expense view show append-only snapshots for expense creation, edits, and voids, including recurring expense entries. Each snapshot is recorded in the same database transaction as the change. Viewing history requires `expenses.read`.
 
-At upgrade, existing expenses get a starting snapshot of their then-current values and void status. Earlier edits are not reconstructed. History is ordered by sequence; timestamps use database transaction-start time, not commit time. Existing reports do not use this history. Historical accrual reporting remains open, and later edits or voids can still change past report results.
+At upgrade, existing expenses get a starting snapshot of their then-current values and void status. Earlier edits are not reconstructed. History is ordered by sequence; timestamps use database transaction-start time, not commit time. The existing accrual-based P&L does not use this history. Later edits or voids can still change its past results.
+
+## Historical Expense Report
+
+The historical expense report uses recorded snapshots for a selected location, expense date range, and as-of date. It selects the latest snapshot by sequence through the as-of date before filtering by expense date. It excludes voided expenses. The report provides JSON, CSV, and a white-label PDF.
+
+A starting snapshot records only the state at upgrade. Earlier history remains unknown even after that snapshot. If a starting snapshot is later than the as-of date, the report counts that expense as unknown. It also warns when an excluded, later-dated snapshot precedes the selected snapshot in sequence, because the selected state can include that change. Both warning counts cover the whole location, not only the selected expense date range.
+
+Dates use the database session time zone. Snapshot timestamps use transaction-start time, not commit time; a late commit can change a historical result. This is not a complete profit and loss report or balance sheet. The existing accrual-based P&L is unchanged.
 
 ## Accrual-Based P&L Report
 

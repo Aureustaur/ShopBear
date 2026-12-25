@@ -620,13 +620,23 @@ describe('migration and health integration', () => {
         '/api/v1/reports/customer-deposits', '/api/v1/reports/customer-deposits.csv', '/api/v1/reports/customer-deposits.pdf',
         '/api/v1/reports/invoice-receivables', '/api/v1/reports/invoice-receivables.csv', '/api/v1/reports/invoice-receivables.pdf',
         '/api/v1/reports/tax-activity', '/api/v1/reports/tax-activity.csv', '/api/v1/reports/tax-activity.pdf',
-        '/api/v1/reports/invoice-age', '/api/v1/reports/invoice-age.csv', '/api/v1/reports/invoice-age.pdf']) {
+        '/api/v1/reports/invoice-age', '/api/v1/reports/invoice-age.csv', '/api/v1/reports/invoice-age.pdf',
+        '/api/v1/reports/expense-history', '/api/v1/reports/expense-history.csv', '/api/v1/reports/expense-history.pdf']) {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       for (const path of ['/api/v1/timeclock/payroll-runs']) {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       const schemas = openapi.json().paths;
+      const historicalExpenseSchema = schemas['/api/v1/reports/expense-history'].get.responses['200'].content['application/json'].schema;
+      for (const field of ['location_id', 'from', 'to', 'as_of', 'rows', 'total_amount', 'expense_count', 'missing_baseline_count', 'order_uncertain_count', 'notes']) {
+        expect(historicalExpenseSchema.properties).toHaveProperty(field);
+        expect(historicalExpenseSchema.required).toContain(field);
+      }
+      for (const field of ['expense_id', 'expense_date', 'category', 'description', 'amount', 'tax_amount', 'event_type', 'recorded_at', 'order_uncertain']) {
+        expect(historicalExpenseSchema.properties.rows.items.properties).toHaveProperty(field);
+        expect(historicalExpenseSchema.properties.rows.items.required).toContain(field);
+      }
       const historyPath = schemas['/api/v1/expenses/{id}/history'];
       expect(historyPath).toBeDefined();
       const historySchema = historyPath.get.responses['200'].content['application/json'].schema;

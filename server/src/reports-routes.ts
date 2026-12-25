@@ -88,7 +88,7 @@ const ecommerceResponse = obj({
 }, ['location_id', 'from', 'to', 'rows', 'by_currency', 'notes'], true);
 const valuationResponse = obj({
   location_id: id, as_of: dateString,
-  rows: { type: 'array', items: obj({ product_id: id, sku: str, name: str, bulk_quantity: numericString, average_cost: numericString, serialized_units: { type: 'integer' }, value: numericString }, [], true) },
+  rows: { type: 'array', items: obj({ product_id: id, sku: str, name: str, bulk_quantity: numericString, average_cost: numericString, cost_uncertain: { type: 'boolean', description: 'An excluded bulk movement precedes the latest included bulk movement in sequence, so its cost may be affected.' }, serialized_units: { type: 'integer' }, value: numericString }, ['product_id', 'sku', 'name', 'bulk_quantity', 'average_cost', 'cost_uncertain', 'serialized_units', 'value'], true) },
   total_value: numericString, method: str,
 }, ['location_id', 'as_of', 'rows', 'total_value', 'method'], true);
 

@@ -349,8 +349,8 @@ describe('expenses and financial reports integration', () => {
     expect(firstStock.statusCode).toBe(200);
     expect(firstStock.json()).toMatchObject({ location_id: location, as_of: '2005-01-10', total_value: '35.41' });
     expect(firstStock.json().rows).toEqual(expect.arrayContaining([
-      expect.objectContaining({ sku: 'HIST-BULK', bulk_quantity: '10.000', average_cost: '2.005000', value: '20.05' }),
-      expect.objectContaining({ sku: 'HIST-SERIAL', serialized_units: 2, value: '15.36' }),
+      expect.objectContaining({ sku: 'HIST-BULK', bulk_quantity: '10.000', average_cost: '2.005000', value: '20.05', cost_uncertain: false }),
+      expect.objectContaining({ sku: 'HIST-SERIAL', serialized_units: 2, value: '15.36', cost_uncertain: false }),
     ]));
     const firstSale = await managerInject({ method: 'GET', url: historyUrl('2005-01-11') });
     expect(firstSale.statusCode).toBe(200);
@@ -405,6 +405,47 @@ describe('expenses and financial reports integration', () => {
     expect(historicPdf.rawPayload.toString('latin1')).toContain('Harbor Repair');
     expect(historicPdf.rawPayload.toString('latin1')).toContain('HIST-BULK');
     expect(historicPdf.rawPayload.toString('latin1')).toContain('35.41');
+
+    // Simulate transactions whose start times and stock-lock order cross the cutoff.
+    // The sequence comes from insert order; only this isolated test database is backdated.
+    const uncertainProduct = (await sql<{ id: string }>`INSERT INTO products (organization_id, sku, name, product_type)
+      VALUES (${orgId}, 'UNCERTAIN', 'Uncertain cost', 'part_bulk') RETURNING id`.execute(database)).rows[0];
+    const otherLocationProduct = (await sql<{ id: string }>`INSERT INTO products (organization_id, sku, name, product_type)
+      VALUES (${orgId}, 'OTHER-ONLY', 'Other location control', 'part_bulk') RETURNING id`.execute(database)).rows[0];
+    const orderedProduct = (await sql<{ id: string }>`INSERT INTO products (organization_id, sku, name, product_type)
+      VALUES (${orgId}, 'ORDERED', 'Ordered cost', 'part_bulk') RETURNING id`.execute(database)).rows[0];
+    if (!uncertainProduct || !otherLocationProduct || !orderedProduct) throw new Error('Missing valuation order fixtures');
+    await sql`INSERT INTO inventory_movements
+      (organization_id, location_id, product_id, movement_type, quantity_delta, unit_cost, source_unit_cost, created_at) VALUES
+      (${orgId}, ${location}, ${uncertainProduct.id}, 'receipt', 1, 10, 10, '2006-03-11 00:00:00'),
+      (${orgId}, ${secondLocationId}, ${otherLocationProduct.id}, 'receipt', 1, 10, 10, '2006-03-11 00:00:00'),
+      (${orgId}, ${location}, ${uncertainProduct.id}, 'receipt', 1, 15, 20, '2006-03-10 23:59:59'),
+      (${orgId}, ${location}, ${otherLocationProduct.id}, 'receipt', 1, 20, 20, '2006-03-10 23:59:59'),
+      (${orgId}, ${secondLocationId}, ${uncertainProduct.id}, 'receipt', 1, 20, 20, '2006-03-10 23:59:59'),
+      (${orgId}, ${secondLocationId}, ${uncertainProduct.id}, 'receipt', 1, 15, 10, '2006-03-11 00:00:00'),
+      (${orgId}, ${location}, ${orderedProduct.id}, 'receipt', 1, 20, 20, '2006-03-10 23:59:59'),
+      (${orgId}, ${location}, ${orderedProduct.id}, 'receipt', 1, 15, 10, '2006-03-11 00:00:00')`.execute(database);
+    const uncertainValuation = await managerInject({ method: 'GET', url: historyUrl('2006-03-10') });
+    expect(uncertainValuation.statusCode).toBe(200);
+    expect(uncertainValuation.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sku: 'UNCERTAIN', bulk_quantity: '1.000', average_cost: '15.000000', cost_uncertain: true }),
+      expect.objectContaining({ sku: 'OTHER-ONLY', cost_uncertain: false }),
+      expect.objectContaining({ sku: 'ORDERED', cost_uncertain: false }),
+    ]));
+    const otherLocationOrder = await inject({ method: 'GET', url: historyUrl('2006-03-10', '', secondLocationId) });
+    expect(otherLocationOrder.statusCode).toBe(200);
+    expect(otherLocationOrder.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sku: 'UNCERTAIN', cost_uncertain: false }),
+    ]));
+    const bothDays = await managerInject({ method: 'GET', url: historyUrl('2006-03-11') });
+    expect(bothDays.statusCode).toBe(200);
+    expect(bothDays.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sku: 'UNCERTAIN', bulk_quantity: '2.000', cost_uncertain: false }),
+    ]));
+    const uncertainPdf = await managerInject({ method: 'GET', url: historyUrl('2006-03-10', '.pdf') });
+    expect(uncertainPdf.statusCode).toBe(200);
+    expect(uncertainPdf.rawPayload.toString('latin1')).toContain('Products with uncertain bulk costs');
+    expect(uncertainPdf.rawPayload.toString('latin1')).toContain('SKU UNCERTAIN: bulk cost may include');
 
     const addInvoice = async (home: string, number: number, subtotal: string, tax: string, cost: string) => {
       const row = (await sql<{ id: string }>`INSERT INTO invoices

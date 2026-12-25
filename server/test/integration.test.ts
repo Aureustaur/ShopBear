@@ -625,6 +625,9 @@ describe('migration and health integration', () => {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       const schemas = openapi.json().paths;
+      const valuationSchema = schemas['/api/v1/reports/inventory-valuation'].get.responses['200'].content['application/json'].schema;
+      expect(valuationSchema.properties.rows.items.properties.cost_uncertain).toMatchObject({ type: 'boolean' });
+      expect(valuationSchema.properties.rows.items.required).toContain('cost_uncertain');
       const receivableSchema = schemas['/api/v1/reports/invoice-receivables'].get.responses['200'].content['application/json'].schema;
       for (const field of ['location_id', 'as_of', 'rows', 'outstanding_balance', 'invoice_count', 'notes']) {
         expect(receivableSchema.properties).toHaveProperty(field);

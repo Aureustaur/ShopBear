@@ -37,7 +37,7 @@ type FilingForms = {
   location_name: string; from: string; to: string; form_count: number;
   forms: TaxRow[]; total_tax_collected: string; note: string;
 };
-type ValuationRow = { sku: string; name: string; bulk_quantity: string; average_cost: string; serialized_units: number; value: string };
+type ValuationRow = { sku: string; name: string; bulk_quantity: string; average_cost: string; serialized_units: number; value: string; cost_uncertain: boolean };
 type Valuation = { rows: ValuationRow[]; total_value: string; method: string };
 type InvoiceReceivableRow = {
   invoice_id: string; number: string; customer_name: string | null; issued_date: string; total: string;
@@ -518,9 +518,10 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           <div className="table-wrap" role="region" aria-label="Inventory valuation table" tabIndex={0}><table>
             <thead><tr><th>SKU</th><th>Name</th><th>Quantity</th><th>Average cost</th><th>Serialized units</th><th>Value</th></tr></thead>
             <tbody>{valuation.rows.map(row => <tr key={row.sku}>
-              <td>{row.sku}</td><td>{row.name}</td><td>{row.bulk_quantity}</td><td>{row.average_cost}</td><td>{row.serialized_units}</td><td>{row.value}</td>
+              <td>{row.sku}</td><td>{row.name}</td><td>{row.bulk_quantity}</td><td>{row.average_cost}{row.cost_uncertain && ' (Cost uncertain)'}</td><td>{row.serialized_units}</td><td>{row.value}</td>
             </tr>)}</tbody>
           </table></div>
+          {valuation.rows.some(row => row.cost_uncertain) && <p>Cost uncertain: the recorded average cost may include stock movements outside the selected date.</p>}
           <p>Total value: {valuation.total_value}. {valuation.method}</p>
         </section>}
       </>}

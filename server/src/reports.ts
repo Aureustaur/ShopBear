@@ -826,6 +826,7 @@ export async function inventoryValuationPdf(db: Kysely<unknown>, p: Principal | 
   const report = await inventoryValuation(db, p, q);
   const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
   const rows = Array.isArray(report.rows) ? report.rows as Row[] : [];
+  const uncertainRows = rows.filter(row => row.cost_uncertain === true);
   const asOf = oneLineValue(report.as_of);
   const sections: PdfSection[] = [
     { kind: 'heading', text: 'Inventory by product' },
@@ -838,6 +839,10 @@ export async function inventoryValuationPdf(db: Kysely<unknown>, p: Principal | 
         oneLineValue(row.average_cost), oneLineValue(row.serialized_units), oneLineValue(row.value)]),
     } },
     { kind: 'summary', rows: [{ label: 'Total value', value: oneLineValue(report.total_value), strong: true }] },
+    ...(uncertainRows.length > 0 ? [
+      { kind: 'heading' as const, text: 'Products with uncertain bulk costs' },
+      ...uncertainRows.map(row => ({ kind: 'note' as const, text: `SKU ${oneLineValue(row.sku)}: bulk cost may include a movement outside the selected date.` })),
+    ] : []),
     { kind: 'note', text: oneLineValue(report.method) },
   ];
   return {
@@ -1050,8 +1055,14 @@ export async function inventoryValuation(db: Kysely<unknown>, p: Principal | nul
       SELECT product_id, sum(quantity_delta) AS qty
       FROM movements WHERE inventory_unit_id IS NULL GROUP BY product_id
     ), bulk_cost AS (
-      SELECT DISTINCT ON (product_id) product_id, unit_cost AS average_cost
+      SELECT DISTINCT ON (product_id) product_id, unit_cost AS average_cost, sequence
       FROM movements WHERE inventory_unit_id IS NULL ORDER BY product_id, sequence DESC
+    ), excluded_bulk AS (
+      SELECT m.product_id, min(m.sequence) AS first_sequence
+      FROM inventory_movements m CROSS JOIN cutoff
+      WHERE m.organization_id=${actor.orgId} AND m.location_id=${q.location_id}
+        AND m.inventory_unit_id IS NULL AND m.created_at::date > cutoff.as_of
+      GROUP BY m.product_id
     ), serial_balances AS (
       SELECT inventory_unit_id, sum(quantity_delta) AS qty
       FROM movements WHERE inventory_unit_id IS NOT NULL GROUP BY inventory_unit_id
@@ -1063,24 +1074,27 @@ export async function inventoryValuation(db: Kysely<unknown>, p: Principal | nul
     ), valuation AS (
       SELECT pr.id AS product_id, pr.sku, pr.name,
         COALESCE(b.qty,0) AS bulk_quantity, COALESCE(c.average_cost,0) AS average_cost,
+        COALESCE(e.first_sequence < c.sequence, false) AS cost_uncertain,
         COALESCE(s.qty,0)::int AS serialized_units,
         round(COALESCE(b.qty,0) * COALESCE(c.average_cost,0) + COALESCE(s.value,0),2) AS value
       FROM products pr
       LEFT JOIN bulk b ON b.product_id=pr.id
       LEFT JOIN bulk_cost c ON c.product_id=pr.id
+      LEFT JOIN excluded_bulk e ON e.product_id=pr.id
       LEFT JOIN serial s ON s.product_id=pr.id
       WHERE pr.organization_id=${actor.orgId} AND (COALESCE(b.qty,0) <> 0 OR COALESCE(s.qty,0) <> 0)
     )
     SELECT to_char(cutoff.as_of, 'YYYY-MM-DD') AS as_of,
       COALESCE((SELECT json_agg(json_build_object(
         'product_id', product_id, 'sku', sku, 'name', name, 'bulk_quantity', bulk_quantity::text,
-        'average_cost', average_cost::text, 'serialized_units', serialized_units, 'value', value::text
+        'average_cost', average_cost::text, 'cost_uncertain', cost_uncertain,
+        'serialized_units', serialized_units, 'value', value::text
       ) ORDER BY sku) FROM valuation), '[]'::json) AS rows,
       (SELECT round(COALESCE(sum(value),0),2)::text FROM valuation) AS total_value
     FROM cutoff`.execute(db)).rows[0];
   if (!result) throw new Error('Inventory valuation not returned');
   return {
     location_id: q.location_id, as_of: result.as_of, rows: result.rows, total_value: result.total_value,
-    method: 'Bulk quantity uses stock movements through the as-of date and the cost on the last included bulk movement by sequence. Serialized units use their movement balance and current stored unit cost; reserved stock is included. Dates use the database session time zone and timestamps use transaction-start time, not commit time. Sequence order can differ from timestamp order, so the recorded cost can reflect movements outside the selected date. Product names, SKUs, and serialized unit costs are current. This is not a complete balance sheet.',
+    method: 'Bulk quantity uses stock movements through the as-of date and the cost on the last included bulk movement by sequence. Serialized units use their movement balance and current stored unit cost; reserved stock is included. Dates use the database session time zone and timestamps use transaction-start time, not commit time. Products are flagged when an excluded bulk movement precedes the last included movement in sequence; their recorded bulk cost may include movements outside the selected date. Sequence order can differ from timestamp order. Product names, SKUs, and serialized unit costs are current. This is not a complete balance sheet.',
   };
 }

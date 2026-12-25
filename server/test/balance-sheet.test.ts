@@ -208,6 +208,99 @@ describe('balance sheet opening amounts', () => {
     expect((await inject({ method: 'GET', url: remittanceUrl('00000000-0000-4000-8000-000000000000') })).statusCode).toBe(404);
     expect((await server.inject({ method: 'GET', url: remittanceUrl(location) })).statusCode).toBe(401);
 
+    // Vendor bills and payments: list, add, void, validation, and permissions.
+    const vendor = await inject({ method: 'POST', url: '/api/v1/procurement/vendors', payload: { location_id: location, name: 'Parts supplier' } });
+    expect(vendor.statusCode).toBe(201);
+    const vendorId: string = vendor.json().id;
+    const billsUrl = (loc: string) => `/api/v1/reports/vendor-bills?location_id=${loc}`;
+    const emptyBills = await inject({ method: 'GET', url: billsUrl(location) });
+    expect(emptyBills.statusCode).toBe(200);
+    expect(emptyBills.json()).toMatchObject({ location_id: location, bills: [] });
+    const bill = { bill_date: '2026-05-01', due_date: '2026-05-31', vendor_id: vendorId, bill_number: 'INV-100', amount: '80.00', note: 'Monthly parts' };
+    expect((await counterInject({ method: 'POST', url: billsUrl(location), payload: bill })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: billsUrl(location), payload: { ...bill, amount: '0.00' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: billsUrl(location), payload: { ...bill, due_date: '2026-04-30' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: billsUrl(location), payload: { ...bill, bill_date: '2026-02-30' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: billsUrl(location), payload: { ...bill, vendor_id: '00000000-0000-4000-8000-000000000000' } })).statusCode).toBe(404);
+    const addedBill = await managerInject({ method: 'POST', url: billsUrl(location), payload: bill });
+    expect(addedBill.statusCode).toBe(201);
+    expect(addedBill.json()).toMatchObject({
+      location_id: location, vendor_id: vendorId, vendor_name: 'Parts supplier', bill_date: '2026-05-01', due_date: '2026-05-31',
+      bill_number: 'INV-100', amount: '80.00', paid_amount: '0.00', balance: '80.00', note: 'Monthly parts',
+      entered_by: managerId, voided: false, void_reason: null,
+    });
+    const secondBill = await managerInject({ method: 'POST', url: billsUrl(location), payload: { bill_date: '2026-05-10', vendor_id: vendorId, amount: '20.00' } });
+    expect(secondBill.statusCode).toBe(201);
+    expect(secondBill.json()).toMatchObject({ due_date: null, bill_number: null, note: null, amount: '20.00', balance: '20.00' });
+    const listedBills = await inject({ method: 'GET', url: billsUrl(location) });
+    expect(listedBills.statusCode).toBe(200);
+    expect(listedBills.json().bills.map((row: { vendor_name: string; amount: string }) => [row.vendor_name, row.amount]))
+      .toEqual([['Parts supplier', '80.00'], ['Parts supplier', '20.00']]);
+    expect(listedBills.json().notes.length).toBeGreaterThan(0);
+
+    const billId: string = addedBill.json().id;
+    const paymentsUrl = (loc: string) => `/api/v1/reports/vendor-bill-payments?location_id=${loc}`;
+    const emptyPayments = await inject({ method: 'GET', url: paymentsUrl(location) });
+    expect(emptyPayments.statusCode).toBe(200);
+    expect(emptyPayments.json()).toMatchObject({ location_id: location, payments: [] });
+    const payment = { bill_id: billId, payment_date: '2026-05-15', amount: '30.00', note: 'Check 101' };
+    expect((await counterInject({ method: 'POST', url: paymentsUrl(location), payload: payment })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: paymentsUrl(location), payload: { ...payment, amount: '0.00' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: paymentsUrl(location), payload: { ...payment, bill_id: '00000000-0000-4000-8000-000000000000' } })).statusCode).toBe(404);
+    expect((await managerInject({ method: 'POST', url: paymentsUrl(location), payload: { ...payment, payment_date: '2026-04-30' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: paymentsUrl(location), payload: { ...payment, amount: '80.01' } })).statusCode).toBe(400);
+    const addedPayment = await managerInject({ method: 'POST', url: paymentsUrl(location), payload: payment });
+    expect(addedPayment.statusCode).toBe(201);
+    expect(addedPayment.json()).toMatchObject({
+      location_id: location, bill_id: billId, bill_date: '2026-05-01', vendor_name: 'Parts supplier', payment_date: '2026-05-15',
+      amount: '30.00', note: 'Check 101', entered_by: managerId, voided: false, void_reason: null,
+    });
+    expect((await managerInject({ method: 'POST', url: paymentsUrl(location), payload: { ...payment, payment_date: '2026-05-16', amount: '50.01' } })).statusCode).toBe(400);
+    const listedPayments = await inject({ method: 'GET', url: paymentsUrl(location) });
+    expect(listedPayments.statusCode).toBe(200);
+    expect(listedPayments.json().payments).toHaveLength(1);
+    expect(listedPayments.json().notes.length).toBeGreaterThan(0);
+    const billsAfterPayment = await inject({ method: 'GET', url: billsUrl(location) });
+    expect(billsAfterPayment.json().bills[0]).toMatchObject({ id: billId, paid_amount: '30.00', balance: '50.00' });
+
+    // A bill with an active payment cannot be voided; void the payment first.
+    const billVoidUrl = `/api/v1/reports/vendor-bills/${billId}/void`;
+    expect((await counterInject({ method: 'POST', url: billVoidUrl, payload: { reason: 'Wrong vendor' } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: billVoidUrl, payload: { reason: '   ' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/vendor-bills/00000000-0000-4000-8000-000000000000/void', payload: { reason: 'Missing' } })).statusCode).toBe(404);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/vendor-bills/not-a-uuid/void', payload: { reason: 'Bad id' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: billVoidUrl, payload: { reason: 'Wrong vendor' } })).statusCode).toBe(409);
+    const paymentId: string = addedPayment.json().id;
+    const paymentVoidUrl = `/api/v1/reports/vendor-bill-payments/${paymentId}/void`;
+    expect((await counterInject({ method: 'POST', url: paymentVoidUrl, payload: { reason: 'Entered twice' } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: paymentVoidUrl, payload: { reason: '   ' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/vendor-bill-payments/00000000-0000-4000-8000-000000000000/void', payload: { reason: 'Missing' } })).statusCode).toBe(404);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/vendor-bill-payments/not-a-uuid/void', payload: { reason: 'Bad id' } })).statusCode).toBe(400);
+    const voidedPayment = await managerInject({ method: 'POST', url: paymentVoidUrl, payload: { reason: 'Entered twice' } });
+    expect(voidedPayment.statusCode).toBe(201);
+    expect(voidedPayment.json()).toMatchObject({ id: paymentId, amount: '30.00', voided: true, void_reason: 'Entered twice' });
+    expect((await managerInject({ method: 'POST', url: paymentVoidUrl, payload: { reason: 'Again' } })).statusCode).toBe(409);
+    const billsAfterPaymentVoid = await inject({ method: 'GET', url: billsUrl(location) });
+    expect(billsAfterPaymentVoid.json().bills[0]).toMatchObject({ id: billId, paid_amount: '0.00', balance: '80.00' });
+    const voidedBill = await managerInject({ method: 'POST', url: billVoidUrl, payload: { reason: 'Wrong vendor' } });
+    expect(voidedBill.statusCode).toBe(201);
+    expect(voidedBill.json()).toMatchObject({ id: billId, vendor_name: 'Parts supplier', amount: '80.00', voided: true, void_reason: 'Wrong vendor' });
+    expect((await managerInject({ method: 'POST', url: billVoidUrl, payload: { reason: 'Again' } })).statusCode).toBe(409);
+    const afterBillVoid = await inject({ method: 'GET', url: billsUrl(location) });
+    expect(afterBillVoid.json().bills.map((row: { amount: string; voided: boolean }) => [row.amount, row.voided]))
+      .toEqual([['80.00', true], ['20.00', false]]);
+    const afterPaymentVoid = await inject({ method: 'GET', url: paymentsUrl(location) });
+    expect(afterPaymentVoid.json().payments.map((row: { amount: string; voided: boolean }) => [row.amount, row.voided]))
+      .toEqual([['30.00', true]]);
+    const billAudit = await sql<{ action: string }>`SELECT action FROM audit_logs WHERE entity_type='vendor_bill' AND location_id=${location} ORDER BY created_at`.execute(database);
+    expect(billAudit.rows.map(row => row.action)).toEqual(['vendor_bill.create', 'vendor_bill.create', 'vendor_bill.void']);
+    const paymentAudit = await sql<{ action: string }>`SELECT action FROM audit_logs WHERE entity_type='vendor_bill_payment' AND location_id=${location} ORDER BY created_at`.execute(database);
+    expect(paymentAudit.rows.map(row => row.action)).toEqual(['vendor_bill_payment.create', 'vendor_bill_payment.void']);
+    expect((await inject({ method: 'POST', url: billsUrl('00000000-0000-4000-8000-000000000000'), payload: bill })).statusCode).toBe(404);
+    expect((await inject({ method: 'GET', url: billsUrl('00000000-0000-4000-8000-000000000000') })).statusCode).toBe(404);
+    expect((await server.inject({ method: 'GET', url: billsUrl(location) })).statusCode).toBe(401);
+    expect((await server.inject({ method: 'GET', url: paymentsUrl(location) })).statusCode).toBe(401);
+
     // The location check rejects a location that does not exist in this organization.
     const missing = await inject({ method: 'GET', url: url('00000000-0000-4000-8000-000000000000') });
     expect(missing.statusCode).toBe(404);
@@ -219,7 +312,12 @@ describe('balance sheet opening amounts', () => {
     const anonymousWrite = await server.inject({ method: 'PUT', url: url(location), headers: { origin: 'http://localhost:80' }, payload });
     expect(anonymousWrite.statusCode).toBe(401);
 
-    // The migration down-steps remove the remittance tables, owner movement tables, permission, then the opening table.
+    // The migration down-steps remove the vendor bill tables, remittance tables, owner movement tables, permission, then the opening table.
+    await migrate(db, 'down');
+    const billsGone = await sql<{ bills: string | null; bill_voids: string | null; payments: string | null; payment_voids: string | null }>`SELECT to_regclass('vendor_bills')::text AS bills,
+      to_regclass('vendor_bill_voids')::text AS bill_voids, to_regclass('vendor_bill_payments')::text AS payments,
+      to_regclass('vendor_bill_payment_voids')::text AS payment_voids`.execute(database);
+    expect(billsGone.rows[0]).toEqual({ bills: null, bill_voids: null, payments: null, payment_voids: null });
     await migrate(db, 'down');
     const remittancesGone = await sql<{ remittances: string | null; voids: string | null }>`SELECT to_regclass('sales_tax_remittances')::text AS remittances,
       to_regclass('sales_tax_remittance_voids')::text AS voids`.execute(database);
@@ -234,6 +332,7 @@ describe('balance sheet opening amounts', () => {
     await migrate(db, 'down');
     const gone = await sql<{ t: string | null }>`SELECT to_regclass('balance_sheet_openings')::text AS t`.execute(database);
     expect(gone.rows[0]).toEqual({ t: null });
+    await migrate(db, 'up');
     await migrate(db, 'up');
     await migrate(db, 'up');
     await migrate(db, 'up');

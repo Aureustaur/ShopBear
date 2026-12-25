@@ -57,10 +57,44 @@ export const salesTaxRemittanceVoidInput = z.object({
 }).strict();
 export type SalesTaxRemittanceVoidInput = z.infer<typeof salesTaxRemittanceVoidInput>;
 
+// Manager-only: record a vendor bill owed for a location.
+export const vendorBillInput = z.object({
+  bill_date: isoDate,
+  due_date: isoDate.optional(),
+  vendor_id: uuid,
+  bill_number: z.string().trim().max(100).optional(),
+  amount: moneyInput(false).refine(value => Number(value) > 0, 'Amount must be more than zero'),
+  note: z.string().trim().max(400).optional(),
+}).strict().refine(input => !input.due_date || input.due_date >= input.bill_date, {
+  message: 'due_date must not be before bill_date', path: ['due_date'],
+});
+export type VendorBillInput = z.infer<typeof vendorBillInput>;
+
+// Manager-only: void a vendor bill with a reason.
+export const vendorBillVoidInput = z.object({
+  reason: z.string().trim().min(1).max(400),
+}).strict();
+export type VendorBillVoidInput = z.infer<typeof vendorBillVoidInput>;
+
+// Manager-only: record a payment against one vendor bill.
+export const vendorBillPaymentInput = z.object({
+  bill_id: uuid,
+  payment_date: isoDate,
+  amount: moneyInput(false).refine(value => Number(value) > 0, 'Amount must be more than zero'),
+  note: z.string().trim().max(400).optional(),
+}).strict();
+export type VendorBillPaymentInput = z.infer<typeof vendorBillPaymentInput>;
+
+// Manager-only: void a vendor bill payment with a reason.
+export const vendorBillPaymentVoidInput = z.object({
+  reason: z.string().trim().min(1).max(400),
+}).strict();
+export type VendorBillPaymentVoidInput = z.infer<typeof vendorBillPaymentVoidInput>;
+
 const NOTES = [
   'Opening amounts are entered by hand. They are not calculated from the ledger.',
   'Owner contributions and draws after the opening date are tracked separately.',
-  'Not a complete balance sheet: no bank reconciliation, vendor bills, or fixed assets.',
+  'Not a complete balance sheet: no bank accounts or reconciliation, and no fixed assets.',
 ];
 
 const MOVEMENT_NOTES = [
@@ -75,6 +109,18 @@ const REMITTANCE_NOTES = [
   'Remittances do not change the cash line; bank accounts are not tracked.',
 ];
 
+const BILL_NOTES = [
+  'Vendor bills add to accounts payable on the balance sheet from the bill date.',
+  'Voided bills stay in the list and are skipped by the balance sheet. Void the bill payments first to void a bill.',
+  'Bill payments do not change the cash line; bank accounts are not tracked.',
+];
+
+const BILL_PAYMENT_NOTES = [
+  'Vendor bill payments reduce accounts payable on the balance sheet. Record the amount paid on each bill and the date it was paid.',
+  'Payments on or before the as-of date reduce accounts payable. Voided payments stay in the list and are skipped by the balance sheet.',
+  'Bill payments do not change the cash line; bank accounts are not tracked.',
+];
+
 const OPENING_COLUMNS = sql`location_id, as_of::text AS as_of,
   cash_amount::text AS cash_amount, owner_equity_amount::text AS owner_equity_amount,
   entered_by, entered_at`;
@@ -84,6 +130,15 @@ const MOVEMENT_COLUMNS = sql`m.id, m.location_id, m.movement_date::text AS movem
 
 const REMITTANCE_COLUMNS = sql`r.id, r.location_id, r.remittance_date::text AS remittance_date, r.jurisdiction_level,
   r.jurisdiction_name, r.amount::text AS amount, r.note, r.entered_by, r.entered_at, v.id IS NOT NULL AS voided, v.reason AS void_reason`;
+
+const BILL_COLUMNS = sql`b.id, b.location_id, b.vendor_id, v.name AS vendor_name, b.bill_date::text AS bill_date,
+  b.due_date::text AS due_date, b.bill_number, b.amount::text AS amount, b.note, b.entered_by, b.entered_at,
+  vd.id IS NOT NULL AS voided, vd.reason AS void_reason`;
+const BILL_PAID = sql`COALESCE((SELECT sum(p.amount) FROM vendor_bill_payments p
+  WHERE p.bill_id=b.id AND NOT EXISTS (SELECT 1 FROM vendor_bill_payment_voids pv WHERE pv.payment_id=p.id)), 0)::numeric(30,2)::text`;
+const PAYMENT_COLUMNS = sql`p.id, p.location_id, p.bill_id, b.bill_date::text AS bill_date, v.name AS vendor_name,
+  p.payment_date::text AS payment_date, p.amount::text AS amount, p.note, p.entered_by, p.entered_at,
+  pv.id IS NOT NULL AS voided, pv.reason AS void_reason`;
 
 const cents = (value: unknown): number => Math.round(Number(value ?? 0) * 100);
 const money = (value: number): string => (value / 100).toFixed(2);
@@ -222,8 +277,128 @@ export async function voidSalesTaxRemittance(db: Kysely<unknown>, p: Principal |
   });
 }
 
+const withBillBalances = (row: Row): Row => {
+  const paid = cents(row.paid_amount);
+  return { ...row, paid_amount: money(paid), balance: money(cents(row.amount) - paid) };
+};
+
+export async function vendorBillsReport(db: Kysely<unknown>, p: Principal | null, q: BalanceSheetOpeningQuery): Promise<Row> {
+  const actor = await access(db, p, 'reports.read', q.location_id);
+  const rows = (await sql<Row>`SELECT ${BILL_COLUMNS}, ${BILL_PAID} AS paid_amount
+    FROM vendor_bills b
+    JOIN vendors v ON v.organization_id=b.organization_id AND v.id=b.vendor_id
+    LEFT JOIN vendor_bill_voids vd ON vd.bill_id=b.id
+    WHERE b.organization_id=${actor.orgId} AND b.location_id=${q.location_id}
+    ORDER BY b.bill_date, b.entered_at, b.id`.execute(db)).rows;
+  return { location_id: q.location_id, bills: rows.map(withBillBalances), notes: BILL_NOTES };
+}
+
+export async function createVendorBill(db: Kysely<unknown>, p: Principal | null, location: string, input: VendorBillInput): Promise<Row> {
+  const actor = await access(db, p, 'reports.manage', location);
+  return db.transaction().execute(async trx => {
+    const vendor = (await sql<{ name: string }>`SELECT name FROM vendors
+      WHERE organization_id=${actor.orgId} AND id=${input.vendor_id}`.execute(trx)).rows[0];
+    if (!vendor) throw new PlatformError('Vendor not found', 404);
+    const billNumber = input.bill_number ? input.bill_number : null;
+    const note = input.note ? input.note : null;
+    const row = (await sql<Row>`INSERT INTO vendor_bills(organization_id, location_id, vendor_id, bill_date, due_date, bill_number, amount, note, entered_by, entered_at)
+      VALUES (${actor.orgId}, ${location}, ${input.vendor_id}, ${input.bill_date}::date, ${input.due_date ?? null}::date, ${billNumber}, ${input.amount}::numeric, ${note}, ${actor.userId}, now())
+      RETURNING id, location_id, vendor_id, bill_date::text AS bill_date, due_date::text AS due_date, bill_number, amount::text AS amount, note, entered_by, entered_at`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Vendor bill save failed');
+    const saved: Row = { ...row, vendor_name: vendor.name, paid_amount: '0.00', balance: row.amount, voided: false, void_reason: null };
+    await auditAuth(trx, actor, 'vendor_bill.create', 'vendor_bill', row.id, location, saved);
+    return saved;
+  });
+}
+
+export async function voidVendorBill(db: Kysely<unknown>, p: Principal | null, id: string, reason: string): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const bill = (await sql<Row>`SELECT ${BILL_COLUMNS}, ${BILL_PAID} AS paid_amount
+      FROM vendor_bills b
+      JOIN vendors v ON v.organization_id=b.organization_id AND v.id=b.vendor_id
+      LEFT JOIN vendor_bill_voids vd ON vd.bill_id=b.id
+      WHERE b.organization_id=${actor.orgId} AND b.id=${id} FOR UPDATE OF b`.execute(trx)).rows[0];
+    if (!bill || typeof bill.location_id !== 'string') throw new PlatformError('Vendor bill not found', 404);
+    const location = bill.location_id;
+    await access(trx, actor, 'reports.manage', location);
+    if (bill.voided) throw new PlatformError('Vendor bill is already voided', 409);
+    const activePayments = (await sql<{ n: string }>`SELECT count(*)::text AS n FROM vendor_bill_payments p
+      WHERE p.bill_id=${id} AND NOT EXISTS (SELECT 1 FROM vendor_bill_payment_voids pv WHERE pv.payment_id=p.id)`.execute(trx)).rows[0];
+    if (activePayments && activePayments.n !== '0') throw new PlatformError('Void the vendor bill payments first', 409);
+    const voidRow = (await sql<Row>`INSERT INTO vendor_bill_voids(organization_id, location_id, bill_id, reason, voided_by)
+      VALUES (${actor.orgId}, ${location}, ${id}, ${reason}, ${actor.userId}) RETURNING id, reason, voided_by, created_at`.execute(trx)).rows[0];
+    if (!voidRow) throw new Error('Vendor bill void failed');
+    await auditAuth(trx, actor, 'vendor_bill.void', 'vendor_bill', id, location, voidRow);
+    return withBillBalances({ ...bill, voided: true, void_reason: voidRow.reason });
+  });
+}
+
+export async function vendorBillPaymentsReport(db: Kysely<unknown>, p: Principal | null, q: BalanceSheetOpeningQuery): Promise<Row> {
+  const actor = await access(db, p, 'reports.read', q.location_id);
+  const payments = (await sql<Row>`SELECT ${PAYMENT_COLUMNS}
+    FROM vendor_bill_payments p
+    JOIN vendor_bills b ON b.location_id=p.location_id AND b.id=p.bill_id
+    JOIN vendors v ON v.organization_id=b.organization_id AND v.id=b.vendor_id
+    LEFT JOIN vendor_bill_payment_voids pv ON pv.payment_id=p.id
+    WHERE p.organization_id=${actor.orgId} AND p.location_id=${q.location_id}
+    ORDER BY p.payment_date, p.entered_at, p.id`.execute(db)).rows;
+  return { location_id: q.location_id, payments, notes: BILL_PAYMENT_NOTES };
+}
+
+export async function createVendorBillPayment(db: Kysely<unknown>, p: Principal | null, location: string, input: VendorBillPaymentInput): Promise<Row> {
+  const actor = await access(db, p, 'reports.manage', location);
+  return db.transaction().execute(async trx => {
+    const bill = (await sql<{ id: string; bill_date: string; amount: string; vendor_name: string; void_id: string | null }>`SELECT b.id,
+        b.bill_date::text AS bill_date, b.amount::text AS amount, v.name AS vendor_name,
+        (SELECT bv.id FROM vendor_bill_voids bv WHERE bv.bill_id=b.id) AS void_id
+      FROM vendor_bills b JOIN vendors v ON v.organization_id=b.organization_id AND v.id=b.vendor_id
+      WHERE b.organization_id=${actor.orgId} AND b.location_id=${location} AND b.id=${input.bill_id}
+      FOR UPDATE OF b`.execute(trx)).rows[0];
+    if (!bill) throw new PlatformError('Vendor bill not found', 404);
+    if (bill.void_id) throw new PlatformError('Vendor bill is voided', 409);
+    if (input.payment_date < bill.bill_date) throw new PlatformError('payment_date must not be before the bill date', 400);
+    const paid = (await sql<{ paid: string }>`SELECT COALESCE(sum(p.amount), 0)::numeric(30,2)::text AS paid
+      FROM vendor_bill_payments p
+      WHERE p.bill_id=${bill.id} AND NOT EXISTS (SELECT 1 FROM vendor_bill_payment_voids pv WHERE pv.payment_id=p.id)`.execute(trx)).rows[0];
+    if (!paid) throw new Error('Vendor bill payment totals not returned');
+    if (cents(paid.paid) + cents(input.amount) > cents(bill.amount)) throw new PlatformError('Payment is more than the vendor bill balance', 400);
+    const note = input.note ? input.note : null;
+    const row = (await sql<Row>`INSERT INTO vendor_bill_payments(organization_id, location_id, bill_id, payment_date, amount, note, entered_by, entered_at)
+      VALUES (${actor.orgId}, ${location}, ${bill.id}, ${input.payment_date}::date, ${input.amount}::numeric, ${note}, ${actor.userId}, now())
+      RETURNING id, location_id, bill_id, payment_date::text AS payment_date, amount::text AS amount, note, entered_by, entered_at`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Vendor bill payment save failed');
+    const saved: Row = { ...row, bill_date: bill.bill_date, vendor_name: bill.vendor_name, voided: false, void_reason: null };
+    await auditAuth(trx, actor, 'vendor_bill_payment.create', 'vendor_bill_payment', row.id, location, saved);
+    return saved;
+  });
+}
+
+export async function voidVendorBillPayment(db: Kysely<unknown>, p: Principal | null, id: string, reason: string): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const payment = (await sql<Row>`SELECT ${PAYMENT_COLUMNS}
+      FROM vendor_bill_payments p
+      JOIN vendor_bills b ON b.location_id=p.location_id AND b.id=p.bill_id
+      JOIN vendors v ON v.organization_id=b.organization_id AND v.id=b.vendor_id
+      LEFT JOIN vendor_bill_payment_voids pv ON pv.payment_id=p.id
+      WHERE p.organization_id=${actor.orgId} AND p.id=${id} FOR UPDATE OF p`.execute(trx)).rows[0];
+    if (!payment || typeof payment.location_id !== 'string') throw new PlatformError('Vendor bill payment not found', 404);
+    const location = payment.location_id;
+    await access(trx, actor, 'reports.manage', location);
+    if (payment.voided) throw new PlatformError('Vendor bill payment is already voided', 409);
+    const row = (await sql<Row>`INSERT INTO vendor_bill_payment_voids(organization_id, location_id, payment_id, reason, voided_by)
+      VALUES (${actor.orgId}, ${location}, ${id}, ${reason}, ${actor.userId}) RETURNING id, reason, voided_by, created_at`.execute(trx)).rows[0];
+    if (!row) throw new Error('Vendor bill payment void failed');
+    await auditAuth(trx, actor, 'vendor_bill_payment.void', 'vendor_bill_payment', id, location, row);
+    return { ...payment, voided: true, void_reason: row.reason };
+  });
+}
+
 // Balance sheet as of one date, built from the opening amounts and the existing reports.
-// Assets are cash, invoice receivables, and inventory at cost; liabilities are store credit and customer deposits.
+// Assets are cash, invoice receivables, and inventory at cost; liabilities are store credit, customer deposits, sales tax owed, and accounts payable.
 // Owner equity is the entered opening amount. The check line is assets minus liabilities minus equity.
 export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<Row> {
   const actor = await access(db, p, 'reports.read', q.location_id);
@@ -258,6 +433,18 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
       AND r.remittance_date <= ${asOf}::date
       AND NOT EXISTS (SELECT 1 FROM sales_tax_remittance_voids v WHERE v.remittance_id=r.id)`.execute(db)).rows[0];
   if (!remitted) throw new Error('Sales tax remittance totals not returned');
+  const payable = (await sql<{ bills: string; payments: string }>`SELECT
+      COALESCE((SELECT sum(b.amount) FROM vendor_bills b
+        WHERE b.organization_id=${actor.orgId} AND b.location_id=${q.location_id}
+          AND b.bill_date <= ${asOf}::date
+          AND NOT EXISTS (SELECT 1 FROM vendor_bill_voids v WHERE v.bill_id=b.id)), 0)::numeric(30,2)::text AS bills,
+      COALESCE((SELECT sum(p.amount) FROM vendor_bill_payments p
+        JOIN vendor_bills b ON b.location_id=p.location_id AND b.id=p.bill_id
+        WHERE p.organization_id=${actor.orgId} AND p.location_id=${q.location_id}
+          AND p.payment_date <= ${asOf}::date
+          AND NOT EXISTS (SELECT 1 FROM vendor_bill_payment_voids pv WHERE pv.payment_id=p.id)
+          AND NOT EXISTS (SELECT 1 FROM vendor_bill_voids bv WHERE bv.bill_id=b.id)), 0)::numeric(30,2)::text AS payments`.execute(db)).rows[0];
+  if (!payable) throw new Error('Vendor bill totals not returned');
   const dated = { location_id: q.location_id, as_of: asOf };
   const [receivables, valuation, liabilities, taxActivity] = await Promise.all([
     invoiceReceivablesReport(db, p, dated),
@@ -280,7 +467,10 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
   const salesTaxCollected = cents(taxActivity.total_net_tax);
   const salesTaxRemitted = cents(remitted.remitted);
   const salesTaxOwed = salesTaxCollected - salesTaxRemitted;
-  const totalLiabilities = storeCredit + customerDeposits + salesTaxOwed;
+  const vendorBillsTotal = cents(payable.bills);
+  const vendorBillPayments = cents(payable.payments);
+  const accountsPayable = vendorBillsTotal - vendorBillPayments;
+  const totalLiabilities = storeCredit + customerDeposits + salesTaxOwed + accountsPayable;
   const ownerEquity = openingEquity + contributions - draws;
   const check = totalAssets - totalLiabilities - ownerEquity;
   return {
@@ -291,16 +481,18 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
     invoice_receivables: money(invoiceReceivables), inventory: money(inventory), total_assets: money(totalAssets),
     store_credit: money(storeCredit), customer_deposits: money(customerDeposits),
     sales_tax_collected: money(salesTaxCollected), sales_tax_remitted: money(salesTaxRemitted), sales_tax_owed: money(salesTaxOwed),
+    vendor_bills_total: money(vendorBillsTotal), vendor_bill_payments: money(vendorBillPayments), accounts_payable: money(accountsPayable),
     total_liabilities: money(totalLiabilities),
     opening_owner_equity: money(openingEquity), owner_equity: money(ownerEquity), check: money(check),
     notes: [
-      'Assets are cash, invoice receivables, and inventory at weighted average cost. Liabilities are store credit, customer deposits, and sales tax owed.',
+      'Assets are cash, invoice receivables, and inventory at weighted average cost. Liabilities are store credit, customer deposits, sales tax owed, and accounts payable.',
       'Sales tax owed is net tax activity through the as-of date (issued invoice tax less voided invoice tax, plus POS sale tax less POS refund tax) minus recorded sales tax remittances through that date. It can be negative when remittances are more than recorded tax activity. Remittances do not change the cash line; bank accounts are not tracked.',
       opening
         ? `Cash is the opening cash at ${opening.as_of} plus POS cash sales less POS cash refunds, owner contributions, and owner draws after that date through the as-of date. POS session opening floats are not added again.`
         : 'No opening amounts are saved, so opening cash and owner equity are zero and all recorded POS cash activity and owner movements through the as-of date are included.',
+      'Accounts payable is non-voided vendor bills dated on or before the as-of date minus non-voided bill payments dated on or before that date. Bill payments do not change the cash line; bank accounts are not tracked.',
       'Owner equity is the opening amount plus owner contributions minus owner draws after the opening date. Earnings are not included, so the check line (assets minus liabilities minus equity) is not expected to be zero.',
-      'This is not a complete balance sheet. Full accrual accounting remains open; there are no bank accounts or reconciliation, no vendor bills, and no fixed assets. Dates use the database session time zone and timestamps use transaction-start time, not commit time.',
+      'This is not a complete balance sheet. Full accrual accounting remains open; there are no bank accounts or reconciliation and no fixed assets. Dates use the database session time zone and timestamps use transaction-start time, not commit time.',
     ],
   };
 }
@@ -316,7 +508,7 @@ export async function balanceSheetCsv(db: Kysely<unknown>, p: Principal | null, 
   for (const key of ['invoice_receivables', 'inventory']) add('assets', key, report[key]);
   add('assets', 'total_assets', report.total_assets);
   for (const key of ['sales_tax_collected', 'sales_tax_remitted', 'sales_tax_owed']) add('tax', key, report[key]);
-  for (const key of ['store_credit', 'customer_deposits', 'sales_tax_owed']) add('liabilities', key, report[key]);
+  for (const key of ['store_credit', 'customer_deposits', 'sales_tax_owed', 'vendor_bills_total', 'vendor_bill_payments', 'accounts_payable']) add('liabilities', key, report[key]);
   add('liabilities', 'total_liabilities', report.total_liabilities);
   for (const key of ['opening_owner_equity', 'owner_contributions', 'owner_draws', 'owner_equity']) add('equity', key, report[key]);
   add('check', 'assets_minus_liabilities_minus_equity', report.check);
@@ -358,6 +550,9 @@ export async function balanceSheetPdf(db: Kysely<unknown>, p: Principal | null, 
       { label: 'Sales tax collected', value: text(report.sales_tax_collected) },
       { label: 'Sales tax remitted', value: text(report.sales_tax_remitted) },
       { label: 'Sales tax owed', value: text(report.sales_tax_owed) },
+      { label: 'Vendor bills', value: text(report.vendor_bills_total) },
+      { label: 'Vendor bill payments', value: text(report.vendor_bill_payments) },
+      { label: 'Accounts payable', value: text(report.accounts_payable) },
       { label: 'Total liabilities', value: text(report.total_liabilities), strong: true },
     ] },
     { kind: 'heading', text: 'Owner equity and check' },

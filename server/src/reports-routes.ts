@@ -3,7 +3,7 @@ import type { Kysely } from 'kysely';
 import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
-import { balanceSheetCsv, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createSalesTaxRemittance, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, voidBalanceSheetOwnerMovement, voidSalesTaxRemittance } from './balance-sheet.js';
+import { balanceSheetCsv, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
@@ -119,13 +119,15 @@ const balanceSheetResponse = obj({
   opening_cash: numericString, pos_cash_sales: numericString, pos_cash_refunds: numericString, cash: numericString,
   invoice_receivables: numericString, inventory: numericString, total_assets: numericString,
   store_credit: numericString, customer_deposits: numericString,
-  sales_tax_collected: numericString, sales_tax_remitted: numericString, sales_tax_owed: numericString, total_liabilities: numericString,
+  sales_tax_collected: numericString, sales_tax_remitted: numericString, sales_tax_owed: numericString,
+  vendor_bills_total: numericString, vendor_bill_payments: numericString, accounts_payable: numericString, total_liabilities: numericString,
   owner_contributions: numericString, owner_draws: numericString,
   opening_owner_equity: numericString, owner_equity: numericString, check: numericString, notes: arrayOf(str),
 }, ['location_id', 'as_of', 'opening_as_of', 'opening_cash', 'pos_cash_sales', 'pos_cash_refunds',
   'owner_contributions', 'owner_draws', 'cash',
   'invoice_receivables', 'inventory', 'total_assets', 'store_credit', 'customer_deposits',
-  'sales_tax_collected', 'sales_tax_remitted', 'sales_tax_owed', 'total_liabilities',
+  'sales_tax_collected', 'sales_tax_remitted', 'sales_tax_owed',
+  'vendor_bills_total', 'vendor_bill_payments', 'accounts_payable', 'total_liabilities',
   'opening_owner_equity', 'owner_equity', 'check', 'notes']);
 const ownerMovementRow = obj({
   id, location_id: id, movement_date: dateString, kind: { type: 'string', enum: ['contribution', 'draw'] }, amount: numericString,
@@ -157,6 +159,37 @@ const taxRemittanceBody = obj({
   note: { type: 'string', maxLength: 400 },
 }, ['remittance_date', 'jurisdiction_level', 'jurisdiction_name', 'amount']);
 const taxRemittanceVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
+const vendorBillRow = obj({
+  id, location_id: id, vendor_id: id, vendor_name: str, bill_date: dateString, due_date: { type: ['string', 'null'] }, bill_number: { type: ['string', 'null'] },
+  amount: numericString, paid_amount: numericString, balance: numericString,
+  note: { type: ['string', 'null'] }, entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
+  voided: { type: 'boolean' }, void_reason: { type: ['string', 'null'] },
+}, ['id', 'location_id', 'vendor_id', 'vendor_name', 'bill_date', 'due_date', 'bill_number', 'amount', 'paid_amount', 'balance',
+  'note', 'entered_by', 'entered_at', 'voided', 'void_reason']);
+const vendorBillsResponse = obj({
+  location_id: id, bills: arrayOf(vendorBillRow), notes: arrayOf(str),
+}, ['location_id', 'bills', 'notes']);
+const vendorBillBody = obj({
+  bill_date: dateString, due_date: dateString, vendor_id: id,
+  bill_number: { type: 'string', maxLength: 100 },
+  amount: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', exclusiveMinimum: 0 }], description: 'Money amount, up to two decimal places, more than zero' },
+  note: { type: 'string', maxLength: 400 },
+}, ['bill_date', 'vendor_id', 'amount']);
+const vendorBillVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
+const vendorBillPaymentRow = obj({
+  id, location_id: id, bill_id: id, bill_date: dateString, vendor_name: str, payment_date: dateString, amount: numericString,
+  note: { type: ['string', 'null'] }, entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
+  voided: { type: 'boolean' }, void_reason: { type: ['string', 'null'] },
+}, ['id', 'location_id', 'bill_id', 'bill_date', 'vendor_name', 'payment_date', 'amount', 'note', 'entered_by', 'entered_at', 'voided', 'void_reason']);
+const vendorBillPaymentsResponse = obj({
+  location_id: id, payments: arrayOf(vendorBillPaymentRow), notes: arrayOf(str),
+}, ['location_id', 'payments', 'notes']);
+const vendorBillPaymentBody = obj({
+  bill_id: id, payment_date: dateString,
+  amount: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', exclusiveMinimum: 0 }], description: 'Money amount, up to two decimal places, more than zero' },
+  note: { type: 'string', maxLength: 400 },
+}, ['bill_id', 'payment_date', 'amount']);
+const vendorBillPaymentVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
 const openingWriteBody = obj({
   as_of: dateString,
   cash_amount: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }], description: 'Money amount, up to two decimal places' },
@@ -394,6 +427,22 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   app.post('/api/v1/reports/sales-tax-remittances/:id/void', {
     schema: { summary: 'Void a sales tax remittance (manager only)', params, body: taxRemittanceVoidBody, response: result(taxRemittanceRow, 201) },
   }, async (request, reply) => reply.code(201).send(await voidSalesTaxRemittance(db, actorOf(request), parsedId(request), salesTaxRemittanceVoidInput.parse(request.body).reason)));
+  app.get('/api/v1/reports/vendor-bills', { schema: { summary: 'Vendor bills owed for a location with paid and open balances', querystring: obj({ location_id: id }, ['location_id']), response: result(vendorBillsResponse) } }, async request =>
+    vendorBillsReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query)));
+  app.post('/api/v1/reports/vendor-bills', {
+    schema: { summary: 'Record a vendor bill for a location (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: vendorBillBody, response: result(vendorBillRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await createVendorBill(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, vendorBillInput.parse(request.body))));
+  app.post('/api/v1/reports/vendor-bills/:id/void', {
+    schema: { summary: 'Void a vendor bill (manager only)', params, body: vendorBillVoidBody, response: result(vendorBillRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await voidVendorBill(db, actorOf(request), parsedId(request), vendorBillVoidInput.parse(request.body).reason)));
+  app.get('/api/v1/reports/vendor-bill-payments', { schema: { summary: 'Vendor bill payments for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(vendorBillPaymentsResponse) } }, async request =>
+    vendorBillPaymentsReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query)));
+  app.post('/api/v1/reports/vendor-bill-payments', {
+    schema: { summary: 'Record a vendor bill payment for a location (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: vendorBillPaymentBody, response: result(vendorBillPaymentRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await createVendorBillPayment(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, vendorBillPaymentInput.parse(request.body))));
+  app.post('/api/v1/reports/vendor-bill-payments/:id/void', {
+    schema: { summary: 'Void a vendor bill payment (manager only)', params, body: vendorBillPaymentVoidBody, response: result(vendorBillPaymentRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await voidVendorBillPayment(db, actorOf(request), parsedId(request), vendorBillPaymentVoidInput.parse(request.body).reason)));
   app.get('/api/v1/reports/balance-sheet', { schema: { summary: 'Balance sheet as of a date: assets, liabilities, owner equity, and check line', querystring: valuationQuerySchema, response: result(balanceSheetResponse) } }, async request =>
     balanceSheetReport(db, actorOf(request), valuationQuery.parse(request.query)));
   app.get('/api/v1/reports/balance-sheet.csv', {

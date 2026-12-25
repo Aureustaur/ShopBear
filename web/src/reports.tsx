@@ -92,9 +92,22 @@ type BalanceSheet = {
   owner_contributions: string; owner_draws: string; cash: string;
   invoice_receivables: string; inventory: string; total_assets: string;
   store_credit: string; customer_deposits: string;
-  sales_tax_collected: string; sales_tax_remitted: string; sales_tax_owed: string; total_liabilities: string;
+  sales_tax_collected: string; sales_tax_remitted: string; sales_tax_owed: string;
+  vendor_bills_total: string; vendor_bill_payments: string; accounts_payable: string; total_liabilities: string;
   opening_owner_equity: string; owner_equity: string; check: string; notes: string[];
 };
+type VendorBill = {
+  id: string; location_id: string; vendor_id: string; vendor_name: string; bill_date: string; due_date: string | null;
+  bill_number: string | null; amount: string; paid_amount: string; balance: string; note: string | null;
+  entered_by: string | null; entered_at: string; voided: boolean; void_reason: string | null;
+};
+type VendorBills = { location_id: string; bills: VendorBill[]; notes: string[] };
+type VendorBillPayment = {
+  id: string; location_id: string; bill_id: string; bill_date: string; vendor_name: string; payment_date: string;
+  amount: string; note: string | null; entered_by: string | null; entered_at: string;
+  voided: boolean; void_reason: string | null;
+};
+type VendorBillPayments = { location_id: string; payments: VendorBillPayment[]; notes: string[] };
 type TaxRemittance = {
   id: string; location_id: string; remittance_date: string; jurisdiction_level: 'state' | 'county' | 'city';
   jurisdiction_name: string; amount: string; note: string | null; entered_by: string | null; entered_at: string;
@@ -250,6 +263,20 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [remittanceMessage, setRemittanceMessage] = useState<string | null>(null);
   const [voidingRemittanceId, setVoidingRemittanceId] = useState<string | null>(null);
   const [remittanceVoidReason, setRemittanceVoidReason] = useState('');
+  const [vendorBills, setVendorBills] = useState<VendorBills | null>(null);
+  const [billsLoading, setBillsLoading] = useState(false);
+  const [billsError, setBillsError] = useState<string | null>(null);
+  const [billDraft, setBillDraft] = useState({ bill_date: today(), due_date: '', vendor_id: '', bill_number: '', amount: '', note: '' });
+  const [billMessage, setBillMessage] = useState<string | null>(null);
+  const [voidingBillId, setVoidingBillId] = useState<string | null>(null);
+  const [billVoidReason, setBillVoidReason] = useState('');
+  const [billPayments, setBillPayments] = useState<VendorBillPayments | null>(null);
+  const [paymentsLoading, setPaymentsLoading] = useState(false);
+  const [paymentsError, setPaymentsError] = useState<string | null>(null);
+  const [paymentDraft, setPaymentDraft] = useState({ bill_id: '', payment_date: today(), amount: '', note: '' });
+  const [paymentMessage, setPaymentMessage] = useState<string | null>(null);
+  const [voidingPaymentId, setVoidingPaymentId] = useState<string | null>(null);
+  const [paymentVoidReason, setPaymentVoidReason] = useState('');
   const [asOf, setAsOf] = useState(today());
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -378,11 +405,93 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     });
   }
 
+  async function loadVendorBills() {
+    if (!locationId) return;
+    setBillsLoading(true); setBillsError(null);
+    try {
+      setVendorBills(await request<VendorBills>(`/api/v1/reports/vendor-bills?location_id=${encodeURIComponent(locationId)}`));
+    } catch (caught) {
+      setVendorBills(null); setBillsError(msg(caught));
+    } finally { setBillsLoading(false); }
+  }
+
+  async function addVendorBill(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      setBillMessage(null);
+      const billNumber = billDraft.bill_number.trim();
+      const note = billDraft.note.trim();
+      await request(`/api/v1/reports/vendor-bills?location_id=${encodeURIComponent(locationId)}`, json('POST', {
+        bill_date: billDraft.bill_date, vendor_id: billDraft.vendor_id, amount: billDraft.amount,
+        ...(billDraft.due_date ? { due_date: billDraft.due_date } : {}),
+        ...(billNumber ? { bill_number: billNumber } : {}),
+        ...(note ? { note } : {}),
+      }));
+      setBillDraft({ ...billDraft, bill_number: '', amount: '', note: '' });
+      setBillMessage('Vendor bill saved.');
+      await loadVendorBills();
+    });
+  }
+
+  async function voidVendorBill(event: React.FormEvent, bill: VendorBill) {
+    event.preventDefault();
+    const reason = billVoidReason.trim();
+    if (!reason) return;
+    await run(async () => {
+      await request(`/api/v1/reports/vendor-bills/${encodeURIComponent(bill.id)}/void`, json('POST', { reason }));
+      setVoidingBillId(null); setBillVoidReason('');
+      setBillMessage('Vendor bill voided.');
+      await loadVendorBills();
+    });
+  }
+
+  async function loadBillPayments() {
+    if (!locationId) return;
+    setPaymentsLoading(true); setPaymentsError(null);
+    try {
+      setBillPayments(await request<VendorBillPayments>(`/api/v1/reports/vendor-bill-payments?location_id=${encodeURIComponent(locationId)}`));
+    } catch (caught) {
+      setBillPayments(null); setPaymentsError(msg(caught));
+    } finally { setPaymentsLoading(false); }
+  }
+
+  async function addBillPayment(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      setPaymentMessage(null);
+      const note = paymentDraft.note.trim();
+      await request(`/api/v1/reports/vendor-bill-payments?location_id=${encodeURIComponent(locationId)}`, json('POST', {
+        bill_id: paymentDraft.bill_id, payment_date: paymentDraft.payment_date, amount: paymentDraft.amount,
+        ...(note ? { note } : {}),
+      }));
+      setPaymentDraft({ ...paymentDraft, amount: '', note: '' });
+      setPaymentMessage('Vendor bill payment saved.');
+      await Promise.all([loadBillPayments(), loadVendorBills()]);
+    });
+  }
+
+  async function voidBillPayment(event: React.FormEvent, payment: VendorBillPayment) {
+    event.preventDefault();
+    const reason = paymentVoidReason.trim();
+    if (!reason) return;
+    await run(async () => {
+      await request(`/api/v1/reports/vendor-bill-payments/${encodeURIComponent(payment.id)}/void`, json('POST', { reason }));
+      setVoidingPaymentId(null); setPaymentVoidReason('');
+      setPaymentMessage('Vendor bill payment voided.');
+      await Promise.all([loadBillPayments(), loadVendorBills()]);
+    });
+  }
+
   useEffect(() => {
     if (!locationId || !canReports) return;
     void loadOpening();
     void loadOwnerMovements();
     void loadTaxRemittances();
+    void loadVendorBills();
+    void loadBillPayments();
+    if (canReportsManage) void request<Vendor[]>(`/api/v1/procurement/vendors?location_id=${encodeURIComponent(locationId)}`).then(setVendors).catch(() => setVendors([]));
   }, [locationId, canReports]);
 
   useEffect(() => {
@@ -604,7 +713,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
       {canReports && <>
         <h2>Reports</h2>
         <div className="toolbar">
-          <button type="button" onClick={() => { void loadOpening(); void loadOwnerMovements(); void loadTaxRemittances(); void loadReports(); }} disabled={busy}>Run reports</button>
+          <button type="button" onClick={() => { void loadOpening(); void loadOwnerMovements(); void loadTaxRemittances(); void loadVendorBills(); void loadBillPayments(); void loadReports(); }} disabled={busy}>Run reports</button>
           {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download payment-based invoice P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/accrual-pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
@@ -745,6 +854,94 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
                 </tr>)}</tbody>
               </table></div>}
             <p>{taxRemittances.notes.join(' ')}</p>
+          </>}
+        </section>}
+        {(billsLoading || billsError || vendorBills) && <section aria-label="Vendor bills">
+          <h3>Vendor bills</h3>
+          {billsLoading && <p role="status">Loading vendor bills…</p>}
+          {billsError && <p className="alert error" role="alert">{billsError}</p>}
+          {billMessage && <p role="status">{billMessage}</p>}
+          {canReportsManage && <form onSubmit={event => void addVendorBill(event)} aria-label="Add vendor bill">
+            <label className="field">Vendor<select required value={billDraft.vendor_id} disabled={busy}
+              onChange={event => setBillDraft({ ...billDraft, vendor_id: event.target.value })}>
+              <option value="">Choose a vendor</option>{vendors.map(vendor => <option key={vendor.id} value={vendor.id}>{vendor.name}</option>)}
+            </select></label>
+            <label className="field">Bill date<input type="date" required value={billDraft.bill_date} disabled={busy}
+              onChange={event => setBillDraft({ ...billDraft, bill_date: event.target.value })} /></label>
+            <label className="field">Due date (optional)<input type="date" value={billDraft.due_date} disabled={busy}
+              onChange={event => setBillDraft({ ...billDraft, due_date: event.target.value })} /></label>
+            <label className="field">Bill number (optional)<input maxLength={100} value={billDraft.bill_number} disabled={busy}
+              onChange={event => setBillDraft({ ...billDraft, bill_number: event.target.value })} /></label>
+            <label className="field">Amount<input required inputMode="decimal" value={billDraft.amount} disabled={busy}
+              onChange={event => setBillDraft({ ...billDraft, amount: event.target.value })} /></label>
+            <label className="field">Note (optional)<input maxLength={400} value={billDraft.note} disabled={busy}
+              onChange={event => setBillDraft({ ...billDraft, note: event.target.value })} /></label>
+            <button type="submit" disabled={busy || !billDraft.vendor_id}>Add vendor bill</button>
+          </form>}
+          {vendorBills && vendorBills.location_id === locationId && <>
+            {vendorBills.bills.length === 0 ? <p>No vendor bills are saved for this location.</p> :
+              <div className="table-wrap" role="region" aria-label="Vendor bills table" tabIndex={0}><table>
+                <thead><tr><th>Bill date</th><th>Vendor</th><th>Due date</th><th>Bill number</th><th>Amount</th><th>Paid</th><th>Balance</th><th>Note</th><th>Entered by user ID</th><th>Entered at</th><th>Status</th><th></th></tr></thead>
+                <tbody>{vendorBills.bills.map(bill => <tr key={bill.id}>
+                  <td>{bill.bill_date}</td><td>{bill.vendor_name}</td><td>{bill.due_date ?? '-'}</td><td>{bill.bill_number ?? '-'}</td>
+                  <td>{bill.amount}</td><td>{bill.paid_amount}</td><td>{bill.balance}</td><td>{bill.note ?? '-'}</td>
+                  <td>{bill.entered_by ?? 'Not recorded'}</td><td>{bill.entered_at}</td>
+                  <td>{bill.voided ? `Voided: ${bill.void_reason ?? ''}` : 'Active'}</td>
+                  <td>{canReportsManage && !bill.voided && (voidingBillId === bill.id
+                    ? <form onSubmit={event => void voidVendorBill(event, bill)} aria-label={`Void vendor bill ${bill.bill_date}`} className="row-actions">
+                      <label className="field">Reason for voiding<input required maxLength={400} value={billVoidReason} disabled={busy}
+                        onChange={event => setBillVoidReason(event.target.value)} /></label>
+                      <button disabled={busy || !billVoidReason.trim()}>Confirm void</button>
+                      <button type="button" className="secondary" disabled={busy}
+                        onClick={() => { setVoidingBillId(null); setBillVoidReason(''); }}>Cancel</button>
+                    </form>
+                    : <button type="button" className="secondary" disabled={busy}
+                      onClick={() => { setVoidingBillId(bill.id); setBillVoidReason(''); }}>Void</button>)}</td>
+                </tr>)}</tbody>
+              </table></div>}
+            <p>{vendorBills.notes.join(' ')}</p>
+          </>}
+        </section>}
+        {(paymentsLoading || paymentsError || billPayments) && <section aria-label="Vendor bill payments">
+          <h3>Vendor bill payments</h3>
+          {paymentsLoading && <p role="status">Loading vendor bill payments…</p>}
+          {paymentsError && <p className="alert error" role="alert">{paymentsError}</p>}
+          {paymentMessage && <p role="status">{paymentMessage}</p>}
+          {canReportsManage && <form onSubmit={event => void addBillPayment(event)} aria-label="Add vendor bill payment">
+            <label className="field">Bill<select required value={paymentDraft.bill_id} disabled={busy}
+              onChange={event => setPaymentDraft({ ...paymentDraft, bill_id: event.target.value })}>
+              <option value="">Choose a bill</option>{(vendorBills?.bills ?? []).filter(bill => !bill.voided && bill.balance !== '0.00').map(bill =>
+                <option key={bill.id} value={bill.id}>{bill.bill_date} · {bill.vendor_name} · {bill.amount} (balance {bill.balance})</option>)}
+            </select></label>
+            <label className="field">Date paid<input type="date" required value={paymentDraft.payment_date} disabled={busy}
+              onChange={event => setPaymentDraft({ ...paymentDraft, payment_date: event.target.value })} /></label>
+            <label className="field">Amount paid<input required inputMode="decimal" value={paymentDraft.amount} disabled={busy}
+              onChange={event => setPaymentDraft({ ...paymentDraft, amount: event.target.value })} /></label>
+            <label className="field">Note (optional)<input maxLength={400} value={paymentDraft.note} disabled={busy}
+              onChange={event => setPaymentDraft({ ...paymentDraft, note: event.target.value })} /></label>
+            <button type="submit" disabled={busy || !paymentDraft.bill_id}>Record bill payment</button>
+          </form>}
+          {billPayments && billPayments.location_id === locationId && <>
+            {billPayments.payments.length === 0 ? <p>No vendor bill payments are saved for this location.</p> :
+              <div className="table-wrap" role="region" aria-label="Vendor bill payments table" tabIndex={0}><table>
+                <thead><tr><th>Date paid</th><th>Bill date</th><th>Vendor</th><th>Amount</th><th>Note</th><th>Entered by user ID</th><th>Entered at</th><th>Status</th><th></th></tr></thead>
+                <tbody>{billPayments.payments.map(payment => <tr key={payment.id}>
+                  <td>{payment.payment_date}</td><td>{payment.bill_date}</td><td>{payment.vendor_name}</td>
+                  <td>{payment.amount}</td><td>{payment.note ?? '-'}</td><td>{payment.entered_by ?? 'Not recorded'}</td>
+                  <td>{payment.entered_at}</td><td>{payment.voided ? `Voided: ${payment.void_reason ?? ''}` : 'Active'}</td>
+                  <td>{canReportsManage && !payment.voided && (voidingPaymentId === payment.id
+                    ? <form onSubmit={event => void voidBillPayment(event, payment)} aria-label={`Void vendor bill payment ${payment.payment_date}`} className="row-actions">
+                      <label className="field">Reason for voiding<input required maxLength={400} value={paymentVoidReason} disabled={busy}
+                        onChange={event => setPaymentVoidReason(event.target.value)} /></label>
+                      <button disabled={busy || !paymentVoidReason.trim()}>Confirm void</button>
+                      <button type="button" className="secondary" disabled={busy}
+                        onClick={() => { setVoidingPaymentId(null); setPaymentVoidReason(''); }}>Cancel</button>
+                    </form>
+                    : <button type="button" className="secondary" disabled={busy}
+                      onClick={() => { setVoidingPaymentId(payment.id); setPaymentVoidReason(''); }}>Void</button>)}</td>
+                </tr>)}</tbody>
+              </table></div>}
+            <p>{billPayments.notes.join(' ')}</p>
           </>}
         </section>}
         {pnl && <section aria-label="Payment-based invoice P and L summary">
@@ -891,6 +1088,9 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <dt>Sales tax collected</dt><dd>{balanceSheet.sales_tax_collected}</dd>
             <dt>Sales tax remitted</dt><dd>{balanceSheet.sales_tax_remitted}</dd>
             <dt>Sales tax owed</dt><dd>{balanceSheet.sales_tax_owed}</dd>
+            <dt>Vendor bills</dt><dd>{balanceSheet.vendor_bills_total}</dd>
+            <dt>Vendor bill payments</dt><dd>{balanceSheet.vendor_bill_payments}</dd>
+            <dt>Accounts payable</dt><dd>{balanceSheet.accounts_payable}</dd>
             <dt>Total liabilities</dt><dd>{balanceSheet.total_liabilities}</dd>
             <dt>Opening owner equity</dt><dd>{balanceSheet.opening_owner_equity}</dd>
             <dt>Owner equity</dt><dd>{balanceSheet.owner_equity}</dd>

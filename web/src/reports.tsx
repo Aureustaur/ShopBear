@@ -16,6 +16,13 @@ type TaxRow = {
   invoice_taxable_base: string; invoice_tax_collected: string; pos_taxable_base: string; pos_tax_collected: string; pos_sale_count: number;
 };
 type TaxReport = { rows: TaxRow[]; total_tax_collected: string; note: string };
+type TaxActivityRow = {
+  jurisdiction_level: string; jurisdiction_name: string; rate: string; invoice_tax: string; pos_tax: string;
+  voided_invoice_tax: string; pos_refund_tax: string; net_tax: string;
+};
+type TaxActivity = {
+  location_id: string; from: string | null; to: string | null; rows: TaxActivityRow[]; total_net_tax: string; notes: string[];
+};
 type CashFlowRow = { category: string; method: string; amount: string; count: number };
 type CashFlow = {
   inflows: CashFlowRow[]; outflows: CashFlowRow[]; inflow_total: string; outflow_total: string; net_cash_flow: string; notes: string[];
@@ -129,6 +136,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [pnl, setPnl] = useState<Pnl | null>(null);
   const [accrualPnl, setAccrualPnl] = useState<Pnl | null>(null);
   const [tax, setTax] = useState<TaxReport | null>(null);
+  const [taxActivity, setTaxActivity] = useState<TaxActivity | null>(null);
   const [cashFlow, setCashFlow] = useState<CashFlow | null>(null);
   const [ecommerce, setEcommerce] = useState<EcommerceRevenue | null>(null);
   const [storeCredit, setStoreCredit] = useState<StoreCredit | null>(null);
@@ -253,7 +261,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   async function loadReports() {
     if (!locationId) return;
     await run(async () => {
-      const [p, a, t, f, c, e, s, d, r] = await Promise.all([
+      const [p, a, t, f, c, e, s, d, r, activity] = await Promise.all([
         request<Pnl>(`/api/v1/reports/pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<Pnl>(`/api/v1/reports/accrual-pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<TaxReport>(`/api/v1/reports/tax-liability?location_id=${locationId}&from=${from}&to=${to}`),
@@ -263,8 +271,9 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
         request<StoreCredit>(`/api/v1/reports/store-credit?location_id=${locationId}&from=${from}&to=${to}`),
         request<CustomerDeposits>(`/api/v1/reports/customer-deposits?location_id=${locationId}&from=${from}&to=${to}`),
         request<InvoiceReceivables>(`/api/v1/reports/invoice-receivables?location_id=${locationId}&as_of=${asOf}`),
+        request<TaxActivity>(`/api/v1/reports/tax-activity?location_id=${locationId}&from=${from}&to=${to}`),
       ]);
-      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e); setStoreCredit(s); setCustomerDeposits(d); setReceivables(r);
+      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e); setStoreCredit(s); setCustomerDeposits(d); setReceivables(r); setTaxActivity(activity);
       setValuation(await request<Valuation>(`/api/v1/reports/inventory-valuation?location_id=${locationId}&as_of=${asOf}`));
     });
   }
@@ -371,6 +380,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {locationId && <a href={`/api/v1/reports/invoice-receivables.csv?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download invoice receivables CSV</a>}
           {locationId && <a href={`/api/v1/reports/ecommerce-revenue.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax CSV</a>}
+          {locationId && <a href={`/api/v1/reports/tax-activity.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax activity CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-filings/print?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`} target="_blank" rel="noopener noreferrer">Open tax filing forms</a>}
           {locationId && <a href={`/api/v1/reports/pnl.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download payment-based invoice P&amp;L PDF</a>}
           {locationId && <a href={`/api/v1/reports/accrual-pnl.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L PDF</a>}
@@ -380,6 +390,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {locationId && <a href={`/api/v1/reports/invoice-receivables.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download invoice receivables PDF</a>}
           {locationId && <a href={`/api/v1/reports/ecommerce-revenue.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce PDF</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax PDF</a>}
+          {locationId && <a href={`/api/v1/reports/tax-activity.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax activity PDF</a>}
           {locationId && <a href={`/api/v1/reports/inventory-valuation.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download valuation PDF</a>}
           {locationId && <a href={`/api/v1/reports/tax-filings.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax forms PDF</a>}
         </div>
@@ -469,6 +480,18 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             {row.currency_code} total: gross {row.gross_revenue}, returned {row.returned_revenue}, net {row.net_revenue}.
           </p>)}
           <p>{ecommerce.notes.join(' ')}</p>
+        </section>}
+        {taxActivity && taxActivity.location_id === locationId && <section aria-label="Tax activity">
+          <h3>Tax activity by jurisdiction</h3>
+          {taxActivity.rows.length === 0 ? <p>No tax activity in this period.</p> : <div className="table-wrap" role="region" aria-label="Tax activity table" tabIndex={0}><table>
+            <thead><tr><th>Level</th><th>Jurisdiction</th><th>Rate</th><th>Invoice tax</th><th>POS tax</th><th>Voided invoice tax</th><th>POS refund tax</th><th>Net tax</th></tr></thead>
+            <tbody>{taxActivity.rows.map(row => <tr key={JSON.stringify([row.jurisdiction_level, row.jurisdiction_name, row.rate])}>
+              <td>{row.jurisdiction_level}</td><td>{row.jurisdiction_name}</td><td>{row.rate}</td>
+              <td>{row.invoice_tax}</td><td>{row.pos_tax}</td><td>{row.voided_invoice_tax}</td><td>{row.pos_refund_tax}</td><td>{row.net_tax}</td>
+            </tr>)}</tbody>
+          </table></div>}
+          <p>Total net tax: {taxActivity.total_net_tax}.</p>
+          <p>{taxActivity.notes.join(' ')}</p>
         </section>}
         {tax && <section aria-label="Tax liability">
           <h3>Tax liability by jurisdiction</h3>

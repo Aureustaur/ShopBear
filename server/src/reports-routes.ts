@@ -8,7 +8,7 @@ import {
   inventoryValuation, inventoryValuationPdf, invoiceReceivablesCsv, invoiceReceivablesPdf, invoiceReceivablesReport,
   pnlCsv, pnlPdf, pnlReport, periodQuery,
   storeCreditCsv, storeCreditPdf, storeCreditQuery, storeCreditReport,
-  taxFilingForms, taxFilingPacket, taxFilingsPdf, taxLiabilityCsv, taxLiabilityPdf, taxLiabilityReport, valuationQuery,
+  taxActivityCsv, taxActivityPdf, taxActivityReport, taxFilingForms, taxFilingPacket, taxFilingsPdf, taxLiabilityCsv, taxLiabilityPdf, taxLiabilityReport, valuationQuery,
 } from './reports.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -36,6 +36,14 @@ const taxResponse = obj({
   rows: { type: 'array', items: obj({ jurisdiction_level: str, jurisdiction_name: str, rate: numericString, taxable_base: numericString, tax_collected: numericString, invoice_count: { type: 'integer' } }, [], true) },
   total_tax_collected: numericString, note: str,
 }, ['location_id', 'from', 'to', 'rows', 'total_tax_collected', 'note'], true);
+const taxActivityRow = obj({
+  jurisdiction_level: str, jurisdiction_name: str, rate: numericString, invoice_tax: numericString, pos_tax: numericString,
+  voided_invoice_tax: numericString, pos_refund_tax: numericString, net_tax: numericString,
+}, ['jurisdiction_level', 'jurisdiction_name', 'rate', 'invoice_tax', 'pos_tax', 'voided_invoice_tax', 'pos_refund_tax', 'net_tax']);
+const taxActivityResponse = obj({
+  location_id: id, from: { type: ['string', 'null'] }, to: { type: ['string', 'null'] },
+  rows: arrayOf(taxActivityRow), total_net_tax: numericString, notes: arrayOf(str),
+}, ['location_id', 'from', 'to', 'rows', 'total_net_tax', 'notes']);
 const filingFormResponse = obj({
   jurisdiction_level: str, jurisdiction_name: str, rate: numericString, taxable_base: numericString, tax_collected: numericString,
   invoice_count: { type: 'integer' }, invoice_taxable_base: numericString, invoice_tax_collected: numericString,
@@ -105,6 +113,14 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     accrualPnlReport(db, actorOf(request), periodQuery.parse(request.query)));
   app.get('/api/v1/reports/tax-liability', { schema: { summary: 'Invoice sales tax collected by jurisdiction and rate', querystring: periodQuerySchema, response: result(taxResponse) } }, async request =>
     taxLiabilityReport(db, actorOf(request), periodQuery.parse(request.query)));
+  app.get('/api/v1/reports/tax-activity', { schema: { summary: 'Tax activity by jurisdiction and rate for a date range', querystring: periodQuerySchema, response: result(taxActivityResponse) } }, async request =>
+    taxActivityReport(db, actorOf(request), storeCreditQuery.parse(request.query)));
+  app.get('/api/v1/reports/tax-activity.csv', {
+    schema: { summary: 'Download tax activity as CSV', querystring: periodQuerySchema, response: { 200: { type: 'string', description: 'Tax activity CSV with metadata, jurisdiction rows, summary, and notes' }, ...errors } },
+  }, async (request, reply) => {
+    const csv = await taxActivityCsv(db, actorOf(request), storeCreditQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="tax-activity.csv"').send(csv);
+  });
   app.get('/api/v1/reports/inventory-valuation', { schema: { summary: 'Inventory value at weighted average cost as of a date', querystring: valuationQuerySchema, response: result(valuationResponse) } }, async request =>
     inventoryValuation(db, actorOf(request), valuationQuery.parse(request.query)));
   app.get('/api/v1/reports/invoice-receivables', { schema: { summary: 'Invoice receivables as of a date', querystring: valuationQuerySchema, response: result(invoiceReceivablesResponse) } }, async request =>
@@ -224,6 +240,12 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     schema: { summary: 'Download the e-commerce revenue report as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
   }, async (request, reply) => {
     const { pdf, filename } = await ecommerceRevenuePdf(db, actorOf(request), periodQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
+  app.get('/api/v1/reports/tax-activity.pdf', {
+    schema: { summary: 'Download tax activity as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await taxActivityPdf(db, actorOf(request), storeCreditQuery.parse(request.query));
     return sendPdf(reply, pdf, filename);
   });
   app.get('/api/v1/reports/tax-liability.pdf', {

@@ -786,6 +786,102 @@ describe('expenses and financial reports integration', () => {
     expect(receivablePdf.rawPayload.toString('latin1')).toContain('70.00');
     expect(receivablePdf.rawPayload.toString('latin1')).toContain('65.00');
 
+    // Tax activity uses frozen snapshots, with voids and refunds dated in their own period.
+    // Backdated rows are inserted only in the isolated test database; the APIs cannot backdate.
+    const taxInvoice = (await sql<{ id: string }>`INSERT INTO invoices
+      (organization_id, location_id, number, customer_name, customer_tax_exempt, location_name, subtotal, tax_total, total, created_at)
+      VALUES (${orgId}, ${location}, 9201, 'Activity customer', false, 'Report location', 100, 9, 109,
+        timestamp '1998-05-10 00:00:00') RETURNING id`.execute(database)).rows[0];
+    const otherTaxInvoice = (await sql<{ id: string }>`INSERT INTO invoices
+      (organization_id, location_id, number, customer_name, customer_tax_exempt, location_name, subtotal, tax_total, total, created_at)
+      VALUES (${orgId}, ${secondLocationId}, 9201, 'Other customer', false, 'Other location', 100, 7, 107,
+        timestamp '1998-05-10 12:00:00') RETURNING id`.execute(database)).rows[0];
+    if (!taxInvoice || !otherTaxInvoice) throw new Error('Missing tax activity invoices');
+    await sql`INSERT INTO invoice_tax_lines
+      (organization_id, location_id, invoice_id, jurisdiction_level, jurisdiction_name, rate, taxable_amount, tax_amount) VALUES
+      (${orgId}, ${location}, ${taxInvoice.id}, 'state', 'Activity State', 0.070000, 100, 7),
+      (${orgId}, ${location}, ${taxInvoice.id}, 'city', 'Activity City', 0.020000, 100, 2),
+      (${orgId}, ${secondLocationId}, ${otherTaxInvoice.id}, 'state', 'Activity State', 0.070000, 100, 7)`.execute(database);
+    await sql`INSERT INTO invoice_voids (organization_id, location_id, invoice_id, reason, created_at)
+      VALUES (${orgId}, ${location}, ${taxInvoice.id}, 'Later void', timestamp '1998-05-20 23:59:59')`.execute(database);
+    const activitySale = (await sql<{ id: string }>`INSERT INTO pos_sales
+      (organization_id, location_id, session_id, subtotal, tax_amount, total, created_at)
+      VALUES (${orgId}, ${location}, ${sessionId}, 200, 19, 219, timestamp '1998-05-10 23:59:59') RETURNING id`.execute(database)).rows[0];
+    if (!activitySale) throw new Error('Missing tax activity sale');
+    const activitySaleLine = (await sql<{ id: string }>`INSERT INTO pos_sale_lines
+      (organization_id, location_id, sale_id, product_id, description, sku, quantity, unit_price, unit_cost, line_total, taxable, tax_amount)
+      VALUES (${orgId}, ${location}, ${activitySale.id}, ${beltId}, 'Activity item', 'RPT-BELT', 2, 100, 5, 200, true, 19) RETURNING id`.execute(database)).rows[0];
+    if (!activitySaleLine) throw new Error('Missing tax activity sale line');
+    await sql`INSERT INTO pos_sale_tax_lines
+      (organization_id, location_id, sale_id, jurisdiction_level, jurisdiction_name, rate, taxable_amount, tax_amount) VALUES
+      (${orgId}, ${location}, ${activitySale.id}, 'state', 'Activity State', 0.070000, 200, 14),
+      (${orgId}, ${location}, ${activitySale.id}, 'city', 'Activity City', 0.020000, 200, 4),
+      (${orgId}, ${location}, ${activitySale.id}, 'city', 'Activity City', 0.005000, 200, 1)`.execute(database);
+    const activityRefund = (await sql<{ id: string }>`INSERT INTO pos_refunds
+      (organization_id, location_id, session_id, sale_id, total, tax_amount, created_at)
+      VALUES (${orgId}, ${location}, ${sessionId}, ${activitySale.id}, 109.50, 9.50,
+        timestamp '1998-05-20 00:00:00') RETURNING id`.execute(database)).rows[0];
+    if (!activityRefund) throw new Error('Missing tax activity refund');
+    await sql`INSERT INTO pos_refund_lines
+      (organization_id, location_id, refund_id, sale_line_id, product_id, quantity, amount, disposition, tax_amount)
+      VALUES (${orgId}, ${location}, ${activityRefund.id}, ${activitySaleLine.id}, ${beltId}, 1, 100, 'restock', 9.50)`.execute(database);
+    await sql`INSERT INTO pos_refund_tax_lines
+      (organization_id, location_id, refund_id, sale_line_id, jurisdiction_level, jurisdiction_name, rate, taxable_amount, tax_amount) VALUES
+      (${orgId}, ${location}, ${activityRefund.id}, ${activitySaleLine.id}, 'state', 'Activity State', 0.070000, 100, 7),
+      (${orgId}, ${location}, ${activityRefund.id}, ${activitySaleLine.id}, 'city', 'Activity City', 0.020000, 100, 2),
+      (${orgId}, ${location}, ${activityRefund.id}, ${activitySaleLine.id}, 'city', 'Activity City', 0.005000, 100, 0.50)`.execute(database);
+
+    const activityUrl = (from: string, to: string, suffix = '', home = location) =>
+      `/api/v1/reports/tax-activity${suffix}?location_id=${home}&from=${from}&to=${to}`;
+    const noTaxActivity = await managerInject({ method: 'GET', url: activityUrl('1998-05-01', '1998-05-09') });
+    expect(noTaxActivity.statusCode).toBe(200);
+    expect(noTaxActivity.json()).toMatchObject({ rows: [], total_net_tax: '0.00' });
+    const issuedTaxActivity = await managerInject({ method: 'GET', url: activityUrl('1998-05-10', '1998-05-10') });
+    expect(issuedTaxActivity.statusCode).toBe(200);
+    expect(issuedTaxActivity.json()).toMatchObject({ location_id: location, from: '1998-05-10', to: '1998-05-10', total_net_tax: '28.00' });
+    expect(issuedTaxActivity.json().notes).toEqual(expect.arrayContaining([expect.any(String)]));
+    expect(issuedTaxActivity.json().rows).toHaveLength(3);
+    expect(issuedTaxActivity.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ jurisdiction_level: 'state', jurisdiction_name: 'Activity State', rate: '0.070000', invoice_tax: '7.00', pos_tax: '14.00', voided_invoice_tax: '0.00', pos_refund_tax: '0.00', net_tax: '21.00' }),
+      expect.objectContaining({ jurisdiction_level: 'city', jurisdiction_name: 'Activity City', rate: '0.020000', invoice_tax: '2.00', pos_tax: '4.00', net_tax: '6.00' }),
+      expect.objectContaining({ jurisdiction_level: 'city', jurisdiction_name: 'Activity City', rate: '0.005000', invoice_tax: '0.00', pos_tax: '1.00', net_tax: '1.00' }),
+    ]));
+    const reversedTaxActivity = await managerInject({ method: 'GET', url: activityUrl('1998-05-20', '1998-05-20') });
+    expect(reversedTaxActivity.statusCode).toBe(200);
+    expect(reversedTaxActivity.json()).toMatchObject({ total_net_tax: '-18.50' });
+    expect(reversedTaxActivity.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ jurisdiction_level: 'state', jurisdiction_name: 'Activity State', rate: '0.070000', invoice_tax: '0.00', pos_tax: '0.00', voided_invoice_tax: '7.00', pos_refund_tax: '7.00', net_tax: '-14.00' }),
+      expect.objectContaining({ jurisdiction_level: 'city', jurisdiction_name: 'Activity City', rate: '0.020000', voided_invoice_tax: '2.00', pos_refund_tax: '2.00', net_tax: '-4.00' }),
+      expect.objectContaining({ jurisdiction_level: 'city', jurisdiction_name: 'Activity City', rate: '0.005000', voided_invoice_tax: '0.00', pos_refund_tax: '0.50', net_tax: '-0.50' }),
+    ]));
+    const wholeTaxActivity = await managerInject({ method: 'GET', url: activityUrl('1998-05-10', '1998-05-20') });
+    expect(wholeTaxActivity.statusCode).toBe(200);
+    expect(wholeTaxActivity.json()).toMatchObject({ total_net_tax: '9.50' });
+    const otherTaxActivity = await inject({ method: 'GET', url: activityUrl('1998-05-10', '1998-05-20', '', secondLocationId) });
+    expect(otherTaxActivity.statusCode).toBe(200);
+    expect(otherTaxActivity.json()).toMatchObject({ total_net_tax: '7.00' });
+    expect(otherTaxActivity.json().rows).toHaveLength(1);
+    for (const suffix of ['', '.csv', '.pdf']) {
+      expect((await managerInject({ method: 'GET', url: activityUrl('1998-05-20', '1998-05-10', suffix) })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'GET', url: activityUrl('1998-02-30', '1998-03-01', suffix) })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'GET', url: activityUrl('1998-05-10', '1998-05-20', suffix, secondLocationId) })).statusCode).toBe(403);
+      expect((await counterInject({ method: 'GET', url: activityUrl('1998-05-10', '1998-05-20', suffix) })).statusCode).toBe(403);
+      expect((await techInject({ method: 'GET', url: activityUrl('1998-05-10', '1998-05-20', suffix) })).statusCode).toBe(403);
+      expect((await server.inject({ method: 'GET', url: activityUrl('1998-05-10', '1998-05-20', suffix) })).statusCode).toBe(401);
+    }
+    const activityCsv = await managerInject({ method: 'GET', url: activityUrl('1998-05-20', '1998-05-20', '.csv') });
+    expect(activityCsv.statusCode).toBe(200);
+    expect(activityCsv.headers['content-type']).toContain('text/csv');
+    expect(activityCsv.body).toContain('Activity State');
+    expect(activityCsv.body).toContain('-14.00');
+    expect(activityCsv.body).toContain('-18.50');
+    const activityPdf = await managerInject({ method: 'GET', url: activityUrl('1998-05-20', '1998-05-20', '.pdf') });
+    expect(activityPdf.statusCode).toBe(200);
+    expect(activityPdf.headers['content-type']).toContain('application/pdf');
+    expect(activityPdf.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect(activityPdf.rawPayload.toString('latin1')).toContain('Harbor Repair');
+    expect(activityPdf.rawPayload.toString('latin1')).toContain('-18.50');
+
     // Audit rows exist for expense writes.
     const audit = (await sql<{ action: string }>`SELECT action FROM audit_logs WHERE action IN ('expense.create','expense.void')`.execute(db)).rows.map(row => row.action);
     expect(audit).toEqual(expect.arrayContaining(['expense.create', 'expense.void']));

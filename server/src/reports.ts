@@ -364,6 +364,57 @@ export async function cashFlowReport(db: Kysely<unknown>, p: Principal | null, q
   };
 }
 
+// Activity is dated by each original invoice, sale, void, or refund, not by current invoice status.
+export async function taxActivityReport(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<Row> {
+  if (q.from && q.to && q.from > q.to) throw new PlatformError('from must not be after to', 400);
+  const actor = await access(db, p, q.location_id);
+  const org = actor.orgId;
+  const loc = q.location_id;
+  const from = q.from ?? DEFAULT_FROM;
+  const to = q.to ?? DEFAULT_TO;
+  const result = (await sql<{ rows: Row[]; total_net_tax: string }>`WITH activity AS (
+      SELECT t.jurisdiction_level, t.jurisdiction_name, t.rate, 'invoice' AS kind, t.tax_amount
+      FROM invoice_tax_lines t JOIN invoices i ON i.id=t.invoice_id AND i.organization_id=t.organization_id AND i.location_id=t.location_id
+      WHERE t.organization_id=${org} AND t.location_id=${loc} AND i.created_at::date BETWEEN ${from}::date AND ${to}::date
+      UNION ALL
+      SELECT t.jurisdiction_level, t.jurisdiction_name, t.rate, 'void', t.tax_amount
+      FROM invoice_tax_lines t JOIN invoice_voids v ON v.invoice_id=t.invoice_id AND v.organization_id=t.organization_id AND v.location_id=t.location_id
+      WHERE t.organization_id=${org} AND t.location_id=${loc} AND v.created_at::date BETWEEN ${from}::date AND ${to}::date
+      UNION ALL
+      SELECT t.jurisdiction_level, t.jurisdiction_name, t.rate, 'pos', t.tax_amount
+      FROM pos_sale_tax_lines t JOIN pos_sales s ON s.id=t.sale_id AND s.organization_id=t.organization_id AND s.location_id=t.location_id
+      WHERE t.organization_id=${org} AND t.location_id=${loc} AND s.created_at::date BETWEEN ${from}::date AND ${to}::date
+      UNION ALL
+      SELECT t.jurisdiction_level, t.jurisdiction_name, t.rate, 'refund', t.tax_amount
+      FROM pos_refund_tax_lines t JOIN pos_refunds r ON r.id=t.refund_id AND r.organization_id=t.organization_id AND r.location_id=t.location_id
+      WHERE t.organization_id=${org} AND t.location_id=${loc} AND r.created_at::date BETWEEN ${from}::date AND ${to}::date
+    ), totals AS (
+      SELECT jurisdiction_level, jurisdiction_name, rate,
+        COALESCE(sum(tax_amount) FILTER (WHERE kind='invoice'),0) AS invoice_tax,
+        COALESCE(sum(tax_amount) FILTER (WHERE kind='pos'),0) AS pos_tax,
+        COALESCE(sum(tax_amount) FILTER (WHERE kind='void'),0) AS voided_invoice_tax,
+        COALESCE(sum(tax_amount) FILTER (WHERE kind='refund'),0) AS pos_refund_tax
+      FROM activity GROUP BY jurisdiction_level, jurisdiction_name, rate
+    ), net AS (
+      SELECT *, invoice_tax + pos_tax - voided_invoice_tax - pos_refund_tax AS net_tax FROM totals
+    ) SELECT COALESCE((SELECT json_agg(json_build_object(
+        'jurisdiction_level', jurisdiction_level, 'jurisdiction_name', jurisdiction_name, 'rate', rate::text,
+        'invoice_tax', invoice_tax::numeric(30,2)::text, 'pos_tax', pos_tax::numeric(30,2)::text,
+        'voided_invoice_tax', voided_invoice_tax::numeric(30,2)::text, 'pos_refund_tax', pos_refund_tax::numeric(30,2)::text,
+        'net_tax', net_tax::numeric(30,2)::text
+      ) ORDER BY CASE jurisdiction_level WHEN 'state' THEN 0 WHEN 'county' THEN 1 ELSE 2 END, jurisdiction_name, rate) FROM net), '[]'::json) AS rows,
+      (SELECT COALESCE(sum(net_tax),0)::numeric(30,2)::text FROM net) AS total_net_tax`.execute(db)).rows[0];
+  if (!result) throw new Error('Tax activity totals not returned');
+  return {
+    location_id: loc, from: q.from ?? null, to: q.to ?? null, rows: result.rows, total_net_tax: result.total_net_tax,
+    notes: [
+      'Invoice tax is recorded when an invoice is issued, not necessarily when it is paid. Voided invoice tax is reversed on the void date; POS tax and refund tax use the sale and refund dates.',
+      'Dates use the database session time zone. Transaction timestamps use database transaction-start time, not commit time.',
+      'Tax remittances are not recorded. This is not tax due and is not a filing worksheet.',
+    ],
+  };
+}
+
 // Store credit balances come from the immutable POS credit ledger, not the current credit balance.
 export async function storeCreditReport(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<Row> {
   if (q.from && q.to && q.from > q.to) throw new PlatformError('from must not be after to', 400);
@@ -598,6 +649,22 @@ export async function accrualPnlCsv(db: Kysely<unknown>, p: Principal | null, q:
   return `${lines.join('\n')}\n`;
 }
 
+export async function taxActivityCsv(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<string> {
+  const report = await taxActivityReport(db, p, q);
+  const lines = ['section,key,value,jurisdiction_level,jurisdiction_name,rate,invoice_tax,pos_tax,voided_invoice_tax,pos_refund_tax,net_tax'];
+  const add = (values: unknown[]) => lines.push(values.map(csvCell).join(','));
+  add(['report', 'location_id', report.location_id]);
+  add(['report', 'from', report.from ?? '']);
+  add(['report', 'to', report.to ?? '']);
+  for (const row of Array.isArray(report.rows) ? report.rows as Row[] : []) {
+    add(['activity', '', '', row.jurisdiction_level, row.jurisdiction_name, row.rate, row.invoice_tax,
+      row.pos_tax, row.voided_invoice_tax, row.pos_refund_tax, row.net_tax]);
+  }
+  add(['summary', 'total_net_tax', report.total_net_tax]);
+  for (const note of Array.isArray(report.notes) ? report.notes : []) add(['note', '', note]);
+  return `${lines.join('\n')}\n`;
+}
+
 export async function taxLiabilityCsv(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<string> {
   const report = await taxLiabilityReport(db, p, q);
   const lines = ['jurisdiction_level,jurisdiction_name,rate,taxable_base,tax_collected,invoice_count,invoice_taxable_base,invoice_tax_collected,pos_taxable_base,pos_tax_collected,pos_sale_count'];
@@ -792,6 +859,34 @@ export async function accrualPnlPdf(db: Kysely<unknown>, p: Principal | null, q:
   return {
     pdf: reportPdf({ title: 'Accrual Profit and Loss', subtitle: `Period ${rangeLabel(q.from, q.to, 'All dates')}`, sections }, branding, location),
     filename: `accrual-pnl-${q.from ?? 'all'}-${q.to ?? 'all'}.pdf`,
+  };
+}
+
+export async function taxActivityPdf(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await taxActivityReport(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const rows = Array.isArray(report.rows) ? report.rows as Row[] : [];
+  const notes = Array.isArray(report.notes) ? report.notes.map(note => ({ kind: 'note' as const, text: String(note) })) : [];
+  const sections: PdfSection[] = [
+    { kind: 'heading', text: 'Tax activity by jurisdiction' },
+    ...(rows.length === 0 ? [{ kind: 'note' as const, text: 'No tax activity in this period.' }] : [{ kind: 'table' as const, table: {
+      columns: [
+        { label: 'Jurisdiction', width: 105 }, { label: 'Level', width: 48 }, { label: 'Rate', width: 44, align: 'right' as const },
+        { label: 'Invoice', width: 65, align: 'right' as const }, { label: 'POS', width: 65, align: 'right' as const },
+        { label: 'Voids', width: 65, align: 'right' as const }, { label: 'Refunds', width: 65, align: 'right' as const },
+        { label: 'Net', width: 75, align: 'right' as const },
+      ],
+      rows: rows.map(row => [oneLineValue(row.jurisdiction_name), oneLineValue(row.jurisdiction_level), percentLabel(row.rate),
+        oneLineValue(row.invoice_tax), oneLineValue(row.pos_tax), oneLineValue(row.voided_invoice_tax),
+        oneLineValue(row.pos_refund_tax), oneLineValue(row.net_tax)]),
+    } }]),
+    { kind: 'summary', rows: [{ label: 'Total net tax activity', value: oneLineValue(report.total_net_tax), strong: true }] },
+    ...notes,
+  ];
+  return {
+    pdf: reportPdf({ title: 'Tax Activity', subtitle: `Period ${rangeLabel(q.from, q.to, 'All dates')}`, sections }, branding, location),
+    filename: `tax-activity-${q.from ?? 'all'}-${q.to ?? 'all'}.pdf`,
   };
 }
 

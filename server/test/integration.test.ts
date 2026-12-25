@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { for (let i = 0; i < 32; i++) await migrate(db, 'down'); }
+        if (migrated) { for (let i = 0; i < 33; i++) await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -622,7 +622,8 @@ describe('migration and health integration', () => {
         '/api/v1/reports/tax-activity', '/api/v1/reports/tax-activity.csv', '/api/v1/reports/tax-activity.pdf',
         '/api/v1/reports/invoice-age', '/api/v1/reports/invoice-age.csv', '/api/v1/reports/invoice-age.pdf',
         '/api/v1/reports/liability-balances', '/api/v1/reports/liability-balances.csv', '/api/v1/reports/liability-balances.pdf',
-        '/api/v1/reports/expense-history', '/api/v1/reports/expense-history.csv', '/api/v1/reports/expense-history.pdf']) {
+        '/api/v1/reports/expense-history', '/api/v1/reports/expense-history.csv', '/api/v1/reports/expense-history.pdf',
+        '/api/v1/reports/balance-sheet-openings']) {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       for (const path of ['/api/v1/timeclock/payroll-runs']) {
@@ -684,6 +685,9 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
+    const balanceSheetOpenings = await sql<{ openings: string | null }>`SELECT to_regclass('balance_sheet_openings')::text AS openings`.execute(db);
+    expect(balanceSheetOpenings.rows[0]).toEqual({ openings: null });
     await migrate(db, 'down');
     const expenseHistory = await sql<{ history: string | null }>`SELECT to_regclass('expense_history')::text AS history`.execute(db);
     expect(expenseHistory.rows[0]).toEqual({ history: null });

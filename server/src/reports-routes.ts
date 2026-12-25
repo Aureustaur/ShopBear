@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Kysely } from 'kysely';
 import { principal } from './auth-routes.js';
 import { PlatformError } from './platform.js';
+import { balanceSheetOpeningQuery, balanceSheetOpeningReport } from './balance-sheet.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
@@ -102,6 +103,14 @@ const liabilityBalancesResponse = obj({
   store_credit_balance: numericString, deposit_balance: numericString,
   total_balance: numericString, notes: arrayOf(str),
 }, ['location_id', 'as_of', 'store_credit_balance', 'deposit_balance', 'total_balance', 'notes']);
+const balanceSheetOpeningResponse = obj({
+  location_id: id,
+  opening: { anyOf: [obj({
+    location_id: id, as_of: dateString, cash_amount: numericString, owner_equity_amount: numericString,
+    entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
+  }, ['location_id', 'as_of', 'cash_amount', 'owner_equity_amount', 'entered_by', 'entered_at']), { type: 'null' }] },
+  notes: arrayOf(str),
+}, ['location_id', 'opening', 'notes']);
 const invoiceAgeRow = obj({
   invoice_id: id, number: str, customer_name: { type: ['string', 'null'] }, issued_date: dateString,
   age_days: { type: 'integer', minimum: 0 }, bucket: ageBucket, balance_due: numericString,
@@ -313,6 +322,8 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   });
   app.get('/api/v1/reports/liability-balances', { schema: { summary: 'Store credit and customer deposit balances as of a date', querystring: valuationQuerySchema, response: result(liabilityBalancesResponse) } }, async request =>
     liabilityBalancesReport(db, actorOf(request), valuationQuery.parse(request.query)));
+  app.get('/api/v1/reports/balance-sheet-openings', { schema: { summary: 'Manual opening cash and owner equity for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(balanceSheetOpeningResponse) } }, async request =>
+    balanceSheetOpeningReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query)));
   app.get('/api/v1/reports/liability-balances.csv', {
     schema: { summary: 'Download liability balances as CSV', querystring: valuationQuerySchema, response: { 200: { type: 'string', description: 'Liability balances CSV with columns section, key, value' }, ...errors } },
   }, async (request, reply) => {

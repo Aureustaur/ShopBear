@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Kysely } from 'kysely';
 import { principal } from './auth-routes.js';
 import { PlatformError } from './platform.js';
-import { balanceSheetOpeningQuery, balanceSheetOpeningReport } from './balance-sheet.js';
+import { balanceSheetCsv, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetPdf, balanceSheetReport, saveBalanceSheetOpening } from './balance-sheet.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
@@ -111,6 +111,20 @@ const balanceSheetOpeningResponse = obj({
   }, ['location_id', 'as_of', 'cash_amount', 'owner_equity_amount', 'entered_by', 'entered_at']), { type: 'null' }] },
   notes: arrayOf(str),
 }, ['location_id', 'opening', 'notes']);
+const balanceSheetResponse = obj({
+  location_id: id, as_of: dateString, opening_as_of: { type: ['string', 'null'] },
+  opening_cash: numericString, pos_cash_sales: numericString, pos_cash_refunds: numericString, cash: numericString,
+  invoice_receivables: numericString, inventory: numericString, total_assets: numericString,
+  store_credit: numericString, customer_deposits: numericString, total_liabilities: numericString,
+  owner_equity: numericString, check: numericString, notes: arrayOf(str),
+}, ['location_id', 'as_of', 'opening_as_of', 'opening_cash', 'pos_cash_sales', 'pos_cash_refunds', 'cash',
+  'invoice_receivables', 'inventory', 'total_assets', 'store_credit', 'customer_deposits', 'total_liabilities',
+  'owner_equity', 'check', 'notes']);
+const openingWriteBody = obj({
+  as_of: dateString,
+  cash_amount: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }], description: 'Money amount, up to two decimal places' },
+  owner_equity_amount: { anyOf: [{ type: 'string', pattern: '^-?\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number' }], description: 'Money amount, up to two decimal places; may be negative' },
+}, ['as_of', 'cash_amount', 'owner_equity_amount']);
 const invoiceAgeRow = obj({
   invoice_id: id, number: str, customer_name: { type: ['string', 'null'] }, issued_date: dateString,
   age_days: { type: 'integer', minimum: 0 }, bucket: ageBucket, balance_due: numericString,
@@ -324,6 +338,23 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     liabilityBalancesReport(db, actorOf(request), valuationQuery.parse(request.query)));
   app.get('/api/v1/reports/balance-sheet-openings', { schema: { summary: 'Manual opening cash and owner equity for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(balanceSheetOpeningResponse) } }, async request =>
     balanceSheetOpeningReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query)));
+  app.put('/api/v1/reports/balance-sheet-openings', {
+    schema: { summary: 'Save or change the opening cash and owner equity for a location (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: openingWriteBody, response: result(balanceSheetOpeningResponse) },
+  }, async request => saveBalanceSheetOpening(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, balanceSheetOpeningWriteInput.parse(request.body)));
+  app.get('/api/v1/reports/balance-sheet', { schema: { summary: 'Balance sheet as of a date: assets, liabilities, owner equity, and check line', querystring: valuationQuerySchema, response: result(balanceSheetResponse) } }, async request =>
+    balanceSheetReport(db, actorOf(request), valuationQuery.parse(request.query)));
+  app.get('/api/v1/reports/balance-sheet.csv', {
+    schema: { summary: 'Download the balance sheet as CSV', querystring: valuationQuerySchema, response: { 200: { type: 'string', description: 'Balance sheet CSV with columns section, key, value' }, ...errors } },
+  }, async (request, reply) => {
+    const csv = await balanceSheetCsv(db, actorOf(request), valuationQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="balance-sheet.csv"').send(csv);
+  });
+  app.get('/api/v1/reports/balance-sheet.pdf', {
+    schema: { summary: 'Download the balance sheet as a white-label PDF', querystring: valuationQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await balanceSheetPdf(db, actorOf(request), valuationQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
   app.get('/api/v1/reports/liability-balances.csv', {
     schema: { summary: 'Download liability balances as CSV', querystring: valuationQuerySchema, response: { 200: { type: 'string', description: 'Liability balances CSV with columns section, key, value' }, ...errors } },
   }, async (request, reply) => {

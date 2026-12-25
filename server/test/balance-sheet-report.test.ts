@@ -1,0 +1,171 @@
+import { randomBytes } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { InjectOptions } from 'light-my-request';
+import pg from 'pg';
+import type { Kysely } from 'kysely';
+import { buildApp } from '../src/app.js';
+import { createDatabase } from '../src/database.js';
+import { migrate } from '../src/migrations.js';
+import { seed } from '../src/seed.js';
+import { createFirstAdmin } from '../src/first-admin.js';
+
+// A new database on the dedicated test server keeps this file independent of other workers.
+const testUrl = process.env.TEST_DATABASE_URL;
+if (!testUrl) throw new Error('TEST_DATABASE_URL must point to a dedicated test database ending in _test');
+const base = new URL(testUrl);
+if (!decodeURIComponent(base.pathname.slice(1)).endsWith('_test') || process.env.DATABASE_URL === testUrl) {
+  throw new Error('TEST_DATABASE_URL must be a separate database ending in _test');
+}
+const databaseName = `balance_report_${randomBytes(8).toString('hex')}_test`;
+const isolatedUrl = new URL(testUrl);
+isolatedUrl.pathname = `/${databaseName}`;
+let created = false;
+let db: Kysely<unknown> | undefined;
+let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+const password = 'balance-report-test-password';
+
+describe('balance sheet report', () => {
+  beforeAll(async () => {
+    const admin = new pg.Client({ connectionString: testUrl });
+    try {
+      await admin.connect();
+      await admin.query(`CREATE DATABASE "${databaseName}"`);
+      created = true;
+    } finally { await admin.end(); }
+    process.env.AUTH_SECRET = 'test-only-auth-secret-at-least-32-bytes-long';
+    process.env.COMMERCE_WEBHOOK_SECRET = 'test-only-webhook-secret';
+    db = createDatabase(isolatedUrl.toString());
+    await migrate(db, 'up');
+    await seed(db);
+    await createFirstAdmin(db, 'Balance Report Admin', 'balance-report-admin@example.test', password);
+    app = await buildApp(db);
+  });
+  afterAll(async () => {
+    try {
+      if (app) await app.close();
+      if (db) {
+        try {
+          for (let i = 0; i < 40; i++) await migrate(db, 'down');
+        } finally { await db.destroy(); }
+      }
+    } finally {
+      if (created) {
+        const admin = new pg.Client({ connectionString: testUrl });
+        try { await admin.connect(); await admin.query(`DROP DATABASE "${databaseName}"`); }
+        finally { await admin.end(); }
+      }
+    }
+  });
+
+  it('builds assets, liabilities, equity, and the check line from the opening amounts and existing reports', async () => {
+    if (!app || !db) throw new Error('Balance sheet report test setup failed');
+    const server = app;
+    const login = await server.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { origin: 'http://localhost:80' }, payload: { email: 'balance-report-admin@example.test', password } });
+    expect(login.statusCode).toBe(200);
+    const cookie = String(login.headers['set-cookie']).split(';')[0];
+    const inject = (options: InjectOptions) => server.inject({ ...options, headers: { ...options.headers, cookie, origin: 'http://localhost:80' } });
+    const loginAs = async (email: string) => {
+      const response = await server.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { origin: 'http://localhost:80' }, payload: { email, password } });
+      expect(response.statusCode).toBe(200);
+      const sessionCookie = String(response.headers['set-cookie']).split(';')[0];
+      return (options: InjectOptions) => server.inject({ ...options, headers: { ...options.headers, cookie: sessionCookie, origin: 'http://localhost:80' } });
+    };
+    const location: string = login.json().active_location_id;
+    for (const [name, email, role] of [['Balance Manager', 'balance-report-manager@example.test', 'Manager'], ['Balance Counter', 'balance-report-counter@example.test', 'Counter']] as const) {
+      expect((await inject({ method: 'POST', url: '/api/v1/users', payload: { display_name: name, email, password, role, location_id: location } })).statusCode).toBe(201);
+    }
+    const managerInject = await loginAs('balance-report-manager@example.test');
+    const counterInject = await loginAs('balance-report-counter@example.test');
+    const reportUrl = (asOf?: string) => `/api/v1/reports/balance-sheet?location_id=${location}${asOf ? `&as_of=${asOf}` : ''}`;
+
+    // No opening amounts and no activity: every line is zero and the report is still returned.
+    const empty = await managerInject({ method: 'GET', url: reportUrl('2026-12-31') });
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json()).toMatchObject({
+      location_id: location, as_of: '2026-12-31', opening_as_of: null,
+      opening_cash: '0.00', pos_cash_sales: '0.00', pos_cash_refunds: '0.00', cash: '0.00',
+      invoice_receivables: '0.00', inventory: '0.00', total_assets: '0.00',
+      store_credit: '0.00', customer_deposits: '0.00', total_liabilities: '0.00',
+      owner_equity: '0.00', check: '0.00',
+    });
+    expect(empty.json().notes.length).toBeGreaterThan(0);
+
+    // Opening amounts at 2026-01-01: cash 100.00, owner equity -40.00.
+    expect((await managerInject({ method: 'PUT', url: `/api/v1/reports/balance-sheet-openings?location_id=${location}`,
+      payload: { as_of: '2026-01-01', cash_amount: '100.00', owner_equity_amount: '-40.00' } })).statusCode).toBe(200);
+
+    // Inventory: 10 bulk units at cost 5.00.
+    const product = await inject({ method: 'POST', url: '/api/v1/inventory/products', payload: { sku: 'BS-BELT', name: 'Balance belt', product_type: 'part_bulk', default_sale_price: '20.00', default_cost: '5.0000' } });
+    expect(product.statusCode).toBe(201);
+    const productId: string = product.json().id;
+    expect((await inject({ method: 'POST', url: '/api/v1/inventory/adjustments', payload: { location_id: location, product_id: productId, quantity: '10', unit_cost: '5.0000', reason: 'opening' } })).statusCode).toBe(201);
+
+    // POS: open a register with a 200.00 float (not added again), sell 2 units for 40.00 cash, refund 1 unit for 20.00 cash.
+    const register = await managerInject({ method: 'POST', url: '/api/v1/pos/registers', payload: { location_id: location, code: 'BS1', name: 'Balance register' } });
+    expect(register.statusCode).toBe(201);
+    const session = await managerInject({ method: 'POST', url: '/api/v1/pos/sessions', payload: { location_id: location, register_id: register.json().id, opening_cash: '200.00' } });
+    expect(session.statusCode).toBe(201);
+    const sessionId: string = session.json().id;
+    const sold = await managerInject({ method: 'POST', url: '/api/v1/pos/sales', payload: { session_id: sessionId, lines: [{ product_id: productId, quantity: '2', unit_price: '20.00' }], tenders: [{ type: 'cash', amount: '40.00' }] } });
+    expect(sold.statusCode).toBe(201);
+    const refund = await managerInject({ method: 'POST', url: `/api/v1/pos/sales/${sold.json().id}/refunds`, payload: { session_id: sessionId, lines: [{ sale_line_id: sold.json().lines[0].id, quantity: '1', disposition: 'restock', amount: '20.00' }], tender: { type: 'cash', amount: '20.00' } } });
+    expect(refund.statusCode).toBe(201);
+
+    // Invoice: 100.00 unpaid, and a 30.00 customer deposit held for future invoices.
+    const customer = await managerInject({ method: 'POST', url: '/api/v1/customers', payload: { location_id: location, type: 'individual', display_name: 'Balance customer' } });
+    expect(customer.statusCode).toBe(201);
+    const invoice = await managerInject({ method: 'POST', url: '/api/v1/invoices', payload: { location_id: location, customer_id: customer.json().id, apply_deposits: false, lines: [{ description: 'Repair service', quantity: '1', unit_price: '100.00', unit_cost: '40.0000', product_type: 'part_bulk' }] } });
+    expect(invoice.statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/invoice-deposits', payload: { location_id: location, customer_id: customer.json().id, amount: '30.00', method: 'cash' } })).statusCode).toBe(201);
+
+    // Known dataset as of 2026-12-31:
+    // Cash = 100.00 opening + 40.00 POS cash sales - 20.00 POS cash refunds = 120.00.
+    // Inventory = 9 units at 5.00 = 45.00. Receivables = 100.00. Liabilities = 30.00 deposits. Equity = -40.00.
+    // Total assets = 120.00 + 100.00 + 45.00 = 265.00. Check = 265.00 - 30.00 - (-40.00) = 275.00.
+    const report = await managerInject({ method: 'GET', url: reportUrl('2026-12-31') });
+    expect(report.statusCode).toBe(200);
+    expect(report.json()).toMatchObject({
+      location_id: location, as_of: '2026-12-31', opening_as_of: '2026-01-01',
+      opening_cash: '100.00', pos_cash_sales: '40.00', pos_cash_refunds: '20.00', cash: '120.00',
+      invoice_receivables: '100.00', inventory: '45.00', total_assets: '265.00',
+      store_credit: '0.00', customer_deposits: '30.00', total_liabilities: '30.00',
+      owner_equity: '-40.00', check: '275.00',
+    });
+    expect(report.json().notes.join(' ')).toContain('not a complete balance sheet');
+
+    // The as-of date cannot be before the opening date, and the default date is today.
+    expect((await managerInject({ method: 'GET', url: reportUrl('2025-12-31') })).statusCode).toBe(400);
+    const today = await managerInject({ method: 'GET', url: reportUrl() });
+    expect(today.statusCode).toBe(200);
+    expect(today.json().opening_as_of).toBe('2026-01-01');
+
+    // CSV: metadata, sections, totals, and notes.
+    const csv = await managerInject({ method: 'GET', url: `/api/v1/reports/balance-sheet.csv?location_id=${location}&as_of=2026-12-31` });
+    expect(csv.statusCode).toBe(200);
+    expect(String(csv.headers['content-type'])).toContain('text/csv');
+    expect(String(csv.headers['content-disposition'])).toContain('balance-sheet.csv');
+    const csvText = csv.body;
+    expect(csvText).toContain('report,location_id,' + location);
+    expect(csvText).toContain('report,as_of,2026-12-31');
+    expect(csvText).toContain('assets,cash,120.00');
+    expect(csvText).toContain('assets,total_assets,265.00');
+    expect(csvText).toContain('liabilities,total_liabilities,30.00');
+    expect(csvText).toContain('equity,owner_equity,-40.00');
+    expect(csvText).toContain('check,assets_minus_liabilities_minus_equity,275.00');
+    expect(csvText).toContain('note,,');
+
+    // PDF: white-label document with the report filename.
+    const pdf = await managerInject({ method: 'GET', url: `/api/v1/reports/balance-sheet.pdf?location_id=${location}&as_of=2026-12-31` });
+    expect(pdf.statusCode).toBe(200);
+    expect(String(pdf.headers['content-type'])).toContain('application/pdf');
+    expect(String(pdf.headers['content-disposition'])).toContain('balance-sheet-2026-12-31.pdf');
+    expect(pdf.rawPayload.subarray(0, 5).toString('latin1')).toBe('%PDF-');
+
+    // Access: reports.read is required, sign-in is required, and unknown locations are rejected.
+    expect((await counterInject({ method: 'GET', url: reportUrl('2026-12-31') })).statusCode).toBe(403);
+    expect((await counterInject({ method: 'GET', url: `/api/v1/reports/balance-sheet.csv?location_id=${location}&as_of=2026-12-31` })).statusCode).toBe(403);
+    const anonymous = await server.inject({ method: 'GET', url: reportUrl('2026-12-31') });
+    expect(anonymous.statusCode).toBe(401);
+    expect((await inject({ method: 'GET', url: '/api/v1/reports/balance-sheet?location_id=00000000-0000-4000-8000-000000000000&as_of=2026-12-31' })).statusCode).toBe(404);
+  });
+});

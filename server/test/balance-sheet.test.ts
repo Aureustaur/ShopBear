@@ -57,7 +57,7 @@ describe('balance sheet opening amounts', () => {
     }
   });
 
-  it('reads the opening row per location, returns null when none exists, and enforces access', async () => {
+  it('reads and saves the opening row per location and enforces access', async () => {
     if (!app || !db) throw new Error('Balance sheet test setup failed');
     const server = app;
     const database = db;
@@ -65,8 +65,20 @@ describe('balance sheet opening amounts', () => {
     expect(login.statusCode).toBe(200);
     const cookie = String(login.headers['set-cookie']).split(';')[0];
     const inject = (options: InjectOptions) => server.inject({ ...options, headers: { ...options.headers, cookie, origin: 'http://localhost:80' } });
+    const loginAs = async (email: string) => {
+      const response = await server.inject({ method: 'POST', url: '/api/v1/auth/login', headers: { origin: 'http://localhost:80' }, payload: { email, password } });
+      expect(response.statusCode).toBe(200);
+      const sessionCookie = String(response.headers['set-cookie']).split(';')[0];
+      return (options: InjectOptions) => server.inject({ ...options, headers: { ...options.headers, cookie: sessionCookie, origin: 'http://localhost:80' } });
+    };
     const location: string = login.json().active_location_id;
     const url = (loc: string) => `/api/v1/reports/balance-sheet-openings?location_id=${loc}`;
+    for (const [name, email, role] of [['Opening Manager', 'opening-manager@example.test', 'Manager'], ['Opening Counter', 'opening-counter@example.test', 'Counter']] as const) {
+      expect((await inject({ method: 'POST', url: '/api/v1/users', payload: { display_name: name, email, password, role, location_id: location } })).statusCode).toBe(201);
+    }
+    const managerInject = await loginAs('opening-manager@example.test');
+    const counterInject = await loginAs('opening-counter@example.test');
+    const managerId = (await sql<{ id: string }>`SELECT id FROM users WHERE email='opening-manager@example.test'`.execute(database)).rows[0]?.id;
 
     // No opening row yet: the report is empty and does not invent amounts.
     const empty = await inject({ method: 'GET', url: url(location) });
@@ -74,31 +86,53 @@ describe('balance sheet opening amounts', () => {
     expect(empty.json()).toMatchObject({ location_id: location, opening: null });
     expect(empty.json().notes.length).toBeGreaterThan(0);
 
-    // Insert one opening row directly. The write API is a later slice.
-    const orgRow = (await sql<{ organization_id: string }>`SELECT organization_id FROM locations WHERE id=${location}`.execute(database)).rows[0];
-    const adminId = (await sql<{ id: string }>`SELECT id FROM users WHERE email='balance-admin@example.test'`.execute(database)).rows[0]?.id;
-    await sql`INSERT INTO balance_sheet_openings (organization_id, location_id, as_of, cash_amount, owner_equity_amount, entered_by)
-      VALUES (${orgRow?.organization_id}, ${location}, '2026-01-01', 125.50, -40.00, ${adminId})`.execute(database);
+    // Only managers (and SuperAdmins) can save the opening amounts.
+    const payload = { as_of: '2026-01-01', cash_amount: '125.50', owner_equity_amount: '-40.00' };
+    expect((await counterInject({ method: 'PUT', url: url(location), payload })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'PUT', url: url(location), payload })).statusCode).toBe(200);
 
     const saved = await inject({ method: 'GET', url: url(location) });
     expect(saved.statusCode).toBe(200);
     expect(saved.json()).toMatchObject({
       location_id: location,
-      opening: { location_id: location, as_of: '2026-01-01', cash_amount: '125.50', owner_equity_amount: '-40.00', entered_by: adminId },
+      opening: { location_id: location, as_of: '2026-01-01', cash_amount: '125.50', owner_equity_amount: '-40.00', entered_by: managerId },
     });
+
+    // A manager can change the saved row; the location keeps one row and records the new values.
+    const changed = await managerInject({ method: 'PUT', url: url(location), payload: { as_of: '2026-02-01', cash_amount: '200.00', owner_equity_amount: '15.75' } });
+    expect(changed.statusCode).toBe(200);
+    expect(changed.json().opening).toMatchObject({ as_of: '2026-02-01', cash_amount: '200.00', owner_equity_amount: '15.75', entered_by: managerId });
+    const reread = await inject({ method: 'GET', url: url(location) });
+    expect(reread.json().opening).toMatchObject({ as_of: '2026-02-01', cash_amount: '200.00', owner_equity_amount: '15.75' });
+    const rows = await sql<{ n: string }>`SELECT count(*)::text AS n FROM balance_sheet_openings WHERE location_id=${location}`.execute(database);
+    expect(rows.rows[0]).toEqual({ n: '1' });
+    const audit = await sql<{ action: string }>`SELECT action FROM audit_logs WHERE entity_type='balance_sheet_opening' AND location_id=${location} ORDER BY created_at`.execute(database);
+    expect(audit.rows.map(row => row.action)).toEqual(['balance_sheet_opening.create', 'balance_sheet_opening.update']);
+
+    // Bad amounts and dates are rejected before anything is stored.
+    expect((await managerInject({ method: 'PUT', url: url(location), payload: { ...payload, cash_amount: '-1.00' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'PUT', url: url(location), payload: { ...payload, owner_equity_amount: '1.234' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'PUT', url: url(location), payload: { ...payload, as_of: '2026-02-30' } })).statusCode).toBe(400);
 
     // The location check rejects a location that does not exist in this organization.
     const missing = await inject({ method: 'GET', url: url('00000000-0000-4000-8000-000000000000') });
     expect(missing.statusCode).toBe(404);
+    expect((await inject({ method: 'PUT', url: url('00000000-0000-4000-8000-000000000000'), payload })).statusCode).toBe(404);
 
     // Sign-in is required.
     const anonymous = await server.inject({ method: 'GET', url: url(location) });
     expect(anonymous.statusCode).toBe(401);
+    const anonymousWrite = await server.inject({ method: 'PUT', url: url(location), headers: { origin: 'http://localhost:80' }, payload });
+    expect(anonymousWrite.statusCode).toBe(401);
 
-    // The migration down-step removes the table.
+    // The migration down-steps remove the permission and then the table.
+    await migrate(db, 'down');
+    const permissionGone = await sql<{ n: string }>`SELECT count(*)::text AS n FROM permissions WHERE code='reports.manage'`.execute(database);
+    expect(permissionGone.rows[0]).toEqual({ n: '0' });
     await migrate(db, 'down');
     const gone = await sql<{ t: string | null }>`SELECT to_regclass('balance_sheet_openings')::text AS t`.execute(database);
     expect(gone.rows[0]).toEqual({ t: null });
+    await migrate(db, 'up');
     await migrate(db, 'up');
   });
 });

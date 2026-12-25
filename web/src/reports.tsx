@@ -78,6 +78,21 @@ type LiabilityBalances = {
   location_id: string; as_of: string; store_credit_balance: string;
   deposit_balance: string; total_balance: string; notes: string[];
 };
+type BalanceSheetOpening = {
+  location_id: string;
+  opening: {
+    location_id: string; as_of: string; cash_amount: string; owner_equity_amount: string;
+    entered_by: string | null; entered_at: string;
+  } | null;
+  notes: string[];
+};
+type BalanceSheet = {
+  location_id: string; as_of: string; opening_as_of: string | null;
+  opening_cash: string; pos_cash_sales: string; pos_cash_refunds: string; cash: string;
+  invoice_receivables: string; inventory: string; total_assets: string;
+  store_credit: string; customer_deposits: string; total_liabilities: string;
+  owner_equity: string; check: string; notes: string[];
+};
 type RecurringExpense = {
   id: string; vendor_name: string | null; category: string; description: string; amount: string; tax_amount: string;
   frequency: string; next_due_date: string; is_active: boolean;
@@ -180,8 +195,8 @@ function ExpenseHistoryPanel({ expenseId, request, revision }: { expenseId: stri
   </div>;
 }
 
-export function Reports({ locationId, canExpenseWrite, canExpenseManage, canReports, request, onBusyChange }: {
-  locationId: string | null; canExpenseWrite: boolean; canExpenseManage: boolean; canReports: boolean; request: Request; onBusyChange: (busy: boolean) => void;
+export function Reports({ locationId, canExpenseWrite, canExpenseManage, canOpeningManage, canReports, request, onBusyChange }: {
+  locationId: string | null; canExpenseWrite: boolean; canExpenseManage: boolean; canOpeningManage: boolean; canReports: boolean; request: Request; onBusyChange: (busy: boolean) => void;
 }) {
   const [from, setFrom] = useState(monthStart());
   const [to, setTo] = useState(today());
@@ -201,7 +216,13 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [receivables, setReceivables] = useState<InvoiceReceivables | null>(null);
   const [invoiceAge, setInvoiceAge] = useState<InvoiceAge | null>(null);
   const [liabilities, setLiabilities] = useState<LiabilityBalances | null>(null);
+  const [balanceSheet, setBalanceSheet] = useState<BalanceSheet | null>(null);
   const [historicalExpenses, setHistoricalExpenses] = useState<HistoricalExpenses | null>(null);
+  const [opening, setOpening] = useState<BalanceSheetOpening | null>(null);
+  const [openingLoading, setOpeningLoading] = useState(false);
+  const [openingError, setOpeningError] = useState<string | null>(null);
+  const [openingDraft, setOpeningDraft] = useState({ as_of: today(), cash_amount: '', owner_equity_amount: '' });
+  const [openingMessage, setOpeningMessage] = useState<string | null>(null);
   const [asOf, setAsOf] = useState(today());
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -222,6 +243,41 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     setBusy(true); onBusyChange(true); setError(null);
     try { await action(); } catch (caught) { setError(msg(caught)); } finally { setBusy(false); onBusyChange(false); }
   }
+
+  async function loadOpening() {
+    if (!locationId) return;
+    setOpeningLoading(true); setOpeningError(null); setOpeningMessage(null);
+    try {
+      setOpening(await request<BalanceSheetOpening>(`/api/v1/reports/balance-sheet-openings?location_id=${encodeURIComponent(locationId)}`));
+    } catch (caught) {
+      setOpening(null); setOpeningError(msg(caught));
+    } finally { setOpeningLoading(false); }
+  }
+
+  useEffect(() => {
+    setOpeningDraft(opening?.opening
+      ? { as_of: opening.opening.as_of, cash_amount: opening.opening.cash_amount, owner_equity_amount: opening.opening.owner_equity_amount }
+      : { as_of: today(), cash_amount: '', owner_equity_amount: '' });
+  }, [opening]);
+
+  async function saveOpening(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      setOpeningMessage(null);
+      const saved = await request<BalanceSheetOpening>(
+        `/api/v1/reports/balance-sheet-openings?location_id=${encodeURIComponent(locationId)}`,
+        json('PUT', { as_of: openingDraft.as_of, cash_amount: openingDraft.cash_amount, owner_equity_amount: openingDraft.owner_equity_amount }),
+      );
+      setOpening(saved);
+      setOpeningMessage('Opening amounts saved.');
+    });
+  }
+
+  useEffect(() => {
+    if (!locationId || !canReports) return;
+    void loadOpening();
+  }, [locationId, canReports]);
 
   useEffect(() => {
     if (!locationId) return;
@@ -321,7 +377,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   async function loadReports() {
     if (!locationId) return;
     await run(async () => {
-      const [p, a, t, f, c, e, s, d, r, activity, age, liability, history] = await Promise.all([
+      const [p, a, t, f, c, e, s, d, r, activity, age, liability, balance, history] = await Promise.all([
         request<Pnl>(`/api/v1/reports/pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<Pnl>(`/api/v1/reports/accrual-pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<TaxReport>(`/api/v1/reports/tax-liability?location_id=${locationId}&from=${from}&to=${to}`),
@@ -334,9 +390,10 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
         request<TaxActivity>(`/api/v1/reports/tax-activity?location_id=${locationId}&from=${from}&to=${to}`),
         request<InvoiceAge>(`/api/v1/reports/invoice-age?location_id=${locationId}&as_of=${asOf}`),
         request<LiabilityBalances>(`/api/v1/reports/liability-balances?location_id=${locationId}&as_of=${asOf}`),
+        request<BalanceSheet>(`/api/v1/reports/balance-sheet?location_id=${locationId}&as_of=${asOf}`),
         request<HistoricalExpenses>(`/api/v1/reports/expense-history?location_id=${locationId}&from=${from}&to=${to}&as_of=${asOf}`),
       ]);
-      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e); setStoreCredit(s); setCustomerDeposits(d); setReceivables(r); setTaxActivity(activity); setInvoiceAge(age); setLiabilities(liability); setHistoricalExpenses(history);
+      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e); setStoreCredit(s); setCustomerDeposits(d); setReceivables(r); setTaxActivity(activity); setInvoiceAge(age); setLiabilities(liability); setBalanceSheet(balance); setHistoricalExpenses(history);
       setValuation(await request<Valuation>(`/api/v1/reports/inventory-valuation?location_id=${locationId}&as_of=${asOf}`));
     });
   }
@@ -441,7 +498,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
       {canReports && <>
         <h2>Reports</h2>
         <div className="toolbar">
-          <button type="button" onClick={() => void loadReports()} disabled={busy}>Run reports</button>
+          <button type="button" onClick={() => { void loadOpening(); void loadReports(); }} disabled={busy}>Run reports</button>
           {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download payment-based invoice P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/accrual-pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
@@ -450,6 +507,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {locationId && <a href={`/api/v1/reports/invoice-receivables.csv?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download invoice receivables CSV</a>}
           {locationId && <a href={`/api/v1/reports/invoice-age.csv?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download invoice age CSV</a>}
           {locationId && <a href={`/api/v1/reports/liability-balances.csv?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download liability balances CSV</a>}
+          {locationId && <a href={`/api/v1/reports/balance-sheet.csv?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download balance sheet CSV</a>}
           {locationId && <a href={`/api/v1/reports/expense-history.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}&as_of=${asOf}`}>Download historical expenses CSV</a>}
           {locationId && <a href={`/api/v1/reports/ecommerce-revenue.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax CSV</a>}
@@ -463,6 +521,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {locationId && <a href={`/api/v1/reports/invoice-receivables.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download invoice receivables PDF</a>}
           {locationId && <a href={`/api/v1/reports/invoice-age.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download invoice age PDF</a>}
           {locationId && <a href={`/api/v1/reports/liability-balances.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download liability balances PDF</a>}
+          {locationId && <a href={`/api/v1/reports/balance-sheet.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download balance sheet PDF</a>}
           {locationId && <a href={`/api/v1/reports/expense-history.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}&as_of=${asOf}`}>Download historical expenses PDF</a>}
           {locationId && <a href={`/api/v1/reports/ecommerce-revenue.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce PDF</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax PDF</a>}
@@ -470,6 +529,31 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {locationId && <a href={`/api/v1/reports/inventory-valuation.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download valuation PDF</a>}
           {locationId && <a href={`/api/v1/reports/tax-filings.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax forms PDF</a>}
         </div>
+        {openingLoading && <p role="status">Loading opening cash and owner equity…</p>}
+        {openingError && <p className="alert error" role="alert">{openingError}</p>}
+        {opening && opening.location_id === locationId && <section aria-label="Opening cash and owner equity">
+          <h3>Opening cash and owner equity</h3>
+          {opening.opening === null ? <p>No opening cash or owner equity amounts are saved for this location.</p> : <>
+            <dl>
+              <dt>As of</dt><dd>{opening.opening.as_of}</dd>
+              <dt>Opening cash</dt><dd>{opening.opening.cash_amount}</dd>
+              <dt>Owner equity</dt><dd>{opening.opening.owner_equity_amount}</dd>
+              <dt>Entered by user ID</dt><dd>{opening.opening.entered_by ?? 'Not recorded'}</dd>
+              <dt>Entered at</dt><dd>{opening.opening.entered_at}</dd>
+            </dl>
+          </>}
+          {canOpeningManage && <form onSubmit={event => void saveOpening(event)} aria-label="Save opening cash and owner equity">
+            <label className="field">As of date<input type="date" required value={openingDraft.as_of} disabled={busy}
+              onChange={event => setOpeningDraft({ ...openingDraft, as_of: event.target.value })} /></label>
+            <label className="field">Opening cash<input required inputMode="decimal" value={openingDraft.cash_amount} disabled={busy}
+              onChange={event => setOpeningDraft({ ...openingDraft, cash_amount: event.target.value })} /></label>
+            <label className="field">Owner equity<input required inputMode="decimal" value={openingDraft.owner_equity_amount} disabled={busy}
+              onChange={event => setOpeningDraft({ ...openingDraft, owner_equity_amount: event.target.value })} /></label>
+            <button type="submit" disabled={busy}>{opening.opening === null ? 'Save opening amounts' : 'Update opening amounts'}</button>
+            {openingMessage && <p role="status">{openingMessage}</p>}
+          </form>}
+          <p>{opening.notes.join(' ')}</p>
+        </section>}
         {pnl && <section aria-label="Payment-based invoice P and L summary">
           <h3>P&amp;L summary: invoice payments</h3>
           <dl>
@@ -596,6 +680,25 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
         <h3>Reports as of a date</h3>
         <label className="field">As of<input type="date" value={asOf} onChange={event => setAsOf(event.target.value)} /></label>
         <button type="button" onClick={() => void loadReports()} disabled={busy}>Refresh reports</button>
+        {balanceSheet && balanceSheet.location_id === locationId && <section aria-label="Balance sheet">
+          <h3>Balance sheet</h3>
+          <p>As of {balanceSheet.as_of}</p>
+          <dl>
+            <dt>Opening cash{balanceSheet.opening_as_of ? ` (at ${balanceSheet.opening_as_of})` : ''}</dt><dd>{balanceSheet.opening_cash}</dd>
+            <dt>POS cash sales {balanceSheet.opening_as_of ? 'after opening date' : 'through as-of date'}</dt><dd>{balanceSheet.pos_cash_sales}</dd>
+            <dt>POS cash refunds {balanceSheet.opening_as_of ? 'after opening date' : 'through as-of date'}</dt><dd>{balanceSheet.pos_cash_refunds}</dd>
+            <dt>Cash</dt><dd>{balanceSheet.cash}</dd>
+            <dt>Invoice receivables</dt><dd>{balanceSheet.invoice_receivables}</dd>
+            <dt>Inventory at cost</dt><dd>{balanceSheet.inventory}</dd>
+            <dt>Total assets</dt><dd>{balanceSheet.total_assets}</dd>
+            <dt>Store credit</dt><dd>{balanceSheet.store_credit}</dd>
+            <dt>Customer deposits</dt><dd>{balanceSheet.customer_deposits}</dd>
+            <dt>Total liabilities</dt><dd>{balanceSheet.total_liabilities}</dd>
+            <dt>Owner equity</dt><dd>{balanceSheet.owner_equity}</dd>
+            <dt>Check line (assets minus liabilities minus equity)</dt><dd>{balanceSheet.check}</dd>
+          </dl>
+          <p>{balanceSheet.notes.join(' ')}</p>
+        </section>}
         {historicalExpenses && historicalExpenses.location_id === locationId && <section aria-label="Historical expenses">
           <h3>Historical expenses</h3>
           <p>Expense dates: {historicalExpenses.from ?? 'all'} to {historicalExpenses.to ?? 'all'}. Recorded as of {historicalExpenses.as_of}.</p>

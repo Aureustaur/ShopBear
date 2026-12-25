@@ -1035,35 +1035,52 @@ export async function ecommerceRevenuePdf(db: Kysely<unknown>, p: Principal | nu
   };
 }
 
-// Inventory valuation at weighted average cost (inventory_costs), for quantity on hand at the as-of date.
-// Quantity on hand uses the current stock_levels table for bulk products. Serialized units use each unit cost.
-// Movements after the as-of date are reversed so the report reflects the as-of date.
+// Value recorded stock through the as-of date using movement balances and recorded costs.
+// Movement timestamps and sequence can disagree, so this is not a commit-time snapshot.
 export async function inventoryValuation(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<Row> {
   const actor = await access(db, p, q.location_id);
-  const asOf = q.as_of ?? new Date().toISOString().slice(0, 10);
-  const rows = (await sql<Row>`WITH bulk AS (
-      SELECT m.product_id, sum(m.quantity_delta) AS qty FROM inventory_movements m
-        WHERE m.organization_id=${actor.orgId} AND m.location_id=${q.location_id} AND m.inventory_unit_id IS NULL
-          AND m.created_at::date <= ${asOf}::date
-        GROUP BY m.product_id),
-    serial AS (
-      SELECT u.product_id, count(*) AS qty, sum(u.unit_cost) AS value FROM inventory_units u
-        WHERE u.organization_id=${actor.orgId} AND u.location_id=${q.location_id} AND u.status IN ('in_stock','reserved')
-          AND u.received_at::date <= ${asOf}::date
-        GROUP BY u.product_id)
-    SELECT pr.id AS product_id, pr.sku, pr.name,
-      COALESCE(b.qty,0)::text AS bulk_quantity, COALESCE(c.average_cost,0)::text AS average_cost,
-      COALESCE(s.qty,0)::int AS serialized_units,
-      round(COALESCE(b.qty,0) * COALESCE(c.average_cost,0) + COALESCE(s.value,0), 2)::text AS value
-    FROM products pr
+  const result = (await sql<{ as_of: string; rows: Row[]; total_value: string }>`WITH cutoff AS (
+      SELECT COALESCE(${q.as_of ?? null}::date, CURRENT_DATE) AS as_of
+    ), movements AS (
+      SELECT m.product_id, m.inventory_unit_id, m.quantity_delta, m.unit_cost, m.sequence
+      FROM inventory_movements m CROSS JOIN cutoff
+      WHERE m.organization_id=${actor.orgId} AND m.location_id=${q.location_id}
+        AND m.created_at::date <= cutoff.as_of
+    ), bulk AS (
+      SELECT product_id, sum(quantity_delta) AS qty
+      FROM movements WHERE inventory_unit_id IS NULL GROUP BY product_id
+    ), bulk_cost AS (
+      SELECT DISTINCT ON (product_id) product_id, unit_cost AS average_cost
+      FROM movements WHERE inventory_unit_id IS NULL ORDER BY product_id, sequence DESC
+    ), serial_balances AS (
+      SELECT inventory_unit_id, sum(quantity_delta) AS qty
+      FROM movements WHERE inventory_unit_id IS NOT NULL GROUP BY inventory_unit_id
+    ), serial AS (
+      SELECT u.product_id, count(*) AS qty, sum(u.unit_cost) AS value
+      FROM serial_balances b JOIN inventory_units u ON u.id=b.inventory_unit_id
+      WHERE b.qty > 0 AND u.organization_id=${actor.orgId} AND u.location_id=${q.location_id}
+      GROUP BY u.product_id
+    ), valuation AS (
+      SELECT pr.id AS product_id, pr.sku, pr.name,
+        COALESCE(b.qty,0) AS bulk_quantity, COALESCE(c.average_cost,0) AS average_cost,
+        COALESCE(s.qty,0)::int AS serialized_units,
+        round(COALESCE(b.qty,0) * COALESCE(c.average_cost,0) + COALESCE(s.value,0),2) AS value
+      FROM products pr
       LEFT JOIN bulk b ON b.product_id=pr.id
+      LEFT JOIN bulk_cost c ON c.product_id=pr.id
       LEFT JOIN serial s ON s.product_id=pr.id
-      LEFT JOIN inventory_costs c ON c.product_id=pr.id AND c.location_id=${q.location_id}
-    WHERE pr.organization_id=${actor.orgId} AND (COALESCE(b.qty,0) <> 0 OR COALESCE(s.qty,0) <> 0)
-    ORDER BY pr.sku`.execute(db)).rows;
-  const total = rows.reduce((sum, row) => sum + Number(row.value), 0);
+      WHERE pr.organization_id=${actor.orgId} AND (COALESCE(b.qty,0) <> 0 OR COALESCE(s.qty,0) <> 0)
+    )
+    SELECT to_char(cutoff.as_of, 'YYYY-MM-DD') AS as_of,
+      COALESCE((SELECT json_agg(json_build_object(
+        'product_id', product_id, 'sku', sku, 'name', name, 'bulk_quantity', bulk_quantity::text,
+        'average_cost', average_cost::text, 'serialized_units', serialized_units, 'value', value::text
+      ) ORDER BY sku) FROM valuation), '[]'::json) AS rows,
+      (SELECT round(COALESCE(sum(value),0),2)::text FROM valuation) AS total_value
+    FROM cutoff`.execute(db)).rows[0];
+  if (!result) throw new Error('Inventory valuation not returned');
   return {
-    location_id: q.location_id, as_of: asOf, rows, total_value: total.toFixed(2),
-    method: 'Bulk quantity times weighted average cost; serialized units at their stored unit cost. Uses the stock ledger up to the as-of date.',
+    location_id: q.location_id, as_of: result.as_of, rows: result.rows, total_value: result.total_value,
+    method: 'Bulk quantity uses stock movements through the as-of date and the cost on the last included bulk movement by sequence. Serialized units use their movement balance and current stored unit cost; reserved stock is included. Dates use the database session time zone and timestamps use transaction-start time, not commit time. Sequence order can differ from timestamp order, so the recorded cost can reflect movements outside the selected date. Product names, SKUs, and serialized unit costs are current. This is not a complete balance sheet.',
   };
 }

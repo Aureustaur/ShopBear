@@ -8,7 +8,7 @@ import { createDatabase } from '../src/database.js';
 import { migrate } from '../src/migrations.js';
 import { seed } from '../src/seed.js';
 import { createFirstAdmin } from '../src/first-admin.js';
-import { invoiceReceivablesReport, storeCreditReport } from '../src/reports.js';
+import { inventoryValuation, invoiceReceivablesReport, storeCreditReport } from '../src/reports.js';
 
 // A new database on the dedicated test server keeps this file independent of other workers.
 const testUrl = process.env.TEST_DATABASE_URL;
@@ -303,6 +303,109 @@ describe('expenses and financial reports integration', () => {
     const secondLocationId: string = secondLocation.json().id;
     const orgId = (await sql<{ organization_id: string }>`SELECT organization_id FROM locations WHERE id=${location}`.execute(db)).rows[0]?.organization_id;
     if (!orgId) throw new Error('Missing organization');
+
+    // Backdated movements are inserted only in this isolated test database: stock APIs cannot backdate.
+    // Later receipts change the current cost, while later sales and status changes change current unit status.
+    const historicBulk = (await sql<{ id: string }>`INSERT INTO products (organization_id, sku, name, product_type)
+      VALUES (${orgId}, 'HIST-BULK', 'Historical bulk', 'part_bulk') RETURNING id`.execute(database)).rows[0];
+    const historicSerial = (await sql<{ id: string }>`INSERT INTO products (organization_id, sku, name, product_type)
+      VALUES (${orgId}, 'HIST-SERIAL', 'Historical serial', 'part_serialized') RETURNING id`.execute(database)).rows[0];
+    if (!historicBulk || !historicSerial) throw new Error('Missing historical inventory products');
+    await sql`INSERT INTO inventory_costs (organization_id, location_id, product_id, average_cost) VALUES
+      (${orgId}, ${location}, ${historicBulk.id}, 3.005000),
+      (${orgId}, ${secondLocationId}, ${historicBulk.id}, 10.000000)`.execute(database);
+    await sql`INSERT INTO stock_levels (organization_id, location_id, product_id, quantity_on_hand) VALUES
+      (${orgId}, ${location}, ${historicBulk.id}, 15),
+      (${orgId}, ${secondLocationId}, ${historicBulk.id}, 2)`.execute(database);
+    const reservedUnit = (await sql<{ id: string }>`INSERT INTO inventory_units
+      (organization_id, location_id, product_id, serial_number, status, unit_cost, received_at)
+      VALUES (${orgId}, ${location}, ${historicSerial.id}, 'HIST-RESERVED', 'reserved', 7.120000, '2005-01-10 00:00:00') RETURNING id`.execute(database)).rows[0];
+    const soldUnit = (await sql<{ id: string }>`INSERT INTO inventory_units
+      (organization_id, location_id, product_id, serial_number, status, unit_cost, received_at)
+      VALUES (${orgId}, ${location}, ${historicSerial.id}, 'HIST-SOLD', 'sold', 8.240000, '2005-01-10 00:00:00') RETURNING id`.execute(database)).rows[0];
+    if (!reservedUnit || !soldUnit) throw new Error('Missing historical serialized units');
+    await sql`INSERT INTO stock_reservations
+      (organization_id, location_id, product_id, inventory_unit_id, quantity, reference_type, reference_id, status)
+      VALUES (${orgId}, ${location}, ${historicSerial.id}, ${reservedUnit.id}, 1, 'test', 'historical-reservation', 'active')`.execute(database);
+    await sql`INSERT INTO inventory_movements
+      (organization_id, location_id, product_id, inventory_unit_id, movement_type, quantity_delta, unit_cost, source_unit_cost, created_at) VALUES
+      (${orgId}, ${location}, ${historicBulk.id}, NULL, 'receipt', 10, 2.005000, 2.005000, '2005-01-10 00:00:00'),
+      (${orgId}, ${location}, ${historicSerial.id}, ${reservedUnit.id}, 'receipt', 1, 7.120000, 7.120000, '2005-01-10 00:00:00'),
+      (${orgId}, ${location}, ${historicSerial.id}, ${soldUnit.id}, 'receipt', 1, 7.680000, 8.240000, '2005-01-10 00:00:00'),
+      (${orgId}, ${secondLocationId}, ${historicBulk.id}, NULL, 'receipt', 2, 10.000000, 10.000000, '2005-01-10 12:00:00'),
+      (${orgId}, ${location}, ${historicSerial.id}, ${reservedUnit.id}, 'pos_sale', -1, 7.680000, NULL, '2005-01-11 23:59:59'),
+      (${orgId}, ${location}, ${historicSerial.id}, ${soldUnit.id}, 'online_sale', -1, 7.680000, NULL, '2005-01-12 00:00:00'),
+      (${orgId}, ${location}, ${historicBulk.id}, NULL, 'receipt', 10, 3.005000, 4.005000, '2005-01-12 23:59:59'),
+      (${orgId}, ${location}, ${historicBulk.id}, NULL, 'adjustment', -5, 3.005000, NULL, '2005-01-13 00:00:00'),
+      (${orgId}, ${location}, ${historicSerial.id}, ${reservedUnit.id}, 'pos_return', 1, 7.120000, 7.120000, '2005-01-13 00:00:00'),
+      (${orgId}, ${location}, ${historicSerial.id}, ${reservedUnit.id}, 'unit_status', -1, 7.120000, NULL, '2005-01-14 12:00:00'),
+      (${orgId}, ${location}, ${historicSerial.id}, ${reservedUnit.id}, 'unit_status', 1, 7.120000, 7.120000, '2005-01-15 12:00:00')`.execute(database);
+    const historyUrl = (asOf: string, suffix = '', home = location) =>
+      `/api/v1/reports/inventory-valuation${suffix}?location_id=${home}&as_of=${asOf}`;
+    const beforeStock = await managerInject({ method: 'GET', url: historyUrl('2005-01-09') });
+    expect(beforeStock.statusCode).toBe(200);
+    expect(beforeStock.json()).toMatchObject({ as_of: '2005-01-09', rows: [], total_value: '0.00' });
+    const firstStock = await managerInject({ method: 'GET', url: historyUrl('2005-01-10') });
+    expect(firstStock.statusCode).toBe(200);
+    expect(firstStock.json()).toMatchObject({ location_id: location, as_of: '2005-01-10', total_value: '35.41' });
+    expect(firstStock.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sku: 'HIST-BULK', bulk_quantity: '10.000', average_cost: '2.005000', value: '20.05' }),
+      expect.objectContaining({ sku: 'HIST-SERIAL', serialized_units: 2, value: '15.36' }),
+    ]));
+    const firstSale = await managerInject({ method: 'GET', url: historyUrl('2005-01-11') });
+    expect(firstSale.statusCode).toBe(200);
+    expect(firstSale.json()).toMatchObject({ total_value: '28.29' });
+    expect(firstSale.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sku: 'HIST-SERIAL', serialized_units: 1, value: '8.24' }),
+    ]));
+    const afterReceipt = await managerInject({ method: 'GET', url: historyUrl('2005-01-12') });
+    expect(afterReceipt.statusCode).toBe(200);
+    expect(afterReceipt.json()).toMatchObject({ total_value: '60.10' });
+    expect(afterReceipt.json().rows).toEqual([
+      expect.objectContaining({ sku: 'HIST-BULK', bulk_quantity: '20.000', average_cost: '3.005000', value: '60.10' }),
+    ]);
+    const afterReturn = await managerInject({ method: 'GET', url: historyUrl('2005-01-13') });
+    expect(afterReturn.statusCode).toBe(200);
+    expect(afterReturn.json()).toMatchObject({ total_value: '52.20' });
+    expect(afterReturn.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sku: 'HIST-BULK', bulk_quantity: '15.000', average_cost: '3.005000', value: '45.08' }),
+      expect.objectContaining({ sku: 'HIST-SERIAL', serialized_units: 1, value: '7.12' }),
+    ]));
+    const afterStatusOut = await managerInject({ method: 'GET', url: historyUrl('2005-01-14') });
+    expect(afterStatusOut.statusCode).toBe(200);
+    expect(afterStatusOut.json()).toMatchObject({ total_value: '45.08' });
+    expect(afterStatusOut.json().rows).toHaveLength(1);
+    const afterStatusIn = await managerInject({ method: 'GET', url: historyUrl('2005-01-15') });
+    expect(afterStatusIn.statusCode).toBe(200);
+    expect(afterStatusIn.json()).toMatchObject({ total_value: '52.20' });
+    expect(afterStatusIn.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sku: 'HIST-SERIAL', serialized_units: 1, value: '7.12' }),
+    ]));
+    const otherValuation = await inject({ method: 'GET', url: historyUrl('2005-01-10', '', secondLocationId) });
+    expect(otherValuation.statusCode).toBe(200);
+    expect(otherValuation.json()).toMatchObject({ total_value: '20.00' });
+    expect(otherValuation.json().rows).toHaveLength(1);
+    // This installation permits one organization; use a mismatched principal to check isolation.
+    const valuationAdmin = (await sql<{ id: string }>`SELECT id FROM users WHERE email='report-admin@example.test'`.execute(database)).rows[0];
+    if (!valuationAdmin) throw new Error('Missing report admin');
+    await expect(inventoryValuation(database, { kind: 'session', id: valuationAdmin.id, userId: valuationAdmin.id,
+      orgId: '00000000-0000-4000-8000-000000000001', locationId: location, authMethod: 'password', scopes: [] },
+    { location_id: location, as_of: '2005-01-10' })).rejects.toMatchObject({ status: 404 });
+    for (const suffix of ['', '.pdf']) {
+      expect((await managerInject({ method: 'GET', url: historyUrl('2005-01-10', suffix, secondLocationId) })).statusCode).toBe(403);
+      expect((await counterInject({ method: 'GET', url: historyUrl('2005-01-10', suffix) })).statusCode).toBe(403);
+      expect((await techInject({ method: 'GET', url: historyUrl('2005-01-10', suffix) })).statusCode).toBe(403);
+      expect((await server.inject({ method: 'GET', url: historyUrl('2005-01-10', suffix) })).statusCode).toBe(401);
+      expect((await managerInject({ method: 'GET', url: historyUrl('2005-02-30', suffix) })).statusCode).toBe(400);
+    }
+    const historicPdf = await managerInject({ method: 'GET', url: historyUrl('2005-01-10', '.pdf') });
+    expect(historicPdf.statusCode).toBe(200);
+    expect(historicPdf.headers['content-type']).toContain('application/pdf');
+    expect(historicPdf.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect(historicPdf.rawPayload.toString('latin1')).toContain('Harbor Repair');
+    expect(historicPdf.rawPayload.toString('latin1')).toContain('HIST-BULK');
+    expect(historicPdf.rawPayload.toString('latin1')).toContain('35.41');
+
     const addInvoice = async (home: string, number: number, subtotal: string, tax: string, cost: string) => {
       const row = (await sql<{ id: string }>`INSERT INTO invoices
         (organization_id, location_id, number, customer_name, customer_tax_exempt, location_name, subtotal, tax_total, total, created_at)

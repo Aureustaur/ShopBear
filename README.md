@@ -295,6 +295,12 @@ The reports page shows the opening and closing unapplied deposit balances and th
 
 Amounts are gross. Voiding an invoice does not reverse its deposit applications; a later unapplication restores the balance. Timestamps use the database transaction-start time and dates use the database session time zone. POS store credit is excluded. This is not a complete liability ledger.
 
+## Inventory Valuation Report
+
+The inventory valuation report uses stock movements through the selected date, inclusive. Bulk stock uses the average cost from the latest included movement by sequence. Serialized stock is counted from unit movements and valued at each unit's stored cost. Reserved stock is included.
+
+Dates use the database session time zone, and movement timestamps use database transaction-start time. Movement sequence can differ from timestamp order, so a recorded cost can include movements outside the selected date. Sequence is not commit order. Product metadata and stored unit costs are current, not historical snapshots. This report is not a complete balance sheet.
+
 ## Invoice Receivables Report
 
 The invoice receivables report shows nonzero invoice balances for the selected location as of a chosen date. Each balance is the invoice total including tax, minus payments and deposit applications, plus unapplications through that date. Invoices voided by that date are excluded. Negative balances keep their sign. The report is available as JSON, CSV, and a white-label PDF.

@@ -29,6 +29,10 @@ type StoreCredit = {
   opening_balance: string; issued: string; redeemed: string; closing_balance: string;
   issued_count: number; redeemed_count: number; notes: string[];
 };
+type CustomerDeposits = {
+  opening_balance: string; received: string; applied: string; unapplied: string; refunded: string; closing_balance: string;
+  received_count: number; applied_count: number; unapplied_count: number; refunded_count: number; notes: string[];
+};
 type FilingForms = {
   location_name: string; from: string; to: string; form_count: number;
   forms: TaxRow[]; total_tax_collected: string; note: string;
@@ -121,6 +125,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [cashFlow, setCashFlow] = useState<CashFlow | null>(null);
   const [ecommerce, setEcommerce] = useState<EcommerceRevenue | null>(null);
   const [storeCredit, setStoreCredit] = useState<StoreCredit | null>(null);
+  const [customerDeposits, setCustomerDeposits] = useState<CustomerDeposits | null>(null);
   const [filings, setFilings] = useState<FilingForms | null>(null);
   const [valuation, setValuation] = useState<Valuation | null>(null);
   const [asOf, setAsOf] = useState(today());
@@ -240,7 +245,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   async function loadReports() {
     if (!locationId) return;
     await run(async () => {
-      const [p, a, t, f, c, e, s] = await Promise.all([
+      const [p, a, t, f, c, e, s, d] = await Promise.all([
         request<Pnl>(`/api/v1/reports/pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<Pnl>(`/api/v1/reports/accrual-pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<TaxReport>(`/api/v1/reports/tax-liability?location_id=${locationId}&from=${from}&to=${to}`),
@@ -248,8 +253,9 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
         request<CashFlow>(`/api/v1/reports/cash-flow?location_id=${locationId}&from=${from}&to=${to}`),
         request<EcommerceRevenue>(`/api/v1/reports/ecommerce-revenue?location_id=${locationId}&from=${from}&to=${to}`),
         request<StoreCredit>(`/api/v1/reports/store-credit?location_id=${locationId}&from=${from}&to=${to}`),
+        request<CustomerDeposits>(`/api/v1/reports/customer-deposits?location_id=${locationId}&from=${from}&to=${to}`),
       ]);
-      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e); setStoreCredit(s);
+      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e); setStoreCredit(s); setCustomerDeposits(d);
       setValuation(await request<Valuation>(`/api/v1/reports/inventory-valuation?location_id=${locationId}&as_of=${asOf}`));
     });
   }
@@ -352,6 +358,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {locationId && <a href={`/api/v1/reports/accrual-pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
           {locationId && <a href={`/api/v1/reports/store-credit.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download store credit CSV</a>}
+          {locationId && <a href={`/api/v1/reports/customer-deposits.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download customer deposits CSV</a>}
           {locationId && <a href={`/api/v1/reports/ecommerce-revenue.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-filings/print?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`} target="_blank" rel="noopener noreferrer">Open tax filing forms</a>}
@@ -359,6 +366,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {locationId && <a href={`/api/v1/reports/accrual-pnl.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L PDF</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow PDF</a>}
           {locationId && <a href={`/api/v1/reports/store-credit.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download store credit PDF</a>}
+          {locationId && <a href={`/api/v1/reports/customer-deposits.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download customer deposits PDF</a>}
           {locationId && <a href={`/api/v1/reports/ecommerce-revenue.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce PDF</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax PDF</a>}
           {locationId && <a href={`/api/v1/reports/inventory-valuation.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download valuation PDF</a>}
@@ -420,6 +428,22 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <dt>Closing balance</dt><dd>{storeCredit.closing_balance}</dd>
           </dl>
           <p>{storeCredit.notes.join(' ')}</p>
+        </section>}
+        {customerDeposits && <section aria-label="Customer deposit activity">
+          <h3>Customer deposit activity</h3>
+          <dl>
+            <dt>Opening deposit balance</dt><dd>{customerDeposits.opening_balance}</dd>
+            <dt>Deposits received</dt><dd>{customerDeposits.received}</dd>
+            <dt>Deposit receipt transactions</dt><dd>{customerDeposits.received_count}</dd>
+            <dt>Deposits applied</dt><dd>{customerDeposits.applied}</dd>
+            <dt>Deposit application transactions</dt><dd>{customerDeposits.applied_count}</dd>
+            <dt>Deposits unapplied</dt><dd>{customerDeposits.unapplied}</dd>
+            <dt>Deposit unapplication transactions</dt><dd>{customerDeposits.unapplied_count}</dd>
+            <dt>Deposits refunded</dt><dd>{customerDeposits.refunded}</dd>
+            <dt>Deposit refund transactions</dt><dd>{customerDeposits.refunded_count}</dd>
+            <dt>Closing deposit balance</dt><dd>{customerDeposits.closing_balance}</dd>
+          </dl>
+          <p>{customerDeposits.notes.join(' ')}</p>
         </section>}
         {ecommerce && <section aria-label="E-commerce revenue">
           <h3>E-commerce revenue</h3>

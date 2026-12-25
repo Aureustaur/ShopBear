@@ -4,6 +4,7 @@ import { principal } from './auth-routes.js';
 import { PlatformError } from './platform.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
+  customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
   inventoryValuation, inventoryValuationPdf, pnlCsv, pnlPdf, pnlReport, periodQuery,
   storeCreditCsv, storeCreditPdf, storeCreditQuery, storeCreditReport,
   taxFilingForms, taxFilingPacket, taxFilingsPdf, taxLiabilityCsv, taxLiabilityPdf, taxLiabilityReport, valuationQuery,
@@ -56,6 +57,14 @@ const storeCreditResponse = obj({
   opening_balance: numericString, issued: numericString, redeemed: numericString, closing_balance: numericString,
   issued_count: { type: 'integer' }, redeemed_count: { type: 'integer' }, notes: arrayOf(str),
 }, ['location_id', 'from', 'to', 'opening_balance', 'issued', 'redeemed', 'closing_balance', 'issued_count', 'redeemed_count', 'notes']);
+const customerDepositsResponse = obj({
+  location_id: id, from: { type: ['string', 'null'] }, to: { type: ['string', 'null'] },
+  opening_balance: numericString, received: numericString, applied: numericString, unapplied: numericString,
+  refunded: numericString, closing_balance: numericString,
+  received_count: { type: 'integer' }, applied_count: { type: 'integer' }, unapplied_count: { type: 'integer' },
+  refunded_count: { type: 'integer' }, notes: arrayOf(str),
+}, ['location_id', 'from', 'to', 'opening_balance', 'received', 'applied', 'unapplied', 'refunded',
+  'closing_balance', 'received_count', 'applied_count', 'unapplied_count', 'refunded_count', 'notes']);
 const ecommerceRow = obj({
   source: str, currency_code: str, order_count: { type: 'integer' }, gross_revenue: numericString,
   returned_count: { type: 'integer' }, returned_revenue: numericString, net_revenue: numericString,
@@ -120,6 +129,14 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     const csv = await storeCreditCsv(db, actorOf(request), storeCreditQuery.parse(request.query));
     return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="store-credit.csv"').send(csv);
   });
+  app.get('/api/v1/reports/customer-deposits', { schema: { summary: 'Customer deposit activity for a location and date range', querystring: periodQuerySchema, response: result(customerDepositsResponse) } }, async request =>
+    customerDepositsReport(db, actorOf(request), customerDepositsQuery.parse(request.query)));
+  app.get('/api/v1/reports/customer-deposits.csv', {
+    schema: { summary: 'Download customer deposit activity as CSV', querystring: periodQuerySchema, response: { 200: { type: 'string', description: 'Customer deposit CSV export with columns section, key, value, count' }, ...errors } },
+  }, async (request, reply) => {
+    const csv = await customerDepositsCsv(db, actorOf(request), customerDepositsQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="customer-deposits.csv"').send(csv);
+  });
   app.get('/api/v1/reports/ecommerce-revenue', { schema: { summary: 'Online order revenue by source and currency for a location and date range', querystring: periodQuerySchema, response: result(ecommerceResponse) } }, async request =>
     ecommerceRevenueReport(db, actorOf(request), periodQuery.parse(request.query)));
   app.get('/api/v1/reports/ecommerce-revenue.csv', {
@@ -178,6 +195,12 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     schema: { summary: 'Download store credit activity as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
   }, async (request, reply) => {
     const { pdf, filename } = await storeCreditPdf(db, actorOf(request), storeCreditQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
+  app.get('/api/v1/reports/customer-deposits.pdf', {
+    schema: { summary: 'Download customer deposit activity as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await customerDepositsPdf(db, actorOf(request), customerDepositsQuery.parse(request.query));
     return sendPdf(reply, pdf, filename);
   });
   app.get('/api/v1/reports/ecommerce-revenue.pdf', {

@@ -616,7 +616,8 @@ describe('migration and health integration', () => {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       for (const path of ['/api/v1/reports/accrual-pnl', '/api/v1/reports/accrual-pnl.csv', '/api/v1/reports/accrual-pnl.pdf',
-        '/api/v1/reports/store-credit', '/api/v1/reports/store-credit.csv', '/api/v1/reports/store-credit.pdf']) {
+        '/api/v1/reports/store-credit', '/api/v1/reports/store-credit.csv', '/api/v1/reports/store-credit.pdf',
+        '/api/v1/reports/customer-deposits', '/api/v1/reports/customer-deposits.csv', '/api/v1/reports/customer-deposits.pdf']) {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       for (const path of ['/api/v1/timeclock/payroll-runs']) {

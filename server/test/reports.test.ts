@@ -450,6 +450,93 @@ describe('expenses and financial reports integration', () => {
     expect(creditPdf.rawPayload.toString('latin1')).toContain('110.00');
     expect(creditPdf.rawPayload.toString('latin1')).toContain('55.00');
 
+    // Customer deposit activity comes from immutable ledger rows, not current balances.
+    // Backdated rows are inserted only in this isolated database because the API cannot backdate them.
+    const depositInvoice = await addInvoice(location, 9010, '100.00', '10.00', '40.00');
+    const openingDeposit = (await sql<{ id: string }>`INSERT INTO invoice_deposits
+      (organization_id, location_id, customer_id, amount, method, created_at)
+      VALUES (${orgId}, ${location}, ${customer.json().id}, 100.00, 'cash', timestamp '2004-01-09 12:00:00') RETURNING id`.execute(db)).rows[0];
+    const walkInDeposit = (await sql<{ id: string }>`INSERT INTO invoice_deposits
+      (organization_id, location_id, customer_id, amount, method, created_at)
+      VALUES (${orgId}, ${location}, NULL, 50.00, 'card', timestamp '2004-01-10 00:00:00') RETURNING id`.execute(db)).rows[0];
+    if (!openingDeposit || !walkInDeposit) throw new Error('Missing deposit fixtures');
+    const openingApplication = (await sql<{ id: string }>`INSERT INTO invoice_deposit_applications
+      (organization_id, location_id, deposit_id, invoice_id, amount, created_at)
+      VALUES (${orgId}, ${location}, ${openingDeposit.id}, ${depositInvoice}, 30.00, timestamp '2004-01-09 13:00:00') RETURNING id`.execute(db)).rows[0];
+    if (!openingApplication) throw new Error('Missing deposit application');
+    await sql`INSERT INTO invoice_deposit_applications (organization_id, location_id, deposit_id, invoice_id, amount, created_at) VALUES
+      (${orgId}, ${location}, ${openingDeposit.id}, ${depositInvoice}, 20.00, timestamp '2004-01-10 00:00:00'),
+      (${orgId}, ${location}, ${walkInDeposit.id}, ${depositInvoice}, 10.00, timestamp '2004-01-20 23:59:59')`.execute(db);
+    await sql`INSERT INTO invoice_voids (organization_id, location_id, invoice_id, reason, created_at)
+      VALUES (${orgId}, ${location}, ${depositInvoice}, 'Voided fixture', timestamp '2004-01-11 12:00:00')`.execute(db);
+    await sql`INSERT INTO invoice_deposit_unapplications
+      (organization_id, location_id, application_id, deposit_id, invoice_id, amount, reason, created_at)
+      VALUES (${orgId}, ${location}, ${openingApplication.id}, ${openingDeposit.id}, ${depositInvoice}, 15.00, 'Partial unapplication', timestamp '2004-01-20 12:00:00')`.execute(db);
+    await sql`INSERT INTO invoice_deposit_refunds (organization_id, location_id, deposit_id, amount, method, created_at) VALUES
+      (${orgId}, ${location}, ${openingDeposit.id}, 5.00, 'cash', timestamp '2004-01-20 12:00:00'),
+      (${orgId}, ${location}, ${walkInDeposit.id}, 3.00, 'card', timestamp '2004-01-20 23:59:59')`.execute(db);
+    await sql`INSERT INTO invoice_deposits (organization_id, location_id, amount, method, created_at) VALUES
+      (${orgId}, ${location}, 500.00, 'cash', timestamp '2004-01-21 00:00:00'),
+      (${orgId}, ${secondLocationId}, 220.00, 'cash', timestamp '2004-01-10 12:00:00')`.execute(db);
+
+    const depositUrl = (from: string, to: string, suffix = '', home = location) =>
+      `/api/v1/reports/customer-deposits${suffix}?location_id=${home}&from=${from}&to=${to}`;
+    const depositPeriod = await managerInject({ method: 'GET', url: depositUrl('2004-01-10', '2004-01-20') });
+    expect(depositPeriod.statusCode).toBe(200);
+    expect(depositPeriod.json()).toMatchObject({ location_id: location, from: '2004-01-10', to: '2004-01-20',
+      opening_balance: '70.00', received: '50.00', applied: '30.00', unapplied: '15.00', refunded: '8.00', closing_balance: '97.00',
+      received_count: 1, applied_count: 2, unapplied_count: 1, refunded_count: 2 });
+    expect(depositPeriod.json().notes).toEqual(expect.arrayContaining([expect.any(String)]));
+    // A void alone does not return applied money. A later partial unapplication does.
+    const depositVoidDay = await managerInject({ method: 'GET', url: depositUrl('2004-01-11', '2004-01-11') });
+    expect(depositVoidDay.statusCode).toBe(200);
+    expect(depositVoidDay.json()).toMatchObject({ opening_balance: '100.00', received: '0.00', applied: '0.00',
+      unapplied: '0.00', refunded: '0.00', closing_balance: '100.00',
+      received_count: 0, applied_count: 0, unapplied_count: 0, refunded_count: 0 });
+    const depositLastDay = await managerInject({ method: 'GET', url: depositUrl('2004-01-20', '2004-01-20') });
+    expect(depositLastDay.statusCode).toBe(200);
+    expect(depositLastDay.json()).toMatchObject({ opening_balance: '100.00', received: '0.00', applied: '10.00',
+      unapplied: '15.00', refunded: '8.00', closing_balance: '97.00',
+      received_count: 0, applied_count: 1, unapplied_count: 1, refunded_count: 2 });
+    const depositsBefore = await managerInject({ method: 'GET', url: depositUrl('2004-01-01', '2004-01-08') });
+    expect(depositsBefore.statusCode).toBe(200);
+    expect(depositsBefore.json()).toMatchObject({ opening_balance: '0.00', received: '0.00', applied: '0.00',
+      unapplied: '0.00', refunded: '0.00', closing_balance: '0.00',
+      received_count: 0, applied_count: 0, unapplied_count: 0, refunded_count: 0 });
+    const depositsUnbounded = await managerInject({ method: 'GET', url: `/api/v1/reports/customer-deposits?location_id=${location}&to=2004-01-20` });
+    expect(depositsUnbounded.statusCode).toBe(200);
+    expect(depositsUnbounded.json()).toMatchObject({ from: null, opening_balance: '0.00', received: '150.00', applied: '60.00',
+      unapplied: '15.00', refunded: '8.00', closing_balance: '97.00',
+      received_count: 2, applied_count: 3, unapplied_count: 1, refunded_count: 2 });
+    const otherDeposits = await inject({ method: 'GET', url: depositUrl('2004-01-10', '2004-01-20', '', secondLocationId) });
+    expect(otherDeposits.statusCode).toBe(200);
+    expect(otherDeposits.json()).toMatchObject({ opening_balance: '0.00', received: '220.00', applied: '0.00',
+      unapplied: '0.00', refunded: '0.00', closing_balance: '220.00', received_count: 1 });
+    for (const suffix of ['', '.csv', '.pdf']) {
+      expect((await managerInject({ method: 'GET', url: depositUrl('2004-01-20', '2004-01-10', suffix) })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'GET', url: depositUrl('2004-02-30', '2004-03-01', suffix) })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'GET', url: depositUrl('2004-01-10', '2004-01-20', suffix, secondLocationId) })).statusCode).toBe(403);
+      expect((await counterInject({ method: 'GET', url: depositUrl('2004-01-10', '2004-01-20', suffix) })).statusCode).toBe(403);
+      expect((await techInject({ method: 'GET', url: depositUrl('2004-01-10', '2004-01-20', suffix) })).statusCode).toBe(403);
+      expect((await server.inject({ method: 'GET', url: depositUrl('2004-01-10', '2004-01-20', suffix) })).statusCode).toBe(401);
+    }
+    const depositCsv = await managerInject({ method: 'GET', url: depositUrl('2004-01-10', '2004-01-20', '.csv') });
+    expect(depositCsv.statusCode).toBe(200);
+    expect(depositCsv.headers['content-type']).toContain('text/csv');
+    expect(depositCsv.body).toContain('70.00');
+    expect(depositCsv.body).toContain('50.00');
+    expect(depositCsv.body).toContain('30.00');
+    expect(depositCsv.body).toContain('15.00');
+    expect(depositCsv.body).toContain('8.00');
+    expect(depositCsv.body).toContain('97.00');
+    const depositPdf = await managerInject({ method: 'GET', url: depositUrl('2004-01-10', '2004-01-20', '.pdf') });
+    expect(depositPdf.statusCode).toBe(200);
+    expect(depositPdf.headers['content-type']).toContain('application/pdf');
+    expect(depositPdf.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect(depositPdf.rawPayload.toString('latin1')).toContain('Harbor Repair');
+    expect(depositPdf.rawPayload.toString('latin1')).toContain('70.00');
+    expect(depositPdf.rawPayload.toString('latin1')).toContain('97.00');
+
     // Audit rows exist for expense writes.
     const audit = (await sql<{ action: string }>`SELECT action FROM audit_logs WHERE action IN ('expense.create','expense.void')`.execute(db)).rows.map(row => row.action);
     expect(audit).toEqual(expect.arrayContaining(['expense.create', 'expense.void']));

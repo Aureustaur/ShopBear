@@ -15,6 +15,7 @@ const isoDate = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date as YY
 
 export const periodQuery = z.object({ location_id: uuid, from: isoDate.optional(), to: isoDate.optional() }).strict();
 export const storeCreditQuery = periodQuery.refine(q => !q.from || !q.to || q.from <= q.to, 'from must not be after to');
+export const customerDepositsQuery = storeCreditQuery;
 export const valuationQuery = z.object({ location_id: uuid, as_of: isoDate.optional() }).strict();
 export const filingQuery = z.object({ location_id: uuid, from: isoDate, to: isoDate }).strict()
   .refine(q => q.from <= q.to, 'from must not be after to');
@@ -395,6 +396,58 @@ export async function storeCreditReport(db: Kysely<unknown>, p: Principal | null
   };
 }
 
+// Deposit balances use recorded movements, including applications to voided invoices.
+export async function customerDepositsReport(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<Row> {
+  if (q.from && q.to && q.from > q.to) throw new PlatformError('from must not be after to', 400);
+  const actor = await access(db, p, q.location_id);
+  const from = q.from ?? DEFAULT_FROM;
+  const to = q.to ?? DEFAULT_TO;
+  const org = actor.orgId;
+  const loc = q.location_id;
+  const totals = (await sql<Row>`WITH movements AS (
+      SELECT 'received' AS kind, amount, created_at FROM invoice_deposits
+        WHERE organization_id=${org} AND location_id=${loc} AND created_at::date <= ${to}::date
+      UNION ALL
+      SELECT 'applied', amount, created_at FROM invoice_deposit_applications
+        WHERE organization_id=${org} AND location_id=${loc} AND created_at::date <= ${to}::date
+      UNION ALL
+      SELECT 'unapplied', amount, created_at FROM invoice_deposit_unapplications
+        WHERE organization_id=${org} AND location_id=${loc} AND created_at::date <= ${to}::date
+      UNION ALL
+      SELECT 'refunded', amount, created_at FROM invoice_deposit_refunds
+        WHERE organization_id=${org} AND location_id=${loc} AND created_at::date <= ${to}::date
+    ), totals AS (
+      SELECT COALESCE(sum(CASE WHEN kind IN ('received', 'unapplied') THEN amount ELSE -amount END)
+          FILTER (WHERE ${q.from !== undefined} AND created_at::date < ${from}::date), 0) AS opening_balance,
+        COALESCE(sum(amount) FILTER (WHERE kind='received' AND created_at::date BETWEEN ${from}::date AND ${to}::date), 0) AS received,
+        COALESCE(sum(amount) FILTER (WHERE kind='applied' AND created_at::date BETWEEN ${from}::date AND ${to}::date), 0) AS applied,
+        COALESCE(sum(amount) FILTER (WHERE kind='unapplied' AND created_at::date BETWEEN ${from}::date AND ${to}::date), 0) AS unapplied,
+        COALESCE(sum(amount) FILTER (WHERE kind='refunded' AND created_at::date BETWEEN ${from}::date AND ${to}::date), 0) AS refunded,
+        count(*) FILTER (WHERE kind='received' AND created_at::date BETWEEN ${from}::date AND ${to}::date)::int AS received_count,
+        count(*) FILTER (WHERE kind='applied' AND created_at::date BETWEEN ${from}::date AND ${to}::date)::int AS applied_count,
+        count(*) FILTER (WHERE kind='unapplied' AND created_at::date BETWEEN ${from}::date AND ${to}::date)::int AS unapplied_count,
+        count(*) FILTER (WHERE kind='refunded' AND created_at::date BETWEEN ${from}::date AND ${to}::date)::int AS refunded_count
+      FROM movements
+    ) SELECT opening_balance::numeric(30,2)::text AS opening_balance,
+      received::numeric(30,2)::text AS received, applied::numeric(30,2)::text AS applied,
+      unapplied::numeric(30,2)::text AS unapplied, refunded::numeric(30,2)::text AS refunded,
+      (opening_balance + received - applied + unapplied - refunded)::numeric(30,2)::text AS closing_balance,
+      received_count, applied_count, unapplied_count, refunded_count FROM totals`.execute(db)).rows[0];
+  if (!totals) throw new Error('Customer deposit totals not returned');
+  return {
+    location_id: loc, from: q.from ?? null, to: q.to ?? null,
+    opening_balance: totals.opening_balance, received: totals.received, applied: totals.applied,
+    unapplied: totals.unapplied, refunded: totals.refunded, closing_balance: totals.closing_balance,
+    received_count: totals.received_count, applied_count: totals.applied_count,
+    unapplied_count: totals.unapplied_count, refunded_count: totals.refunded_count,
+    notes: [
+      'Transaction timestamps use the database transaction-start time; dates use the database session time zone. Without a start date the opening balance is zero.',
+      'Amounts are gross. Invoice voids do not reverse deposit applications; a later unapplication restores the balance.',
+      'This report excludes POS store credit and is not a complete liability ledger.',
+    ],
+  };
+}
+
 // CSV export helper: quotes commas, quotes, and newlines, and blocks spreadsheet formulas in text cells.
 export function csvCell(value: unknown): string {
   let text = value === null || value === undefined ? '' : String(value);
@@ -414,6 +467,23 @@ export async function storeCreditCsv(db: Kysely<unknown>, p: Principal | null, q
   add('summary', 'opening_balance', report.opening_balance);
   add('summary', 'issued', report.issued, report.issued_count);
   add('summary', 'redeemed', report.redeemed, report.redeemed_count);
+  add('summary', 'closing_balance', report.closing_balance);
+  const notes = Array.isArray(report.notes) ? report.notes : [];
+  for (const note of notes) add('note', '', note);
+  return `${lines.join('\n')}\n`;
+}
+
+export async function customerDepositsCsv(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<string> {
+  const report = await customerDepositsReport(db, p, q);
+  const lines = ['section,key,value,count'];
+  const add = (section: string, key: unknown, value: unknown, count: unknown = '') => {
+    lines.push([section, key, value, count].map(csvCell).join(','));
+  };
+  add('report', 'location_id', report.location_id);
+  add('report', 'from', report.from ?? '');
+  add('report', 'to', report.to ?? '');
+  add('summary', 'opening_balance', report.opening_balance);
+  for (const key of ['received', 'applied', 'unapplied', 'refunded']) add('summary', key, report[key], report[`${key}_count`]);
   add('summary', 'closing_balance', report.closing_balance);
   const notes = Array.isArray(report.notes) ? report.notes : [];
   for (const note of notes) add('note', '', note);
@@ -766,6 +836,29 @@ export async function storeCreditPdf(db: Kysely<unknown>, p: Principal | null, q
   return {
     pdf: reportPdf({ title: 'Store Credit Activity', subtitle: `Period ${rangeLabel(q.from, q.to, 'All dates')}`, sections }, branding, location),
     filename: `store-credit-${q.from ?? 'all'}-${q.to ?? 'all'}.pdf`,
+  };
+}
+
+export async function customerDepositsPdf(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await customerDepositsReport(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const notes = Array.isArray(report.notes) ? report.notes.map(note => ({ kind: 'note' as const, text: String(note) })) : [];
+  const sections: PdfSection[] = [
+    { kind: 'heading', text: 'Customer deposit activity' },
+    { kind: 'summary', rows: [
+      { label: 'Opening balance', value: oneLineValue(report.opening_balance) },
+      { label: `Received (${oneLineValue(report.received_count)} transactions)`, value: oneLineValue(report.received) },
+      { label: `Applied (${oneLineValue(report.applied_count)} transactions)`, value: oneLineValue(report.applied) },
+      { label: `Unapplied (${oneLineValue(report.unapplied_count)} transactions)`, value: oneLineValue(report.unapplied) },
+      { label: `Refunded (${oneLineValue(report.refunded_count)} transactions)`, value: oneLineValue(report.refunded) },
+      { label: 'Closing balance', value: oneLineValue(report.closing_balance), strong: true },
+    ] },
+    ...notes,
+  ];
+  return {
+    pdf: reportPdf({ title: 'Customer Deposit Activity', subtitle: `Period ${rangeLabel(q.from, q.to, 'All dates')}`, sections }, branding, location),
+    filename: `customer-deposits-${q.from ?? 'all'}-${q.to ?? 'all'}.pdf`,
   };
 }
 

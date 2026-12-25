@@ -5,6 +5,7 @@ import { PlatformError } from './platform.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   inventoryValuation, inventoryValuationPdf, pnlCsv, pnlPdf, pnlReport, periodQuery,
+  storeCreditCsv, storeCreditPdf, storeCreditQuery, storeCreditReport,
   taxFilingForms, taxFilingPacket, taxFilingsPdf, taxLiabilityCsv, taxLiabilityPdf, taxLiabilityReport, valuationQuery,
 } from './reports.js';
 
@@ -50,6 +51,11 @@ const cashFlowResponse = obj({
   inflow_total: numericString, outflow_total: numericString, net_cash_flow: numericString,
   notes: arrayOf(str),
 }, ['location_id', 'from', 'to', 'inflows', 'outflows', 'inflow_total', 'outflow_total', 'net_cash_flow', 'notes'], true);
+const storeCreditResponse = obj({
+  location_id: id, from: { type: ['string', 'null'] }, to: { type: ['string', 'null'] },
+  opening_balance: numericString, issued: numericString, redeemed: numericString, closing_balance: numericString,
+  issued_count: { type: 'integer' }, redeemed_count: { type: 'integer' }, notes: arrayOf(str),
+}, ['location_id', 'from', 'to', 'opening_balance', 'issued', 'redeemed', 'closing_balance', 'issued_count', 'redeemed_count', 'notes']);
 const ecommerceRow = obj({
   source: str, currency_code: str, order_count: { type: 'integer' }, gross_revenue: numericString,
   returned_count: { type: 'integer' }, returned_revenue: numericString, net_revenue: numericString,
@@ -106,6 +112,14 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     const csv = await cashFlowCsv(db, actorOf(request), periodQuery.parse(request.query));
     return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="cash-flow.csv"').send(csv);
   });
+  app.get('/api/v1/reports/store-credit', { schema: { summary: 'Store credit activity for a location and date range', querystring: periodQuerySchema, response: result(storeCreditResponse) } }, async request =>
+    storeCreditReport(db, actorOf(request), storeCreditQuery.parse(request.query)));
+  app.get('/api/v1/reports/store-credit.csv', {
+    schema: { summary: 'Download store credit activity as CSV', querystring: periodQuerySchema, response: { 200: { type: 'string', description: 'Store credit CSV export with columns section, key, value, count' }, ...errors } },
+  }, async (request, reply) => {
+    const csv = await storeCreditCsv(db, actorOf(request), storeCreditQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="store-credit.csv"').send(csv);
+  });
   app.get('/api/v1/reports/ecommerce-revenue', { schema: { summary: 'Online order revenue by source and currency for a location and date range', querystring: periodQuerySchema, response: result(ecommerceResponse) } }, async request =>
     ecommerceRevenueReport(db, actorOf(request), periodQuery.parse(request.query)));
   app.get('/api/v1/reports/ecommerce-revenue.csv', {
@@ -158,6 +172,12 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     schema: { summary: 'Download the cash flow report as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
   }, async (request, reply) => {
     const { pdf, filename } = await cashFlowPdf(db, actorOf(request), periodQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
+  app.get('/api/v1/reports/store-credit.pdf', {
+    schema: { summary: 'Download store credit activity as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await storeCreditPdf(db, actorOf(request), storeCreditQuery.parse(request.query));
     return sendPdf(reply, pdf, filename);
   });
   app.get('/api/v1/reports/ecommerce-revenue.pdf', {

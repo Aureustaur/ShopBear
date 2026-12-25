@@ -14,6 +14,7 @@ const isoDate = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date as YY
   }, 'Use a valid date');
 
 export const periodQuery = z.object({ location_id: uuid, from: isoDate.optional(), to: isoDate.optional() }).strict();
+export const storeCreditQuery = periodQuery.refine(q => !q.from || !q.to || q.from <= q.to, 'from must not be after to');
 export const valuationQuery = z.object({ location_id: uuid, as_of: isoDate.optional() }).strict();
 export const filingQuery = z.object({ location_id: uuid, from: isoDate, to: isoDate }).strict()
   .refine(q => q.from <= q.to, 'from must not be after to');
@@ -362,11 +363,61 @@ export async function cashFlowReport(db: Kysely<unknown>, p: Principal | null, q
   };
 }
 
+// Store credit balances come from the immutable POS credit ledger, not the current credit balance.
+export async function storeCreditReport(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<Row> {
+  if (q.from && q.to && q.from > q.to) throw new PlatformError('from must not be after to', 400);
+  const actor = await access(db, p, q.location_id);
+  const from = q.from ?? DEFAULT_FROM;
+  const to = q.to ?? DEFAULT_TO;
+  const totals = (await sql<Row>`WITH totals AS (
+      SELECT
+        COALESCE(sum(CASE WHEN kind='issue' THEN amount ELSE -amount END)
+          FILTER (WHERE ${q.from !== undefined} AND created_at::date < ${from}::date), 0) AS opening_balance,
+        COALESCE(sum(amount) FILTER (WHERE kind='issue' AND created_at::date BETWEEN ${from}::date AND ${to}::date), 0) AS issued,
+        COALESCE(sum(amount) FILTER (WHERE kind='redeem' AND created_at::date BETWEEN ${from}::date AND ${to}::date), 0) AS redeemed,
+        count(*) FILTER (WHERE kind='issue' AND created_at::date BETWEEN ${from}::date AND ${to}::date)::int AS issued_count,
+        count(*) FILTER (WHERE kind='redeem' AND created_at::date BETWEEN ${from}::date AND ${to}::date)::int AS redeemed_count
+      FROM store_credit_transactions
+      WHERE organization_id=${actor.orgId} AND location_id=${q.location_id} AND created_at::date <= ${to}::date
+    ) SELECT opening_balance::numeric(30,2)::text AS opening_balance,
+      issued::numeric(30,2)::text AS issued, redeemed::numeric(30,2)::text AS redeemed,
+      (opening_balance + issued - redeemed)::numeric(30,2)::text AS closing_balance, issued_count, redeemed_count
+    FROM totals`.execute(db)).rows[0];
+  if (!totals) throw new Error('Store credit totals not returned');
+  return {
+    location_id: q.location_id, from: q.from ?? null, to: q.to ?? null,
+    opening_balance: totals.opening_balance, issued: totals.issued, redeemed: totals.redeemed,
+    closing_balance: totals.closing_balance, issued_count: totals.issued_count, redeemed_count: totals.redeemed_count,
+    notes: [
+      'Transaction dates use the database session time zone. The opening balance is issued credit less redeemed credit before the start date; without a start date it is zero.',
+      'Amounts include refund tax. This report covers POS store credit only; issuing or redeeming credit is not cash flow or new revenue, and this is not a complete liability ledger.',
+    ],
+  };
+}
+
 // CSV export helper: quotes commas, quotes, and newlines, and blocks spreadsheet formulas in text cells.
 export function csvCell(value: unknown): string {
   let text = value === null || value === undefined ? '' : String(value);
   if (/^[=+@\t\r]/.test(text) || (text.startsWith('-') && !/^-\d+(?:\.\d+)?$/.test(text))) text = `'${text}`;
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+export async function storeCreditCsv(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<string> {
+  const report = await storeCreditReport(db, p, q);
+  const lines = ['section,key,value,count'];
+  const add = (section: string, key: unknown, value: unknown, count: unknown = '') => {
+    lines.push([section, key, value, count].map(csvCell).join(','));
+  };
+  add('report', 'location_id', report.location_id);
+  add('report', 'from', report.from ?? '');
+  add('report', 'to', report.to ?? '');
+  add('summary', 'opening_balance', report.opening_balance);
+  add('summary', 'issued', report.issued, report.issued_count);
+  add('summary', 'redeemed', report.redeemed, report.redeemed_count);
+  add('summary', 'closing_balance', report.closing_balance);
+  const notes = Array.isArray(report.notes) ? report.notes : [];
+  for (const note of notes) add('note', '', note);
+  return `${lines.join('\n')}\n`;
 }
 
 export async function pnlCsv(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<string> {
@@ -696,6 +747,27 @@ const cashFlowLabels: Record<string, string> = {
   pos_sales: 'POS sales', invoice_payments: 'Invoice payments', deposits_received: 'Customer deposits received',
   pos_refunds: 'POS refunds', deposit_refunds: 'Deposit refunds', expenses: 'Expenses',
 };
+
+export async function storeCreditPdf(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await storeCreditReport(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const notes = Array.isArray(report.notes) ? report.notes.map(note => ({ kind: 'note' as const, text: String(note) })) : [];
+  const sections: PdfSection[] = [
+    { kind: 'heading', text: 'Store credit activity' },
+    { kind: 'summary', rows: [
+      { label: 'Opening balance', value: oneLineValue(report.opening_balance) },
+      { label: `Issued (${oneLineValue(report.issued_count)} transactions)`, value: oneLineValue(report.issued) },
+      { label: `Redeemed (${oneLineValue(report.redeemed_count)} transactions)`, value: oneLineValue(report.redeemed) },
+      { label: 'Closing balance', value: oneLineValue(report.closing_balance), strong: true },
+    ] },
+    ...notes,
+  ];
+  return {
+    pdf: reportPdf({ title: 'Store Credit Activity', subtitle: `Period ${rangeLabel(q.from, q.to, 'All dates')}`, sections }, branding, location),
+    filename: `store-credit-${q.from ?? 'all'}-${q.to ?? 'all'}.pdf`,
+  };
+}
 
 export async function cashFlowPdf(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<{ pdf: Buffer; filename: string }> {
   if (!p) throw new PlatformError('Sign in required', 401);

@@ -8,6 +8,7 @@ import { createDatabase } from '../src/database.js';
 import { migrate } from '../src/migrations.js';
 import { seed } from '../src/seed.js';
 import { createFirstAdmin } from '../src/first-admin.js';
+import { storeCreditReport } from '../src/reports.js';
 
 // A new database on the dedicated test server keeps this file independent of other workers.
 const testUrl = process.env.TEST_DATABASE_URL;
@@ -361,6 +362,93 @@ describe('expenses and financial reports integration', () => {
     expect(accrualPdf.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
     expect(accrualPdf.rawPayload.toString('latin1')).toContain('Harbor Repair');
     expect(accrualPdf.rawPayload.toString('latin1')).toContain('140.00');
+
+    // Store credit activity uses dated transaction rows, not today's mutable balance.
+    // Insert historical fixtures in the isolated test database because POS APIs do not backdate transactions.
+    const makeCredit = async (home: string, code: string, amount: string, issueDate: string, issueSession: string, issueSale: string) => {
+      const issueRefund = (await sql<{ id: string }>`INSERT INTO pos_refunds
+        (organization_id, location_id, session_id, sale_id, total, tax_amount)
+        VALUES (${orgId}, ${home}, ${issueSession}, ${issueSale}, ${amount}::numeric, ${amount}::numeric / 11)
+        RETURNING id`.execute(database)).rows[0];
+      if (!issueRefund) throw new Error('Missing store credit refund');
+      const credit = (await sql<{ id: string }>`INSERT INTO store_credits
+        (organization_id, location_id, code, original_amount, balance)
+        VALUES (${orgId}, ${home}, ${code}, ${amount}::numeric, 0) RETURNING id`.execute(database)).rows[0];
+      if (!credit) throw new Error('Missing store credit');
+      await sql`INSERT INTO store_credit_transactions (organization_id, location_id, credit_id, kind, amount, refund_id, created_at)
+        VALUES (${orgId}, ${home}, ${credit.id}, 'issue', ${amount}::numeric, ${issueRefund.id}, ${issueDate}::timestamptz)`.execute(database);
+      return credit.id;
+    };
+    // 110.00 is a tax-inclusive refund: 100.00 plus 10.00 tax.
+    const firstCredit = await makeCredit(location, 'SC-REPORT1', '110.00', '2003-01-09 12:00:00+00', sessionId, sold.json().id);
+    const secondCredit = await makeCredit(location, 'SC-REPORT2', '55.00', '2003-01-10 12:00:00+00', sessionId, sold.json().id);
+    await sql`INSERT INTO store_credit_transactions (organization_id, location_id, credit_id, kind, amount, sale_id, created_at) VALUES
+      (${orgId}, ${location}, ${firstCredit}, 'redeem', 40.00, ${sold.json().id}, '2003-01-10 12:00:00+00'),
+      (${orgId}, ${location}, ${firstCredit}, 'redeem', 70.00, ${sold.json().id}, '2003-01-20 12:00:00+00'),
+      (${orgId}, ${location}, ${secondCredit}, 'redeem', 55.00, ${sold.json().id}, '2003-01-21 12:00:00+00')`.execute(db);
+
+    // A separate location has activity in the same dates and must not affect the first location.
+    const otherRegister = await inject({ method: 'POST', url: '/api/v1/pos/registers', payload: { location_id: secondLocationId, code: 'RPT2', name: 'Other report register' } });
+    expect(otherRegister.statusCode).toBe(201);
+    const otherSession = await inject({ method: 'POST', url: '/api/v1/pos/sessions', payload: { location_id: secondLocationId, register_id: otherRegister.json().id, opening_cash: '0.00' } });
+    expect(otherSession.statusCode).toBe(201);
+    const otherSale = (await sql<{ id: string }>`INSERT INTO pos_sales
+      (organization_id, location_id, session_id, subtotal, tax_amount, total)
+      VALUES (${orgId}, ${secondLocationId}, ${otherSession.json().id}, 200.00, 20.00, 220.00) RETURNING id`.execute(db)).rows[0];
+    if (!otherSale) throw new Error('Missing other location sale');
+    await makeCredit(secondLocationId, 'SC-OTHER', '220.00', '2003-01-10 12:00:00+00', otherSession.json().id, otherSale.id);
+
+    const creditUrl = (from: string, to: string, suffix = '', home = location) =>
+      `/api/v1/reports/store-credit${suffix}?location_id=${home}&from=${from}&to=${to}`;
+    const emptyCredit = await managerInject({ method: 'GET', url: creditUrl('2003-01-01', '2003-01-08') });
+    expect(emptyCredit.statusCode).toBe(200);
+    expect(emptyCredit.json()).toMatchObject({ opening_balance: '0.00', issued: '0.00', redeemed: '0.00', closing_balance: '0.00', issued_count: 0, redeemed_count: 0 });
+    const creditPeriod = await managerInject({ method: 'GET', url: creditUrl('2003-01-10', '2003-01-20') });
+    expect(creditPeriod.statusCode).toBe(200);
+    expect(creditPeriod.json()).toMatchObject({ opening_balance: '110.00', issued: '55.00', redeemed: '110.00', closing_balance: '55.00', issued_count: 1, redeemed_count: 2 });
+    expect(creditPeriod.json().notes).toEqual(expect.arrayContaining([expect.any(String)]));
+    const taxInclusiveDay = await managerInject({ method: 'GET', url: creditUrl('2003-01-09', '2003-01-09') });
+    expect(taxInclusiveDay.statusCode).toBe(200);
+    expect(taxInclusiveDay.json()).toMatchObject({ opening_balance: '0.00', issued: '110.00', redeemed: '0.00', closing_balance: '110.00', issued_count: 1, redeemed_count: 0 });
+    const unboundedStart = await managerInject({ method: 'GET', url: `/api/v1/reports/store-credit?location_id=${location}&to=2003-01-20` });
+    expect(unboundedStart.statusCode).toBe(200);
+    expect(unboundedStart.json()).toMatchObject({ opening_balance: '0.00', issued: '165.00', redeemed: '110.00', closing_balance: '55.00', issued_count: 2, redeemed_count: 2 });
+    const noActivity = await managerInject({ method: 'GET', url: creditUrl('2003-01-11', '2003-01-19') });
+    expect(noActivity.statusCode).toBe(200);
+    expect(noActivity.json()).toMatchObject({ opening_balance: '125.00', issued: '0.00', redeemed: '0.00', closing_balance: '125.00', issued_count: 0, redeemed_count: 0 });
+    const finalDay = await managerInject({ method: 'GET', url: creditUrl('2003-01-21', '2003-01-21') });
+    expect(finalDay.statusCode).toBe(200);
+    expect(finalDay.json()).toMatchObject({ opening_balance: '55.00', issued: '0.00', redeemed: '55.00', closing_balance: '0.00', issued_count: 0, redeemed_count: 1 });
+    const otherCredit = await inject({ method: 'GET', url: creditUrl('2003-01-10', '2003-01-20', '', secondLocationId) });
+    expect(otherCredit.statusCode).toBe(200);
+    expect(otherCredit.json()).toMatchObject({ opening_balance: '0.00', issued: '220.00', redeemed: '0.00', closing_balance: '220.00', issued_count: 1, redeemed_count: 0 });
+    // This installation permits only one organization; use a mismatched principal to check organization isolation.
+    const adminId = (await sql<{ id: string }>`SELECT id FROM users WHERE email='report-admin@example.test'`.execute(db)).rows[0]?.id;
+    if (!adminId) throw new Error('Missing report admin');
+    await expect(storeCreditReport(db, { kind: 'session', id: adminId, userId: adminId,
+      orgId: '00000000-0000-4000-8000-000000000001', locationId: location, authMethod: 'password', scopes: [] },
+    { location_id: location, from: '2003-01-10', to: '2003-01-20' })).rejects.toMatchObject({ status: 404 });
+    for (const suffix of ['', '.csv', '.pdf']) {
+      expect((await managerInject({ method: 'GET', url: creditUrl('2003-01-20', '2003-01-10', suffix) })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'GET', url: creditUrl('2003-01-10', '2003-01-20', suffix, secondLocationId) })).statusCode).toBe(403);
+      expect((await counterInject({ method: 'GET', url: creditUrl('2003-01-10', '2003-01-20', suffix) })).statusCode).toBe(403);
+      expect((await techInject({ method: 'GET', url: creditUrl('2003-01-10', '2003-01-20', suffix) })).statusCode).toBe(403);
+      expect((await server.inject({ method: 'GET', url: creditUrl('2003-01-10', '2003-01-20', suffix) })).statusCode).toBe(401);
+    }
+    const creditCsv = await managerInject({ method: 'GET', url: creditUrl('2003-01-10', '2003-01-20', '.csv') });
+    expect(creditCsv.statusCode).toBe(200);
+    expect(creditCsv.headers['content-type']).toContain('text/csv');
+    expect(creditCsv.body).toContain('summary,opening_balance,110.00,');
+    expect(creditCsv.body).toContain('summary,issued,55.00,1');
+    expect(creditCsv.body).toContain('summary,redeemed,110.00,2');
+    expect(creditCsv.body).toContain('summary,closing_balance,55.00,');
+    const creditPdf = await managerInject({ method: 'GET', url: creditUrl('2003-01-10', '2003-01-20', '.pdf') });
+    expect(creditPdf.statusCode).toBe(200);
+    expect(creditPdf.headers['content-type']).toContain('application/pdf');
+    expect(creditPdf.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect(creditPdf.rawPayload.toString('latin1')).toContain('Harbor Repair');
+    expect(creditPdf.rawPayload.toString('latin1')).toContain('110.00');
+    expect(creditPdf.rawPayload.toString('latin1')).toContain('55.00');
 
     // Audit rows exist for expense writes.
     const audit = (await sql<{ action: string }>`SELECT action FROM audit_logs WHERE action IN ('expense.create','expense.void')`.execute(db)).rows.map(row => row.action);

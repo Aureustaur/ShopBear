@@ -25,6 +25,10 @@ type EcommerceRevenueRow = {
   returned_count: number; returned_revenue: string; net_revenue: string;
 };
 type EcommerceRevenue = { rows: EcommerceRevenueRow[]; by_currency: EcommerceRevenueRow[]; notes: string[] };
+type StoreCredit = {
+  opening_balance: string; issued: string; redeemed: string; closing_balance: string;
+  issued_count: number; redeemed_count: number; notes: string[];
+};
 type FilingForms = {
   location_name: string; from: string; to: string; form_count: number;
   forms: TaxRow[]; total_tax_collected: string; note: string;
@@ -116,6 +120,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [tax, setTax] = useState<TaxReport | null>(null);
   const [cashFlow, setCashFlow] = useState<CashFlow | null>(null);
   const [ecommerce, setEcommerce] = useState<EcommerceRevenue | null>(null);
+  const [storeCredit, setStoreCredit] = useState<StoreCredit | null>(null);
   const [filings, setFilings] = useState<FilingForms | null>(null);
   const [valuation, setValuation] = useState<Valuation | null>(null);
   const [asOf, setAsOf] = useState(today());
@@ -235,15 +240,16 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   async function loadReports() {
     if (!locationId) return;
     await run(async () => {
-      const [p, a, t, f, c, e] = await Promise.all([
+      const [p, a, t, f, c, e, s] = await Promise.all([
         request<Pnl>(`/api/v1/reports/pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<Pnl>(`/api/v1/reports/accrual-pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<TaxReport>(`/api/v1/reports/tax-liability?location_id=${locationId}&from=${from}&to=${to}`),
         request<FilingForms>(`/api/v1/reports/tax-filings?location_id=${locationId}&from=${from}&to=${to}`),
         request<CashFlow>(`/api/v1/reports/cash-flow?location_id=${locationId}&from=${from}&to=${to}`),
         request<EcommerceRevenue>(`/api/v1/reports/ecommerce-revenue?location_id=${locationId}&from=${from}&to=${to}`),
+        request<StoreCredit>(`/api/v1/reports/store-credit?location_id=${locationId}&from=${from}&to=${to}`),
       ]);
-      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e);
+      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e); setStoreCredit(s);
       setValuation(await request<Valuation>(`/api/v1/reports/inventory-valuation?location_id=${locationId}&as_of=${asOf}`));
     });
   }
@@ -345,12 +351,14 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download payment-based invoice P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/accrual-pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
+          {locationId && <a href={`/api/v1/reports/store-credit.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download store credit CSV</a>}
           {locationId && <a href={`/api/v1/reports/ecommerce-revenue.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-filings/print?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`} target="_blank" rel="noopener noreferrer">Open tax filing forms</a>}
           {locationId && <a href={`/api/v1/reports/pnl.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download payment-based invoice P&amp;L PDF</a>}
           {locationId && <a href={`/api/v1/reports/accrual-pnl.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L PDF</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow PDF</a>}
+          {locationId && <a href={`/api/v1/reports/store-credit.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download store credit PDF</a>}
           {locationId && <a href={`/api/v1/reports/ecommerce-revenue.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce PDF</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax PDF</a>}
           {locationId && <a href={`/api/v1/reports/inventory-valuation.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download valuation PDF</a>}
@@ -400,6 +408,18 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             </table></div>}
           </Fragment>)}
           <p>{cashFlow.notes.join(' ')}</p>
+        </section>}
+        {storeCredit && <section aria-label="Store credit">
+          <h3>Store credit</h3>
+          <dl>
+            <dt>Opening balance</dt><dd>{storeCredit.opening_balance}</dd>
+            <dt>Credit issued</dt><dd>{storeCredit.issued}</dd>
+            <dt>Issues</dt><dd>{storeCredit.issued_count}</dd>
+            <dt>Credit redeemed</dt><dd>{storeCredit.redeemed}</dd>
+            <dt>Redemptions</dt><dd>{storeCredit.redeemed_count}</dd>
+            <dt>Closing balance</dt><dd>{storeCredit.closing_balance}</dd>
+          </dl>
+          <p>{storeCredit.notes.join(' ')}</p>
         </section>}
         {ecommerce && <section aria-label="E-commerce revenue">
           <h3>E-commerce revenue</h3>

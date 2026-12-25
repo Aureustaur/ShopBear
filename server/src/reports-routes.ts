@@ -3,7 +3,7 @@ import type { Kysely } from 'kysely';
 import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
-import { balanceSheetCsv, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
+import { balanceSheetCsv, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createFixedAsset, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, fixedAssetInput, fixedAssetVoidInput, fixedAssetsReport, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidFixedAsset, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
@@ -117,7 +117,7 @@ const balanceSheetOpeningResponse = obj({
 const balanceSheetResponse = obj({
   location_id: id, as_of: dateString, opening_as_of: { type: ['string', 'null'] },
   opening_cash: numericString, pos_cash_sales: numericString, pos_cash_refunds: numericString, cash: numericString,
-  invoice_receivables: numericString, inventory: numericString, total_assets: numericString,
+  invoice_receivables: numericString, inventory: numericString, fixed_assets: numericString, total_assets: numericString,
   store_credit: numericString, customer_deposits: numericString,
   sales_tax_collected: numericString, sales_tax_remitted: numericString, sales_tax_owed: numericString,
   vendor_bills_total: numericString, vendor_bill_payments: numericString, accounts_payable: numericString, total_liabilities: numericString,
@@ -125,7 +125,7 @@ const balanceSheetResponse = obj({
   opening_owner_equity: numericString, owner_equity: numericString, check: numericString, notes: arrayOf(str),
 }, ['location_id', 'as_of', 'opening_as_of', 'opening_cash', 'pos_cash_sales', 'pos_cash_refunds',
   'owner_contributions', 'owner_draws', 'cash',
-  'invoice_receivables', 'inventory', 'total_assets', 'store_credit', 'customer_deposits',
+  'invoice_receivables', 'inventory', 'fixed_assets', 'total_assets', 'store_credit', 'customer_deposits',
   'sales_tax_collected', 'sales_tax_remitted', 'sales_tax_owed',
   'vendor_bills_total', 'vendor_bill_payments', 'accounts_payable', 'total_liabilities',
   'opening_owner_equity', 'owner_equity', 'check', 'notes']);
@@ -190,6 +190,20 @@ const vendorBillPaymentBody = obj({
   note: { type: 'string', maxLength: 400 },
 }, ['bill_id', 'payment_date', 'amount']);
 const vendorBillPaymentVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
+const fixedAssetRow = obj({
+  id, location_id: id, name: str, asset_tag: { type: ['string', 'null'] }, acquired_date: dateString, cost: numericString,
+  note: { type: ['string', 'null'] }, entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
+  voided: { type: 'boolean' }, void_reason: { type: ['string', 'null'] },
+}, ['id', 'location_id', 'name', 'asset_tag', 'acquired_date', 'cost', 'note', 'entered_by', 'entered_at', 'voided', 'void_reason']);
+const fixedAssetsResponse = obj({
+  location_id: id, assets: arrayOf(fixedAssetRow), notes: arrayOf(str),
+}, ['location_id', 'assets', 'notes']);
+const fixedAssetBody = obj({
+  name: { type: 'string', minLength: 1, maxLength: 200 }, asset_tag: { type: 'string', maxLength: 100 }, acquired_date: dateString,
+  cost: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', exclusiveMinimum: 0 }], description: 'Money amount, up to two decimal places, more than zero' },
+  note: { type: 'string', maxLength: 400 },
+}, ['name', 'acquired_date', 'cost']);
+const fixedAssetVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
 const openingWriteBody = obj({
   as_of: dateString,
   cash_amount: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }], description: 'Money amount, up to two decimal places' },
@@ -443,6 +457,14 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   app.post('/api/v1/reports/vendor-bill-payments/:id/void', {
     schema: { summary: 'Void a vendor bill payment (manager only)', params, body: vendorBillPaymentVoidBody, response: result(vendorBillPaymentRow, 201) },
   }, async (request, reply) => reply.code(201).send(await voidVendorBillPayment(db, actorOf(request), parsedId(request), vendorBillPaymentVoidInput.parse(request.body).reason)));
+  app.get('/api/v1/reports/fixed-assets', { schema: { summary: 'Fixed assets at cost for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(fixedAssetsResponse) } }, async request =>
+    fixedAssetsReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query)));
+  app.post('/api/v1/reports/fixed-assets', {
+    schema: { summary: 'Record a fixed asset for a location (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: fixedAssetBody, response: result(fixedAssetRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await createFixedAsset(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, fixedAssetInput.parse(request.body))));
+  app.post('/api/v1/reports/fixed-assets/:id/void', {
+    schema: { summary: 'Void a fixed asset (manager only)', params, body: fixedAssetVoidBody, response: result(fixedAssetRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await voidFixedAsset(db, actorOf(request), parsedId(request), fixedAssetVoidInput.parse(request.body).reason)));
   app.get('/api/v1/reports/balance-sheet', { schema: { summary: 'Balance sheet as of a date: assets, liabilities, owner equity, and check line', querystring: valuationQuerySchema, response: result(balanceSheetResponse) } }, async request =>
     balanceSheetReport(db, actorOf(request), valuationQuery.parse(request.query)));
   app.get('/api/v1/reports/balance-sheet.csv', {

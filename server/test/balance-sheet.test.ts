@@ -301,6 +301,50 @@ describe('balance sheet opening amounts', () => {
     expect((await server.inject({ method: 'GET', url: billsUrl(location) })).statusCode).toBe(401);
     expect((await server.inject({ method: 'GET', url: paymentsUrl(location) })).statusCode).toBe(401);
 
+    // Fixed assets: list, add, void, validation, and permissions.
+    const assetsUrl = (loc: string) => `/api/v1/reports/fixed-assets?location_id=${loc}`;
+    const emptyAssets = await inject({ method: 'GET', url: assetsUrl(location) });
+    expect(emptyAssets.statusCode).toBe(200);
+    expect(emptyAssets.json()).toMatchObject({ location_id: location, assets: [] });
+    const asset = { acquired_date: '2026-06-01', name: 'Delivery van', asset_tag: 'VAN-1', cost: '12000.00', note: 'Used for deliveries' };
+    expect((await counterInject({ method: 'POST', url: assetsUrl(location), payload: asset })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: assetsUrl(location), payload: { ...asset, cost: '0.00' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: assetsUrl(location), payload: { ...asset, name: '   ' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: assetsUrl(location), payload: { ...asset, acquired_date: '2026-02-30' } })).statusCode).toBe(400);
+    const addedAsset = await managerInject({ method: 'POST', url: assetsUrl(location), payload: asset });
+    expect(addedAsset.statusCode).toBe(201);
+    expect(addedAsset.json()).toMatchObject({
+      location_id: location, name: 'Delivery van', asset_tag: 'VAN-1', acquired_date: '2026-06-01', cost: '12000.00',
+      note: 'Used for deliveries', entered_by: managerId, voided: false, void_reason: null,
+    });
+    const secondAsset = await managerInject({ method: 'POST', url: assetsUrl(location), payload: { acquired_date: '2026-06-15', name: 'Lift', cost: '450.50' } });
+    expect(secondAsset.statusCode).toBe(201);
+    expect(secondAsset.json()).toMatchObject({ asset_tag: null, note: null, cost: '450.50' });
+    const listedAssets = await inject({ method: 'GET', url: assetsUrl(location) });
+    expect(listedAssets.statusCode).toBe(200);
+    expect(listedAssets.json().assets.map((row: { name: string; cost: string }) => [row.name, row.cost]))
+      .toEqual([['Delivery van', '12000.00'], ['Lift', '450.50']]);
+    expect(listedAssets.json().notes.length).toBeGreaterThan(0);
+
+    const liftId: string = secondAsset.json().id;
+    const assetVoidUrl = `/api/v1/reports/fixed-assets/${liftId}/void`;
+    expect((await counterInject({ method: 'POST', url: assetVoidUrl, payload: { reason: 'Sold' } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: assetVoidUrl, payload: { reason: '   ' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/fixed-assets/00000000-0000-4000-8000-000000000000/void', payload: { reason: 'Missing' } })).statusCode).toBe(404);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/fixed-assets/not-a-uuid/void', payload: { reason: 'Bad id' } })).statusCode).toBe(400);
+    const voidedAsset = await managerInject({ method: 'POST', url: assetVoidUrl, payload: { reason: 'Sold' } });
+    expect(voidedAsset.statusCode).toBe(201);
+    expect(voidedAsset.json()).toMatchObject({ id: liftId, name: 'Lift', cost: '450.50', voided: true, void_reason: 'Sold' });
+    expect((await managerInject({ method: 'POST', url: assetVoidUrl, payload: { reason: 'Again' } })).statusCode).toBe(409);
+    const afterAssetVoid = await inject({ method: 'GET', url: assetsUrl(location) });
+    expect(afterAssetVoid.json().assets.map((row: { name: string; voided: boolean }) => [row.name, row.voided]))
+      .toEqual([['Delivery van', false], ['Lift', true]]);
+    const assetAudit = await sql<{ action: string }>`SELECT action FROM audit_logs WHERE entity_type='fixed_asset' AND location_id=${location} ORDER BY created_at`.execute(database);
+    expect(assetAudit.rows.map(row => row.action)).toEqual(['fixed_asset.create', 'fixed_asset.create', 'fixed_asset.void']);
+    expect((await inject({ method: 'POST', url: assetsUrl('00000000-0000-4000-8000-000000000000'), payload: asset })).statusCode).toBe(404);
+    expect((await inject({ method: 'GET', url: assetsUrl('00000000-0000-4000-8000-000000000000') })).statusCode).toBe(404);
+    expect((await server.inject({ method: 'GET', url: assetsUrl(location) })).statusCode).toBe(401);
+
     // The location check rejects a location that does not exist in this organization.
     const missing = await inject({ method: 'GET', url: url('00000000-0000-4000-8000-000000000000') });
     expect(missing.statusCode).toBe(404);
@@ -312,7 +356,11 @@ describe('balance sheet opening amounts', () => {
     const anonymousWrite = await server.inject({ method: 'PUT', url: url(location), headers: { origin: 'http://localhost:80' }, payload });
     expect(anonymousWrite.statusCode).toBe(401);
 
-    // The migration down-steps remove the vendor bill tables, remittance tables, owner movement tables, permission, then the opening table.
+    // The migration down-steps remove the fixed asset tables, vendor bill tables, remittance tables, owner movement tables, permission, then the opening table.
+    await migrate(db, 'down');
+    const assetsGone = await sql<{ assets: string | null; voids: string | null }>`SELECT to_regclass('fixed_assets')::text AS assets,
+      to_regclass('fixed_asset_voids')::text AS voids`.execute(database);
+    expect(assetsGone.rows[0]).toEqual({ assets: null, voids: null });
     await migrate(db, 'down');
     const billsGone = await sql<{ bills: string | null; bill_voids: string | null; payments: string | null; payment_voids: string | null }>`SELECT to_regclass('vendor_bills')::text AS bills,
       to_regclass('vendor_bill_voids')::text AS bill_voids, to_regclass('vendor_bill_payments')::text AS payments,
@@ -332,6 +380,7 @@ describe('balance sheet opening amounts', () => {
     await migrate(db, 'down');
     const gone = await sql<{ t: string | null }>`SELECT to_regclass('balance_sheet_openings')::text AS t`.execute(database);
     expect(gone.rows[0]).toEqual({ t: null });
+    await migrate(db, 'up');
     await migrate(db, 'up');
     await migrate(db, 'up');
     await migrate(db, 'up');

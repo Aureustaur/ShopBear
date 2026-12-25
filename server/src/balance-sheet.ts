@@ -91,10 +91,26 @@ export const vendorBillPaymentVoidInput = z.object({
 }).strict();
 export type VendorBillPaymentVoidInput = z.infer<typeof vendorBillPaymentVoidInput>;
 
+// Manager-only: record a fixed asset at cost for a location.
+export const fixedAssetInput = z.object({
+  name: z.string().trim().min(1).max(200),
+  asset_tag: z.string().trim().max(100).optional(),
+  acquired_date: isoDate,
+  cost: moneyInput(false).refine(value => Number(value) > 0, 'Cost must be more than zero'),
+  note: z.string().trim().max(400).optional(),
+}).strict();
+export type FixedAssetInput = z.infer<typeof fixedAssetInput>;
+
+// Manager-only: void a fixed asset with a reason.
+export const fixedAssetVoidInput = z.object({
+  reason: z.string().trim().min(1).max(400),
+}).strict();
+export type FixedAssetVoidInput = z.infer<typeof fixedAssetVoidInput>;
+
 const NOTES = [
   'Opening amounts are entered by hand. They are not calculated from the ledger.',
   'Owner contributions and draws after the opening date are tracked separately.',
-  'Not a complete balance sheet: no bank accounts or reconciliation, and no fixed assets.',
+  'Not a complete balance sheet: no bank accounts or reconciliation.',
 ];
 
 const MOVEMENT_NOTES = [
@@ -121,6 +137,12 @@ const BILL_PAYMENT_NOTES = [
   'Bill payments do not change the cash line; bank accounts are not tracked.',
 ];
 
+const FIXED_ASSET_NOTES = [
+  'Fixed assets add to assets on the balance sheet at cost from the acquired date.',
+  'Voided assets stay in the list and are skipped by the balance sheet.',
+  'Depreciation and disposal are not tracked; a sold or retired asset is voided with a reason.',
+];
+
 const OPENING_COLUMNS = sql`location_id, as_of::text AS as_of,
   cash_amount::text AS cash_amount, owner_equity_amount::text AS owner_equity_amount,
   entered_by, entered_at`;
@@ -139,6 +161,8 @@ const BILL_PAID = sql`COALESCE((SELECT sum(p.amount) FROM vendor_bill_payments p
 const PAYMENT_COLUMNS = sql`p.id, p.location_id, p.bill_id, b.bill_date::text AS bill_date, v.name AS vendor_name,
   p.payment_date::text AS payment_date, p.amount::text AS amount, p.note, p.entered_by, p.entered_at,
   pv.id IS NOT NULL AS voided, pv.reason AS void_reason`;
+const ASSET_COLUMNS = sql`a.id, a.location_id, a.name, a.asset_tag, a.acquired_date::text AS acquired_date,
+  a.cost::text AS cost, a.note, a.entered_by, a.entered_at, v.id IS NOT NULL AS voided, v.reason AS void_reason`;
 
 const cents = (value: unknown): number => Math.round(Number(value ?? 0) * 100);
 const money = (value: number): string => (value / 100).toFixed(2);
@@ -397,8 +421,53 @@ export async function voidVendorBillPayment(db: Kysely<unknown>, p: Principal | 
   });
 }
 
+export async function fixedAssetsReport(db: Kysely<unknown>, p: Principal | null, q: BalanceSheetOpeningQuery): Promise<Row> {
+  const actor = await access(db, p, 'reports.read', q.location_id);
+  const assets = (await sql<Row>`SELECT ${ASSET_COLUMNS}
+    FROM fixed_assets a
+    LEFT JOIN fixed_asset_voids v ON v.asset_id=a.id
+    WHERE a.organization_id=${actor.orgId} AND a.location_id=${q.location_id}
+    ORDER BY a.acquired_date, a.entered_at, a.id`.execute(db)).rows;
+  return { location_id: q.location_id, assets, notes: FIXED_ASSET_NOTES };
+}
+
+export async function createFixedAsset(db: Kysely<unknown>, p: Principal | null, location: string, input: FixedAssetInput): Promise<Row> {
+  const actor = await access(db, p, 'reports.manage', location);
+  return db.transaction().execute(async trx => {
+    const assetTag = input.asset_tag ? input.asset_tag : null;
+    const note = input.note ? input.note : null;
+    const row = (await sql<Row>`INSERT INTO fixed_assets(organization_id, location_id, name, asset_tag, acquired_date, cost, note, entered_by, entered_at)
+      VALUES (${actor.orgId}, ${location}, ${input.name}, ${assetTag}, ${input.acquired_date}::date, ${input.cost}::numeric, ${note}, ${actor.userId}, now())
+      RETURNING id, location_id, name, asset_tag, acquired_date::text AS acquired_date, cost::text AS cost, note, entered_by, entered_at`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Fixed asset save failed');
+    const saved: Row = { ...row, voided: false, void_reason: null };
+    await auditAuth(trx, actor, 'fixed_asset.create', 'fixed_asset', row.id, location, saved);
+    return saved;
+  });
+}
+
+export async function voidFixedAsset(db: Kysely<unknown>, p: Principal | null, id: string, reason: string): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const asset = (await sql<Row>`SELECT ${ASSET_COLUMNS}
+      FROM fixed_assets a
+      LEFT JOIN fixed_asset_voids v ON v.asset_id=a.id
+      WHERE a.organization_id=${actor.orgId} AND a.id=${id} FOR UPDATE OF a`.execute(trx)).rows[0];
+    if (!asset || typeof asset.location_id !== 'string') throw new PlatformError('Fixed asset not found', 404);
+    const location = asset.location_id;
+    await access(trx, actor, 'reports.manage', location);
+    if (asset.voided) throw new PlatformError('Fixed asset is already voided', 409);
+    const row = (await sql<Row>`INSERT INTO fixed_asset_voids(organization_id, location_id, asset_id, reason, voided_by)
+      VALUES (${actor.orgId}, ${location}, ${id}, ${reason}, ${actor.userId}) RETURNING id, reason, voided_by, created_at`.execute(trx)).rows[0];
+    if (!row) throw new Error('Fixed asset void failed');
+    await auditAuth(trx, actor, 'fixed_asset.void', 'fixed_asset', id, location, row);
+    return { ...asset, voided: true, void_reason: row.reason };
+  });
+}
+
 // Balance sheet as of one date, built from the opening amounts and the existing reports.
-// Assets are cash, invoice receivables, and inventory at cost; liabilities are store credit, customer deposits, sales tax owed, and accounts payable.
+// Assets are cash, invoice receivables, inventory at cost, and fixed assets at cost; liabilities are store credit, customer deposits, sales tax owed, and accounts payable.
 // Owner equity is the entered opening amount. The check line is assets minus liabilities minus equity.
 export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<Row> {
   const actor = await access(db, p, 'reports.read', q.location_id);
@@ -445,6 +514,12 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
           AND NOT EXISTS (SELECT 1 FROM vendor_bill_payment_voids pv WHERE pv.payment_id=p.id)
           AND NOT EXISTS (SELECT 1 FROM vendor_bill_voids bv WHERE bv.bill_id=b.id)), 0)::numeric(30,2)::text AS payments`.execute(db)).rows[0];
   if (!payable) throw new Error('Vendor bill totals not returned');
+  const fixed = (await sql<{ cost: string }>`SELECT COALESCE(sum(a.cost), 0)::numeric(30,2)::text AS cost
+    FROM fixed_assets a
+    WHERE a.organization_id=${actor.orgId} AND a.location_id=${q.location_id}
+      AND a.acquired_date <= ${asOf}::date
+      AND NOT EXISTS (SELECT 1 FROM fixed_asset_voids v WHERE v.asset_id=a.id)`.execute(db)).rows[0];
+  if (!fixed) throw new Error('Fixed asset totals not returned');
   const dated = { location_id: q.location_id, as_of: asOf };
   const [receivables, valuation, liabilities, taxActivity] = await Promise.all([
     invoiceReceivablesReport(db, p, dated),
@@ -461,7 +536,8 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
   const cash = openingCash + cashSales - cashRefunds + contributions - draws;
   const invoiceReceivables = cents(receivables.outstanding_balance);
   const inventory = cents(valuation.total_value);
-  const totalAssets = cash + invoiceReceivables + inventory;
+  const fixedAssets = cents(fixed.cost);
+  const totalAssets = cash + invoiceReceivables + inventory + fixedAssets;
   const storeCredit = cents(liabilities.store_credit_balance);
   const customerDeposits = cents(liabilities.deposit_balance);
   const salesTaxCollected = cents(taxActivity.total_net_tax);
@@ -478,21 +554,22 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
     opening_as_of: opening?.as_of ?? null,
     opening_cash: money(openingCash), pos_cash_sales: money(cashSales), pos_cash_refunds: money(cashRefunds),
     owner_contributions: money(contributions), owner_draws: money(draws), cash: money(cash),
-    invoice_receivables: money(invoiceReceivables), inventory: money(inventory), total_assets: money(totalAssets),
+    invoice_receivables: money(invoiceReceivables), inventory: money(inventory), fixed_assets: money(fixedAssets), total_assets: money(totalAssets),
     store_credit: money(storeCredit), customer_deposits: money(customerDeposits),
     sales_tax_collected: money(salesTaxCollected), sales_tax_remitted: money(salesTaxRemitted), sales_tax_owed: money(salesTaxOwed),
     vendor_bills_total: money(vendorBillsTotal), vendor_bill_payments: money(vendorBillPayments), accounts_payable: money(accountsPayable),
     total_liabilities: money(totalLiabilities),
     opening_owner_equity: money(openingEquity), owner_equity: money(ownerEquity), check: money(check),
     notes: [
-      'Assets are cash, invoice receivables, and inventory at weighted average cost. Liabilities are store credit, customer deposits, sales tax owed, and accounts payable.',
+      'Assets are cash, invoice receivables, inventory at weighted average cost, and fixed assets at cost. Liabilities are store credit, customer deposits, sales tax owed, and accounts payable.',
       'Sales tax owed is net tax activity through the as-of date (issued invoice tax less voided invoice tax, plus POS sale tax less POS refund tax) minus recorded sales tax remittances through that date. It can be negative when remittances are more than recorded tax activity. Remittances do not change the cash line; bank accounts are not tracked.',
       opening
         ? `Cash is the opening cash at ${opening.as_of} plus POS cash sales less POS cash refunds, owner contributions, and owner draws after that date through the as-of date. POS session opening floats are not added again.`
         : 'No opening amounts are saved, so opening cash and owner equity are zero and all recorded POS cash activity and owner movements through the as-of date are included.',
       'Accounts payable is non-voided vendor bills dated on or before the as-of date minus non-voided bill payments dated on or before that date. Bill payments do not change the cash line; bank accounts are not tracked.',
+      'Fixed assets are non-voided assets acquired on or before the as-of date, at cost. Depreciation is not tracked; a sold or retired asset is voided with a reason.',
       'Owner equity is the opening amount plus owner contributions minus owner draws after the opening date. Earnings are not included, so the check line (assets minus liabilities minus equity) is not expected to be zero.',
-      'This is not a complete balance sheet. Full accrual accounting remains open; there are no bank accounts or reconciliation and no fixed assets. Dates use the database session time zone and timestamps use transaction-start time, not commit time.',
+      'This is not a complete balance sheet. Full accrual accounting remains open; there are no bank accounts or reconciliation. Dates use the database session time zone and timestamps use transaction-start time, not commit time.',
     ],
   };
 }
@@ -505,7 +582,7 @@ export async function balanceSheetCsv(db: Kysely<unknown>, p: Principal | null, 
   add('report', 'as_of', report.as_of);
   add('report', 'opening_as_of', report.opening_as_of ?? '');
   for (const key of ['opening_cash', 'pos_cash_sales', 'pos_cash_refunds', 'owner_contributions', 'owner_draws', 'cash']) add('assets', key, report[key]);
-  for (const key of ['invoice_receivables', 'inventory']) add('assets', key, report[key]);
+  for (const key of ['invoice_receivables', 'inventory', 'fixed_assets']) add('assets', key, report[key]);
   add('assets', 'total_assets', report.total_assets);
   for (const key of ['sales_tax_collected', 'sales_tax_remitted', 'sales_tax_owed']) add('tax', key, report[key]);
   for (const key of ['store_credit', 'customer_deposits', 'sales_tax_owed', 'vendor_bills_total', 'vendor_bill_payments', 'accounts_payable']) add('liabilities', key, report[key]);
@@ -541,6 +618,7 @@ export async function balanceSheetPdf(db: Kysely<unknown>, p: Principal | null, 
       { label: 'Cash', value: text(report.cash) },
       { label: 'Invoice receivables', value: text(report.invoice_receivables) },
       { label: 'Inventory at cost', value: text(report.inventory) },
+      { label: 'Fixed assets at cost', value: text(report.fixed_assets) },
       { label: 'Total assets', value: text(report.total_assets), strong: true },
     ] },
     { kind: 'heading', text: 'Liabilities' },

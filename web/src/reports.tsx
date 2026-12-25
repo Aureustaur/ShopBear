@@ -90,7 +90,7 @@ type BalanceSheet = {
   location_id: string; as_of: string; opening_as_of: string | null;
   opening_cash: string; pos_cash_sales: string; pos_cash_refunds: string;
   owner_contributions: string; owner_draws: string; cash: string;
-  invoice_receivables: string; inventory: string; total_assets: string;
+  invoice_receivables: string; inventory: string; fixed_assets: string; total_assets: string;
   store_credit: string; customer_deposits: string;
   sales_tax_collected: string; sales_tax_remitted: string; sales_tax_owed: string;
   vendor_bills_total: string; vendor_bill_payments: string; accounts_payable: string; total_liabilities: string;
@@ -108,6 +108,11 @@ type VendorBillPayment = {
   voided: boolean; void_reason: string | null;
 };
 type VendorBillPayments = { location_id: string; payments: VendorBillPayment[]; notes: string[] };
+type FixedAsset = {
+  id: string; location_id: string; name: string; asset_tag: string | null; acquired_date: string; cost: string;
+  note: string | null; entered_by: string | null; entered_at: string; voided: boolean; void_reason: string | null;
+};
+type FixedAssets = { location_id: string; assets: FixedAsset[]; notes: string[] };
 type TaxRemittance = {
   id: string; location_id: string; remittance_date: string; jurisdiction_level: 'state' | 'county' | 'city';
   jurisdiction_name: string; amount: string; note: string | null; entered_by: string | null; entered_at: string;
@@ -277,6 +282,13 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [paymentMessage, setPaymentMessage] = useState<string | null>(null);
   const [voidingPaymentId, setVoidingPaymentId] = useState<string | null>(null);
   const [paymentVoidReason, setPaymentVoidReason] = useState('');
+  const [fixedAssets, setFixedAssets] = useState<FixedAssets | null>(null);
+  const [assetsLoading, setAssetsLoading] = useState(false);
+  const [assetsError, setAssetsError] = useState<string | null>(null);
+  const [assetDraft, setAssetDraft] = useState({ acquired_date: today(), name: '', asset_tag: '', cost: '', note: '' });
+  const [assetMessage, setAssetMessage] = useState<string | null>(null);
+  const [voidingAssetId, setVoidingAssetId] = useState<string | null>(null);
+  const [assetVoidReason, setAssetVoidReason] = useState('');
   const [asOf, setAsOf] = useState(today());
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -484,6 +496,46 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     });
   }
 
+  async function loadFixedAssets() {
+    if (!locationId) return;
+    setAssetsLoading(true); setAssetsError(null);
+    try {
+      setFixedAssets(await request<FixedAssets>(`/api/v1/reports/fixed-assets?location_id=${encodeURIComponent(locationId)}`));
+    } catch (caught) {
+      setFixedAssets(null); setAssetsError(msg(caught));
+    } finally { setAssetsLoading(false); }
+  }
+
+  async function addFixedAsset(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      setAssetMessage(null);
+      const assetTag = assetDraft.asset_tag.trim();
+      const note = assetDraft.note.trim();
+      await request(`/api/v1/reports/fixed-assets?location_id=${encodeURIComponent(locationId)}`, json('POST', {
+        acquired_date: assetDraft.acquired_date, name: assetDraft.name, cost: assetDraft.cost,
+        ...(assetTag ? { asset_tag: assetTag } : {}),
+        ...(note ? { note } : {}),
+      }));
+      setAssetDraft({ ...assetDraft, name: '', asset_tag: '', cost: '', note: '' });
+      setAssetMessage('Fixed asset saved.');
+      await loadFixedAssets();
+    });
+  }
+
+  async function voidFixedAsset(event: React.FormEvent, asset: FixedAsset) {
+    event.preventDefault();
+    const reason = assetVoidReason.trim();
+    if (!reason) return;
+    await run(async () => {
+      await request(`/api/v1/reports/fixed-assets/${encodeURIComponent(asset.id)}/void`, json('POST', { reason }));
+      setVoidingAssetId(null); setAssetVoidReason('');
+      setAssetMessage('Fixed asset voided.');
+      await loadFixedAssets();
+    });
+  }
+
   useEffect(() => {
     if (!locationId || !canReports) return;
     void loadOpening();
@@ -491,6 +543,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     void loadTaxRemittances();
     void loadVendorBills();
     void loadBillPayments();
+    void loadFixedAssets();
     if (canReportsManage) void request<Vendor[]>(`/api/v1/procurement/vendors?location_id=${encodeURIComponent(locationId)}`).then(setVendors).catch(() => setVendors([]));
   }, [locationId, canReports]);
 
@@ -713,7 +766,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
       {canReports && <>
         <h2>Reports</h2>
         <div className="toolbar">
-          <button type="button" onClick={() => { void loadOpening(); void loadOwnerMovements(); void loadTaxRemittances(); void loadVendorBills(); void loadBillPayments(); void loadReports(); }} disabled={busy}>Run reports</button>
+          <button type="button" onClick={() => { void loadOpening(); void loadOwnerMovements(); void loadTaxRemittances(); void loadVendorBills(); void loadBillPayments(); void loadFixedAssets(); void loadReports(); }} disabled={busy}>Run reports</button>
           {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download payment-based invoice P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/accrual-pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
@@ -944,6 +997,47 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <p>{billPayments.notes.join(' ')}</p>
           </>}
         </section>}
+        {(assetsLoading || assetsError || fixedAssets) && <section aria-label="Fixed assets">
+          <h3>Fixed assets</h3>
+          {assetsLoading && <p role="status">Loading fixed assets…</p>}
+          {assetsError && <p className="alert error" role="alert">{assetsError}</p>}
+          {assetMessage && <p role="status">{assetMessage}</p>}
+          {canReportsManage && <form onSubmit={event => void addFixedAsset(event)} aria-label="Add fixed asset">
+            <label className="field">Name<input required maxLength={200} value={assetDraft.name} disabled={busy}
+              onChange={event => setAssetDraft({ ...assetDraft, name: event.target.value })} /></label>
+            <label className="field">Asset tag (optional)<input maxLength={100} value={assetDraft.asset_tag} disabled={busy}
+              onChange={event => setAssetDraft({ ...assetDraft, asset_tag: event.target.value })} /></label>
+            <label className="field">Acquired date<input type="date" required value={assetDraft.acquired_date} disabled={busy}
+              onChange={event => setAssetDraft({ ...assetDraft, acquired_date: event.target.value })} /></label>
+            <label className="field">Cost<input required inputMode="decimal" value={assetDraft.cost} disabled={busy}
+              onChange={event => setAssetDraft({ ...assetDraft, cost: event.target.value })} /></label>
+            <label className="field">Note (optional)<input maxLength={400} value={assetDraft.note} disabled={busy}
+              onChange={event => setAssetDraft({ ...assetDraft, note: event.target.value })} /></label>
+            <button type="submit" disabled={busy}>Add fixed asset</button>
+          </form>}
+          {fixedAssets && fixedAssets.location_id === locationId && <>
+            {fixedAssets.assets.length === 0 ? <p>No fixed assets are saved for this location.</p> :
+              <div className="table-wrap" role="region" aria-label="Fixed assets table" tabIndex={0}><table>
+                <thead><tr><th>Acquired date</th><th>Name</th><th>Asset tag</th><th>Cost</th><th>Note</th><th>Entered by user ID</th><th>Entered at</th><th>Status</th><th></th></tr></thead>
+                <tbody>{fixedAssets.assets.map(asset => <tr key={asset.id}>
+                  <td>{asset.acquired_date}</td><td>{asset.name}</td><td>{asset.asset_tag ?? '-'}</td><td>{asset.cost}</td>
+                  <td>{asset.note ?? '-'}</td><td>{asset.entered_by ?? 'Not recorded'}</td><td>{asset.entered_at}</td>
+                  <td>{asset.voided ? `Voided: ${asset.void_reason ?? ''}` : 'Active'}</td>
+                  <td>{canReportsManage && !asset.voided && (voidingAssetId === asset.id
+                    ? <form onSubmit={event => void voidFixedAsset(event, asset)} aria-label={`Void fixed asset ${asset.name}`} className="row-actions">
+                      <label className="field">Reason for voiding<input required maxLength={400} value={assetVoidReason} disabled={busy}
+                        onChange={event => setAssetVoidReason(event.target.value)} /></label>
+                      <button disabled={busy || !assetVoidReason.trim()}>Confirm void</button>
+                      <button type="button" className="secondary" disabled={busy}
+                        onClick={() => { setVoidingAssetId(null); setAssetVoidReason(''); }}>Cancel</button>
+                    </form>
+                    : <button type="button" className="secondary" disabled={busy}
+                      onClick={() => { setVoidingAssetId(asset.id); setAssetVoidReason(''); }}>Void</button>)}</td>
+                </tr>)}</tbody>
+              </table></div>}
+            <p>{fixedAssets.notes.join(' ')}</p>
+          </>}
+        </section>}
         {pnl && <section aria-label="Payment-based invoice P and L summary">
           <h3>P&amp;L summary: invoice payments</h3>
           <dl>
@@ -1082,6 +1176,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <dt>Cash</dt><dd>{balanceSheet.cash}</dd>
             <dt>Invoice receivables</dt><dd>{balanceSheet.invoice_receivables}</dd>
             <dt>Inventory at cost</dt><dd>{balanceSheet.inventory}</dd>
+            <dt>Fixed assets at cost</dt><dd>{balanceSheet.fixed_assets}</dd>
             <dt>Total assets</dt><dd>{balanceSheet.total_assets}</dd>
             <dt>Store credit</dt><dd>{balanceSheet.store_credit}</dd>
             <dt>Customer deposits</dt><dd>{balanceSheet.customer_deposits}</dd>

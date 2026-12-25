@@ -99,10 +99,9 @@ const invoiceReceivablesResponse = obj({
 const ageBucket = { type: 'string', enum: ['0-30', '31-60', '61-90', '91+', 'negative'] };
 const liabilityBalancesResponse = obj({
   location_id: id, as_of: dateString,
-  store_credit_balance: numericString, store_credit_count: { type: 'integer', minimum: 0 },
-  deposit_balance: numericString, deposit_count: { type: 'integer', minimum: 0 },
+  store_credit_balance: numericString, deposit_balance: numericString,
   total_balance: numericString, notes: arrayOf(str),
-}, ['location_id', 'as_of', 'store_credit_balance', 'store_credit_count', 'deposit_balance', 'deposit_count', 'total_balance', 'notes']);
+}, ['location_id', 'as_of', 'store_credit_balance', 'deposit_balance', 'total_balance', 'notes']);
 const invoiceAgeRow = obj({
   invoice_id: id, number: str, customer_name: { type: ['string', 'null'] }, issued_date: dateString,
   age_days: { type: 'integer', minimum: 0 }, bucket: ageBucket, balance_due: numericString,
@@ -315,7 +314,7 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   app.get('/api/v1/reports/liability-balances', { schema: { summary: 'Store credit and customer deposit balances as of a date', querystring: valuationQuerySchema, response: result(liabilityBalancesResponse) } }, async request =>
     liabilityBalancesReport(db, actorOf(request), valuationQuery.parse(request.query)));
   app.get('/api/v1/reports/liability-balances.csv', {
-    schema: { summary: 'Download liability balances as CSV', querystring: valuationQuerySchema, response: { 200: { type: 'string', description: 'Liability balances CSV with columns section, key, value, count' }, ...errors } },
+    schema: { summary: 'Download liability balances as CSV', querystring: valuationQuerySchema, response: { 200: { type: 'string', description: 'Liability balances CSV with columns section, key, value' }, ...errors } },
   }, async (request, reply) => {
     const csv = await liabilityBalancesCsv(db, actorOf(request), valuationQuery.parse(request.query));
     return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="liability-balances.csv"').send(csv);

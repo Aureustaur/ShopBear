@@ -652,35 +652,29 @@ export async function liabilityBalancesReport(db: Kysely<unknown>, p: Principal 
   const totals = (await sql<Row>`WITH cutoff AS (
       SELECT COALESCE(${q.as_of ?? null}::date, CURRENT_DATE) AS as_of
     ), credit AS (
-      SELECT COALESCE(sum(CASE WHEN s.kind='issue' THEN s.amount ELSE -s.amount END),0) AS balance, count(*)::int AS count
+      SELECT COALESCE(sum(CASE WHEN s.kind='issue' THEN s.amount ELSE -s.amount END),0) AS balance
       FROM store_credit_transactions s CROSS JOIN cutoff
       WHERE s.organization_id=${org} AND s.location_id=${loc} AND s.created_at::date <= cutoff.as_of
-    ), deposit_movements AS (
-      SELECT 'received' AS kind, amount, created_at FROM invoice_deposits
-        WHERE organization_id=${org} AND location_id=${loc}
-      UNION ALL
-      SELECT 'applied', amount, created_at FROM invoice_deposit_applications
-        WHERE organization_id=${org} AND location_id=${loc}
-      UNION ALL
-      SELECT 'unapplied', amount, created_at FROM invoice_deposit_unapplications
-        WHERE organization_id=${org} AND location_id=${loc}
-      UNION ALL
-      SELECT 'refunded', amount, created_at FROM invoice_deposit_refunds
-        WHERE organization_id=${org} AND location_id=${loc}
     ), deposits AS (
-      SELECT COALESCE(sum(CASE WHEN m.kind IN ('received','unapplied') THEN m.amount ELSE -m.amount END),0) AS balance,
-        count(*)::int AS count
-      FROM deposit_movements m CROSS JOIN cutoff WHERE m.created_at::date <= cutoff.as_of
+      SELECT
+        COALESCE((SELECT sum(d.amount) FROM invoice_deposits d CROSS JOIN cutoff
+          WHERE d.organization_id=${org} AND d.location_id=${loc} AND d.created_at::date <= cutoff.as_of), 0)
+        + COALESCE((SELECT sum(u.amount) FROM invoice_deposit_unapplications u CROSS JOIN cutoff
+          WHERE u.organization_id=${org} AND u.location_id=${loc} AND u.created_at::date <= cutoff.as_of), 0)
+        - COALESCE((SELECT sum(a.amount) FROM invoice_deposit_applications a CROSS JOIN cutoff
+          WHERE a.organization_id=${org} AND a.location_id=${loc} AND a.created_at::date <= cutoff.as_of), 0)
+        - COALESCE((SELECT sum(r.amount) FROM invoice_deposit_refunds r CROSS JOIN cutoff
+          WHERE r.organization_id=${org} AND r.location_id=${loc} AND r.created_at::date <= cutoff.as_of), 0) AS balance
     ) SELECT to_char(cutoff.as_of,'YYYY-MM-DD') AS as_of,
-      credit.balance::numeric(30,2)::text AS store_credit_balance, credit.count AS store_credit_count,
-      deposits.balance::numeric(30,2)::text AS deposit_balance, deposits.count AS deposit_count,
+      credit.balance::numeric(30,2)::text AS store_credit_balance,
+      deposits.balance::numeric(30,2)::text AS deposit_balance,
       (credit.balance + deposits.balance)::numeric(30,2)::text AS total_balance
     FROM cutoff, credit, deposits`.execute(db)).rows[0];
   if (!totals) throw new Error('Liability balances not returned');
   return {
     location_id: loc, as_of: totals.as_of,
-    store_credit_balance: totals.store_credit_balance, store_credit_count: totals.store_credit_count,
-    deposit_balance: totals.deposit_balance, deposit_count: totals.deposit_count,
+    store_credit_balance: totals.store_credit_balance,
+    deposit_balance: totals.deposit_balance,
     total_balance: totals.total_balance,
     notes: [
       'Balances are the net of recorded transactions through the as-of date. Store credit is issued minus redeemed; customer deposits are received plus unapplications minus applications and refunds.',
@@ -779,14 +773,12 @@ export async function invoiceAgeCsv(db: Kysely<unknown>, p: Principal | null, q:
 
 export async function liabilityBalancesCsv(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<string> {
   const report = await liabilityBalancesReport(db, p, q);
-  const lines = ['section,key,value,count'];
-  const add = (section: string, key: unknown, value: unknown, count: unknown = '') => {
-    lines.push([section, key, value, count].map(csvCell).join(','));
-  };
+  const lines = ['section,key,value'];
+  const add = (...values: unknown[]) => lines.push(values.map(csvCell).join(','));
   add('report', 'location_id', report.location_id);
   add('report', 'as_of', report.as_of);
-  add('summary', 'store_credit_balance', report.store_credit_balance, report.store_credit_count);
-  add('summary', 'deposit_balance', report.deposit_balance, report.deposit_count);
+  add('summary', 'store_credit_balance', report.store_credit_balance);
+  add('summary', 'deposit_balance', report.deposit_balance);
   add('summary', 'total_balance', report.total_balance);
   for (const note of Array.isArray(report.notes) ? report.notes : []) add('note', '', note);
   return `${lines.join('\n')}\n`;
@@ -1283,8 +1275,8 @@ export async function liabilityBalancesPdf(db: Kysely<unknown>, p: Principal | n
   const sections: PdfSection[] = [
     { kind: 'heading', text: 'Liability balances' },
     { kind: 'summary', rows: [
-      { label: `Store credit (${oneLineValue(report.store_credit_count)} transactions)`, value: oneLineValue(report.store_credit_balance) },
-      { label: `Customer deposits (${oneLineValue(report.deposit_count)} transactions)`, value: oneLineValue(report.deposit_balance) },
+      { label: 'Store credit', value: oneLineValue(report.store_credit_balance) },
+      { label: 'Customer deposits', value: oneLineValue(report.deposit_balance) },
       { label: 'Total balance', value: oneLineValue(report.total_balance), strong: true },
     ] },
     ...notes,

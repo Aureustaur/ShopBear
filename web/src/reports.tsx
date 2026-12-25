@@ -75,8 +75,8 @@ type InvoiceAge = {
   positive_total: string; negative_total: string; net_total: string; notes: string[];
 };
 type LiabilityBalances = {
-  location_id: string; as_of: string; store_credit_balance: string; store_credit_count: number;
-  deposit_balance: string; deposit_count: number; total_balance: string; notes: string[];
+  location_id: string; as_of: string; store_credit_balance: string;
+  deposit_balance: string; total_balance: string; notes: string[];
 };
 type RecurringExpense = {
   id: string; vendor_name: string | null; category: string; description: string; amount: string; tax_amount: string;
@@ -658,9 +658,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           <p>As of {liabilities.as_of}</p>
           <dl>
             <dt>Store credit balance</dt><dd>{liabilities.store_credit_balance}</dd>
-            <dt>Store credit transactions</dt><dd>{liabilities.store_credit_count}</dd>
             <dt>Customer deposit balance</dt><dd>{liabilities.deposit_balance}</dd>
-            <dt>Customer deposit transactions</dt><dd>{liabilities.deposit_count}</dd>
             <dt>Total balance</dt><dd>{liabilities.total_balance}</dd>
           </dl>
           <p>{liabilities.notes.join(' ')}</p>

@@ -687,7 +687,7 @@ describe('expenses and financial reports integration', () => {
     const liabilityAfter = await managerInject({ method: 'GET', url: liabilityUrl('2004-01-20') });
     expect(liabilityAfter.statusCode).toBe(200);
     expect(liabilityAfter.json()).toMatchObject({ location_id: location, as_of: '2004-01-20',
-      store_credit_balance: '0.00', deposit_balance: '97.00', total_balance: '97.00', deposit_count: 8 });
+      store_credit_balance: '0.00', deposit_balance: '97.00', total_balance: '97.00' });
     // 2004-01-09 includes the opening deposit (100.00) less its 30.00 application; the walk-in deposit starts on 2004-01-10.
     const liabilityBefore = await managerInject({ method: 'GET', url: liabilityUrl('2004-01-09') });
     expect(liabilityBefore.statusCode).toBe(200);

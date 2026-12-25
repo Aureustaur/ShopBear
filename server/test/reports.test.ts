@@ -8,7 +8,7 @@ import { createDatabase } from '../src/database.js';
 import { migrate } from '../src/migrations.js';
 import { seed } from '../src/seed.js';
 import { createFirstAdmin } from '../src/first-admin.js';
-import { inventoryValuation, invoiceReceivablesReport, storeCreditReport } from '../src/reports.js';
+import { inventoryValuation, invoiceAgeReport, invoiceReceivablesReport, storeCreditReport } from '../src/reports.js';
 
 // A new database on the dedicated test server keeps this file independent of other workers.
 const testUrl = process.env.TEST_DATABASE_URL;
@@ -881,6 +881,112 @@ describe('expenses and financial reports integration', () => {
     expect(activityPdf.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
     expect(activityPdf.rawPayload.toString('latin1')).toContain('Harbor Repair');
     expect(activityPdf.rawPayload.toString('latin1')).toContain('-18.50');
+
+    // Invoice ages use calendar days since issue, not a due date. Backdated rows are
+    // written only in this isolated test database because the API cannot backdate.
+    const ageIds = new Map<number, string>();
+    for (const [index, days] of [0, 30, 31, 60, 61, 90, 91].entries()) {
+      const amount = days === 0 ? '100.01' : '10.01';
+      const row = (await sql<{ id: string }>`INSERT INTO invoices
+        (organization_id, location_id, number, customer_name, customer_tax_exempt, location_name, subtotal, tax_total, total, created_at)
+        VALUES (${orgId}, ${location}, ${9300 + index}, ${days === 0 ? 'Age, "Sample"' : `Age ${days}`}, false, 'Report location',
+          ${amount}::numeric, 0, ${amount}::numeric, (date '1997-05-01' - ${days}::int) + time '23:59:59') RETURNING id`.execute(database)).rows[0];
+      if (!row) throw new Error('Missing invoice age fixture');
+      ageIds.set(days, row.id);
+    }
+    const ageZero = ageIds.get(0);
+    const age31 = ageIds.get(31);
+    if (!ageZero || !age31) throw new Error('Missing age boundary fixture');
+    const ageNegative = await makeReceivable(location, 9310, '10.00', '0.00', 'Negative age', '1997-04-30 12:00:00');
+    const ageSettled = await makeReceivable(location, 9311, '10.00', '0.00', 'Settled age', '1997-04-30 12:00:00');
+    const ageVoided = await makeReceivable(location, 9312, '40.00', '0.00', 'Voided age', '1997-04-30 12:00:00');
+    const ageFuture = await makeReceivable(location, 9313, '50.00', '0.00', 'Future age', '1997-05-02 00:00:00');
+    const ageOther = await makeReceivable(secondLocationId, 9310, '200.00', '0.00', 'Other age', '1997-04-30 12:00:00');
+    await sql`INSERT INTO invoice_payments (organization_id, location_id, invoice_id, amount, method, created_at) VALUES
+      (${orgId}, ${location}, ${ageZero}, 20.01, 'cash', timestamp '1997-05-01 23:59:59'),
+      (${orgId}, ${location}, ${ageZero}, 1.00, 'cash', timestamp '1997-05-02 00:00:00'),
+      (${orgId}, ${location}, ${ageNegative}, 15.01, 'cash', timestamp '1997-05-01 12:00:00'),
+      (${orgId}, ${location}, ${ageSettled}, 10.00, 'cash', timestamp '1997-05-01 12:00:00')`.execute(database);
+    const ageDeposit = (await sql<{ id: string }>`INSERT INTO invoice_deposits
+      (organization_id, location_id, amount, method, created_at)
+      VALUES (${orgId}, ${location}, 100.00, 'cash', timestamp '1997-04-30 12:00:00') RETURNING id`.execute(database)).rows[0];
+    if (!ageDeposit) throw new Error('Missing age deposit');
+    const ageApplication = (await sql<{ id: string }>`INSERT INTO invoice_deposit_applications
+      (organization_id, location_id, deposit_id, invoice_id, amount, created_at)
+      VALUES (${orgId}, ${location}, ${ageDeposit.id}, ${ageZero}, 30.00, timestamp '1997-05-01 23:59:59') RETURNING id`.execute(database)).rows[0];
+    if (!ageApplication) throw new Error('Missing age application');
+    await sql`INSERT INTO invoice_deposit_applications (organization_id, location_id, deposit_id, invoice_id, amount, created_at)
+      VALUES (${orgId}, ${location}, ${ageDeposit.id}, ${ageZero}, 2.00, timestamp '1997-05-02 00:00:00')`.execute(database);
+    await sql`INSERT INTO invoice_deposit_unapplications
+      (organization_id, location_id, application_id, deposit_id, invoice_id, amount, reason, created_at) VALUES
+      (${orgId}, ${location}, ${ageApplication.id}, ${ageDeposit.id}, ${ageZero}, 10.00, 'Age adjustment', timestamp '1997-05-01 23:59:59'),
+      (${orgId}, ${location}, ${ageApplication.id}, ${ageDeposit.id}, ${ageZero}, 4.00, 'Later age adjustment', timestamp '1997-05-02 00:00:00')`.execute(database);
+    await sql`INSERT INTO invoice_voids (organization_id, location_id, invoice_id, reason, created_at) VALUES
+      (${orgId}, ${location}, ${ageVoided}, 'Age void', timestamp '1997-05-01 23:59:59'),
+      (${orgId}, ${location}, ${age31}, 'Later age void', timestamp '1997-05-02 00:00:00')`.execute(database);
+
+    const ageUrl = (asOf: string, suffix = '', home = location) =>
+      `/api/v1/reports/invoice-age${suffix}?location_id=${home}&as_of=${asOf}`;
+    const ageReport = await managerInject({ method: 'GET', url: ageUrl('1997-05-01') });
+    expect(ageReport.statusCode).toBe(200);
+    expect(ageReport.json()).toMatchObject({ location_id: location, as_of: '1997-05-01', positive_total: '120.06', negative_total: '-5.01', net_total: '115.05' });
+    expect(ageReport.json().notes.join(' ')).toMatch(/not days overdue/i);
+    expect(ageReport.json().buckets).toEqual([
+      { bucket: '0-30', amount: '70.01', count: 2 },
+      { bucket: '31-60', amount: '20.02', count: 2 },
+      { bucket: '61-90', amount: '20.02', count: 2 },
+      { bucket: '91+', amount: '10.01', count: 1 },
+      { bucket: 'negative', amount: '-5.01', count: 1 },
+    ]);
+    for (const [days, bucket] of [[0, '0-30'], [30, '0-30'], [31, '31-60'], [60, '31-60'], [61, '61-90'], [90, '61-90'], [91, '91+']] as const) {
+      expect(ageReport.json().rows).toEqual(expect.arrayContaining([expect.objectContaining({ invoice_id: ageIds.get(days), age_days: days, bucket, balance_due: days === 0 ? '60.00' : '10.01' })]));
+    }
+    expect(ageReport.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ invoice_id: ageNegative, bucket: 'negative', balance_due: '-5.01' }),
+      expect.objectContaining({ invoice_id: ageZero, number: '9300', customer_name: 'Age, "Sample"', issued_date: '1997-05-01' }),
+    ]));
+    expect(ageReport.json().rows).toHaveLength(8);
+    expect(ageReport.json().rows.map((row: { invoice_id: string }) => row.invoice_id)).not.toContain(ageSettled);
+    expect(ageReport.json().rows.map((row: { invoice_id: string }) => row.invoice_id)).not.toContain(ageVoided);
+    expect(ageReport.json().rows.map((row: { invoice_id: string }) => row.invoice_id)).not.toContain(ageFuture);
+    expect(ageReport.json().rows.map((row: { invoice_id: string }) => row.invoice_id)).not.toContain(ageOther);
+    const ageAfter = await managerInject({ method: 'GET', url: ageUrl('1997-05-02') });
+    expect(ageAfter.statusCode).toBe(200);
+    expect(ageAfter.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ invoice_id: ageZero, age_days: 1, balance_due: '61.00' }),
+      expect.objectContaining({ invoice_id: ageFuture, age_days: 0, balance_due: '50.00' }),
+    ]));
+    expect(ageAfter.json().rows.map((row: { invoice_id: string }) => row.invoice_id)).not.toContain(age31);
+    const ageOtherReport = await inject({ method: 'GET', url: ageUrl('1997-05-01', '', secondLocationId) });
+    expect(ageOtherReport.statusCode).toBe(200);
+    expect(ageOtherReport.json()).toMatchObject({ positive_total: '200.00', negative_total: '0.00', net_total: '200.00' });
+    expect(ageOtherReport.json().rows).toEqual([expect.objectContaining({ invoice_id: ageOther })]);
+    await expect(invoiceAgeReport(database, { kind: 'session', id: adminUser.id, userId: adminUser.id,
+      orgId: '00000000-0000-4000-8000-000000000001', locationId: location, authMethod: 'password', scopes: [] },
+    { location_id: location, as_of: '1997-05-01' })).rejects.toMatchObject({ status: 404 });
+    for (const suffix of ['', '.csv', '.pdf']) {
+      expect((await managerInject({ method: 'GET', url: ageUrl('1997-02-30', suffix) })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'GET', url: ageUrl('not-a-date', suffix) })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'GET', url: ageUrl('1997-05-01', suffix, secondLocationId) })).statusCode).toBe(403);
+      expect((await counterInject({ method: 'GET', url: ageUrl('1997-05-01', suffix) })).statusCode).toBe(403);
+      expect((await techInject({ method: 'GET', url: ageUrl('1997-05-01', suffix) })).statusCode).toBe(403);
+      expect((await server.inject({ method: 'GET', url: ageUrl('1997-05-01', suffix) })).statusCode).toBe(401);
+    }
+    const ageCsv = await managerInject({ method: 'GET', url: ageUrl('1997-05-01', '.csv') });
+    expect(ageCsv.statusCode).toBe(200);
+    expect(ageCsv.headers['content-type']).toContain('text/csv');
+    expect(ageCsv.body).toContain('"Age, ""Sample"""');
+    expect(ageCsv.body).toContain('120.06');
+    expect(ageCsv.body).toContain('-5.01');
+    expect(ageCsv.body).toContain('115.05');
+    const agePdf = await managerInject({ method: 'GET', url: ageUrl('1997-05-01', '.pdf') });
+    expect(agePdf.statusCode).toBe(200);
+    expect(agePdf.headers['content-type']).toContain('application/pdf');
+    expect(agePdf.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect(agePdf.rawPayload.toString('latin1')).toContain('Harbor Repair');
+    expect(agePdf.rawPayload.toString('latin1')).toContain('120.06');
+    expect(agePdf.rawPayload.toString('latin1')).toContain('-5.01');
+    expect(agePdf.rawPayload.toString('latin1')).toContain('115.05');
 
     // Audit rows exist for expense writes.
     const audit = (await sql<{ action: string }>`SELECT action FROM audit_logs WHERE action IN ('expense.create','expense.void')`.execute(db)).rows.map(row => row.action);

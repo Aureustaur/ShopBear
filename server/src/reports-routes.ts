@@ -5,7 +5,7 @@ import { PlatformError } from './platform.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
-  inventoryValuation, inventoryValuationPdf, invoiceReceivablesCsv, invoiceReceivablesPdf, invoiceReceivablesReport,
+  inventoryValuation, inventoryValuationPdf, invoiceAgeCsv, invoiceAgePdf, invoiceAgeReport, invoiceReceivablesCsv, invoiceReceivablesPdf, invoiceReceivablesReport,
   pnlCsv, pnlPdf, pnlReport, periodQuery,
   storeCreditCsv, storeCreditPdf, storeCreditQuery, storeCreditReport,
   taxActivityCsv, taxActivityPdf, taxActivityReport, taxFilingForms, taxFilingPacket, taxFilingsPdf, taxLiabilityCsv, taxLiabilityPdf, taxLiabilityReport, valuationQuery,
@@ -82,6 +82,16 @@ const invoiceReceivablesResponse = obj({
   location_id: id, as_of: dateString, rows: arrayOf(invoiceReceivablesRow), outstanding_balance: numericString,
   invoice_count: { type: 'integer' }, notes: arrayOf(str),
 }, ['location_id', 'as_of', 'rows', 'outstanding_balance', 'invoice_count', 'notes']);
+const ageBucket = { type: 'string', enum: ['0-30', '31-60', '61-90', '91+', 'negative'] };
+const invoiceAgeRow = obj({
+  invoice_id: id, number: str, customer_name: { type: ['string', 'null'] }, issued_date: dateString,
+  age_days: { type: 'integer', minimum: 0 }, bucket: ageBucket, balance_due: numericString,
+}, ['invoice_id', 'number', 'customer_name', 'issued_date', 'age_days', 'bucket', 'balance_due']);
+const invoiceAgeBucket = obj({ bucket: ageBucket, amount: numericString, count: { type: 'integer', minimum: 0 } }, ['bucket', 'amount', 'count']);
+const invoiceAgeResponse = obj({
+  location_id: id, as_of: dateString, rows: arrayOf(invoiceAgeRow), buckets: arrayOf(invoiceAgeBucket),
+  positive_total: numericString, negative_total: numericString, net_total: numericString, notes: arrayOf(str),
+}, ['location_id', 'as_of', 'rows', 'buckets', 'positive_total', 'negative_total', 'net_total', 'notes']);
 const ecommerceRow = obj({
   source: str, currency_code: str, order_count: { type: 'integer' }, gross_revenue: numericString,
   returned_count: { type: 'integer' }, returned_revenue: numericString, net_revenue: numericString,
@@ -123,6 +133,14 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   });
   app.get('/api/v1/reports/inventory-valuation', { schema: { summary: 'Inventory value at weighted average cost as of a date', querystring: valuationQuerySchema, response: result(valuationResponse) } }, async request =>
     inventoryValuation(db, actorOf(request), valuationQuery.parse(request.query)));
+  app.get('/api/v1/reports/invoice-age', { schema: { summary: 'Invoice balances by age since issue as of a date', querystring: valuationQuerySchema, response: result(invoiceAgeResponse) } }, async request =>
+    invoiceAgeReport(db, actorOf(request), valuationQuery.parse(request.query)));
+  app.get('/api/v1/reports/invoice-age.csv', {
+    schema: { summary: 'Download invoice balances by age as CSV', querystring: valuationQuerySchema, response: { 200: { type: 'string', description: 'Invoice age CSV with metadata, buckets, totals, invoice rows, and notes' }, ...errors } },
+  }, async (request, reply) => {
+    const csv = await invoiceAgeCsv(db, actorOf(request), valuationQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="invoice-age.csv"').send(csv);
+  });
   app.get('/api/v1/reports/invoice-receivables', { schema: { summary: 'Invoice receivables as of a date', querystring: valuationQuerySchema, response: result(invoiceReceivablesResponse) } }, async request =>
     invoiceReceivablesReport(db, actorOf(request), valuationQuery.parse(request.query)));
   app.get('/api/v1/reports/invoice-receivables.csv', {
@@ -252,6 +270,12 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     schema: { summary: 'Download the tax liability report as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
   }, async (request, reply) => {
     const { pdf, filename } = await taxLiabilityPdf(db, actorOf(request), periodQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
+  app.get('/api/v1/reports/invoice-age.pdf', {
+    schema: { summary: 'Download invoice balances by age as a white-label PDF', querystring: valuationQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await invoiceAgePdf(db, actorOf(request), valuationQuery.parse(request.query));
     return sendPdf(reply, pdf, filename);
   });
   app.get('/api/v1/reports/invoice-receivables.pdf', {

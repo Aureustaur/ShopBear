@@ -499,13 +499,10 @@ export async function customerDepositsReport(db: Kysely<unknown>, p: Principal |
   };
 }
 
-// Invoice balances as of a database-session date, based on recorded transactions.
-export async function invoiceReceivablesReport(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<Row> {
-  const actor = await access(db, p, q.location_id);
-  const org = actor.orgId;
-  const loc = q.location_id;
-  const result = (await sql<Row>`WITH cutoff AS (
-      SELECT COALESCE(${q.as_of ?? null}::date, CURRENT_DATE) AS as_of
+// Shared dated invoice balances keep the receivables and invoice age reports consistent.
+function invoiceBalanceCtes(org: string, loc: string, asOf: string | undefined) {
+  return sql`WITH cutoff AS (
+      SELECT COALESCE(${asOf ?? null}::date, CURRENT_DATE) AS as_of
     ), movements AS (
       SELECT invoice_id, 'payments' AS kind, amount FROM invoice_payments, cutoff
         WHERE organization_id=${org} AND location_id=${loc} AND created_at::date <= cutoff.as_of
@@ -529,7 +526,14 @@ export async function invoiceReceivablesReport(db: Kysely<unknown>, p: Principal
       WHERE i.organization_id=${org} AND i.location_id=${loc} AND i.created_at::date <= cutoff.as_of
         AND NOT EXISTS (SELECT 1 FROM invoice_voids v WHERE v.invoice_id=i.id
           AND v.organization_id=${org} AND v.location_id=${loc} AND v.created_at::date <= cutoff.as_of)
-    ), outstanding AS (SELECT * FROM balances WHERE balance_due <> 0)
+    ), outstanding AS (SELECT * FROM balances WHERE balance_due <> 0)`;
+}
+
+// Invoice balances as of a database-session date, based on recorded transactions.
+export async function invoiceReceivablesReport(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<Row> {
+  const actor = await access(db, p, q.location_id);
+  const loc = q.location_id;
+  const result = (await sql<Row>`${invoiceBalanceCtes(actor.orgId, loc, q.as_of)}
     SELECT to_char(cutoff.as_of, 'YYYY-MM-DD') AS as_of,
       COALESCE((SELECT json_agg(json_build_object(
         'invoice_id', invoice_id, 'number', number::text, 'customer_name', customer_name,
@@ -548,6 +552,44 @@ export async function invoiceReceivablesReport(db: Kysely<unknown>, p: Principal
       'Amounts are gross and include tax. Balance due is invoice total minus payments and deposit applications plus deposit unapplications recorded through the as-of date.',
       'Transaction timestamps use database transaction-start time; dates use the database session time zone. Invoices voided on or before the as-of date are excluded.',
       'Negative balances are included and reduce the signed total. This report covers invoice receivables only and is not a complete balance sheet.',
+    ],
+  };
+}
+
+export async function invoiceAgeReport(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<Row> {
+  const actor = await access(db, p, q.location_id);
+  const result = (await sql<Row>`${invoiceBalanceCtes(actor.orgId, q.location_id, q.as_of)}, aged AS (
+      SELECT o.*, (cutoff.as_of - o.issued_date)::int AS age_days,
+        CASE WHEN o.balance_due < 0 THEN 'negative'
+          WHEN cutoff.as_of - o.issued_date <= 30 THEN '0-30'
+          WHEN cutoff.as_of - o.issued_date <= 60 THEN '31-60'
+          WHEN cutoff.as_of - o.issued_date <= 90 THEN '61-90'
+          ELSE '91+' END AS bucket
+      FROM outstanding o CROSS JOIN cutoff
+    ), bucket_order AS (
+      SELECT * FROM (VALUES (1,'0-30'), (2,'31-60'), (3,'61-90'), (4,'91+'), (5,'negative')) AS b(ordinal,bucket)
+    ), bucket_totals AS (
+      SELECT b.ordinal, b.bucket, COALESCE(sum(a.balance_due),0) AS amount, count(a.invoice_id)::int AS count
+      FROM bucket_order b LEFT JOIN aged a ON a.bucket=b.bucket GROUP BY b.ordinal,b.bucket
+    ) SELECT to_char(cutoff.as_of,'YYYY-MM-DD') AS as_of,
+      COALESCE((SELECT json_agg(json_build_object('invoice_id',invoice_id,'number',number::text,
+        'customer_name',customer_name,'issued_date',to_char(issued_date,'YYYY-MM-DD'),
+        'age_days',age_days,'bucket',bucket,'balance_due',balance_due::numeric(30,2)::text)
+        ORDER BY issued_date,number,invoice_id) FROM aged),'[]'::json) AS rows,
+      (SELECT json_agg(json_build_object('bucket',bucket,'amount',amount::numeric(30,2)::text,'count',count)
+        ORDER BY ordinal) FROM bucket_totals) AS buckets,
+      (SELECT COALESCE(sum(balance_due) FILTER (WHERE balance_due > 0),0)::numeric(30,2)::text FROM aged) AS positive_total,
+      (SELECT COALESCE(sum(balance_due) FILTER (WHERE balance_due < 0),0)::numeric(30,2)::text FROM aged) AS negative_total,
+      (SELECT COALESCE(sum(balance_due),0)::numeric(30,2)::text FROM aged) AS net_total
+    FROM cutoff`.execute(db)).rows[0];
+  if (!result) throw new Error('Invoice age totals not returned');
+  return {
+    location_id: q.location_id, as_of: result.as_of, rows: result.rows, buckets: result.buckets,
+    positive_total: result.positive_total, negative_total: result.negative_total, net_total: result.net_total,
+    notes: [
+      'Age is calendar days since issue, not days overdue. Invoices do not have due dates.',
+      'Balances are gross and include tax: invoice total minus payments and deposit applications plus unapplications through the as-of date. Invoices voided by that date are excluded. Negative balances are separate and reduce the signed net total.',
+      'Dates use the database session time zone; timestamps use database transaction-start time, not commit time. This is not a complete balance sheet.',
     ],
   };
 }
@@ -607,6 +649,21 @@ export async function invoiceReceivablesCsv(db: Kysely<unknown>, p: Principal | 
     row.total, row.payments, row.applied, row.unapplied, row.balance_due]);
   const notes = Array.isArray(report.notes) ? report.notes : [];
   for (const note of notes) add(['note', '', note]);
+  return `${lines.join('\n')}\n`;
+}
+
+export async function invoiceAgeCsv(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<string> {
+  const report = await invoiceAgeReport(db, p, q);
+  const lines = ['section,key,value,count,invoice_id,number,customer_name,issued_date,age_days,bucket,balance_due'];
+  const add = (values: unknown[]) => lines.push(values.map(csvCell).join(','));
+  add(['report', 'location_id', report.location_id]);
+  add(['report', 'as_of', report.as_of]);
+  for (const bucket of Array.isArray(report.buckets) ? report.buckets as Row[] : []) add(['bucket', bucket.bucket, bucket.amount, bucket.count]);
+  for (const key of ['positive_total', 'negative_total', 'net_total']) add(['summary', key, report[key]]);
+  for (const row of Array.isArray(report.rows) ? report.rows as Row[] : []) {
+    add(['invoice', '', '', '', row.invoice_id, row.number, row.customer_name, row.issued_date, row.age_days, row.bucket, row.balance_due]);
+  }
+  for (const note of Array.isArray(report.notes) ? report.notes : []) add(['note', '', note]);
   return `${lines.join('\n')}\n`;
 }
 
@@ -1062,6 +1119,37 @@ export async function invoiceReceivablesPdf(db: Kysely<unknown>, p: Principal | 
     pdf: reportPdf({ title: 'Invoice Receivables', subtitle: `As of ${asOf}`, sections }, branding, location),
     filename: `invoice-receivables-${asOf}.pdf`,
   };
+}
+
+export async function invoiceAgePdf(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await invoiceAgeReport(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const rows = Array.isArray(report.rows) ? report.rows as Row[] : [];
+  const buckets = Array.isArray(report.buckets) ? report.buckets as Row[] : [];
+  const notes = Array.isArray(report.notes) ? report.notes.map(note => ({ kind: 'note' as const, text: String(note) })) : [];
+  const asOf = oneLineValue(report.as_of);
+  const sections: PdfSection[] = [
+    { kind: 'heading', text: 'Balances by age since issue' },
+    { kind: 'table', table: {
+      columns: [{ label: 'Days', width: 240 }, { label: 'Invoices', width: 140, align: 'right' }, { label: 'Balance', width: 152, align: 'right' }],
+      rows: buckets.map(row => [oneLineValue(row.bucket), oneLineValue(row.count), oneLineValue(row.amount)]),
+    } },
+    { kind: 'summary', rows: [
+      { label: 'Positive balances', value: oneLineValue(report.positive_total) },
+      { label: 'Negative balances', value: oneLineValue(report.negative_total) },
+      { label: 'Net balance', value: oneLineValue(report.net_total), strong: true },
+    ] },
+    { kind: 'heading', text: 'Invoice balances' },
+    ...(rows.length === 0 ? [{ kind: 'note' as const, text: 'No invoices with a balance as of this date.' }] : [{ kind: 'table' as const, table: {
+      columns: [{ label: 'Invoice', width: 64 }, { label: 'Customer', width: 150 }, { label: 'Issued', width: 76 },
+        { label: 'Age days', width: 65, align: 'right' as const }, { label: 'Group', width: 75 }, { label: 'Balance', width: 102, align: 'right' as const }],
+      rows: rows.map(row => [oneLineValue(row.number), oneLineValue(row.customer_name), oneLineValue(row.issued_date),
+        oneLineValue(row.age_days), oneLineValue(row.bucket), oneLineValue(row.balance_due)]),
+    } }]),
+    ...notes,
+  ];
+  return { pdf: reportPdf({ title: 'Invoice Age', subtitle: `As of ${asOf}`, sections }, branding, location), filename: `invoice-age-${asOf}.pdf` };
 }
 
 export async function cashFlowPdf(db: Kysely<unknown>, p: Principal | null, q: PeriodQuery): Promise<{ pdf: Buffer; filename: string }> {

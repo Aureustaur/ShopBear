@@ -313,6 +313,12 @@ The invoice receivables report shows nonzero invoice balances for the selected l
 
 Dates use the database session time zone. Timestamps use the database transaction-start time. This report is not a complete balance sheet.
 
+## Invoice Age Report
+
+The invoice age report groups positive invoice balances for the selected location and date by calendar days since issue: 0–30, 31–60, 61–90, and 91 or more. Negative balances have a separate signed total and do not reduce the age groups. Zero balances are excluded. The report provides JSON, CSV, and white-label PDF output.
+
+Each balance is the original invoice total including tax, less payments and deposit applications through the selected date, plus deposit unapplications through that date. Invoices voided by that date are excluded. Age is not a due date or a measure of overdue invoices. Dates use the database session time zone, and timestamps use database transaction-start time, not commit time. This is not a complete balance sheet.
+
 ## Tax Filing Forms
 
 The reports page loads sales tax filing worksheets for the selected location and date range. Each form shows invoice taxable sales and tax, POS taxable sales and tax net of refunds, and total tax due. **Open tax filing forms** opens a print-ready, white-label HTML packet with one form per jurisdiction. The worksheets come from frozen invoice and POS tax snapshots and are not official government forms; confirm amounts and format with the tax authority before filing. E-filing and official form layouts are not built.

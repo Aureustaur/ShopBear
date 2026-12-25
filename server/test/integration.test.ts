@@ -619,13 +619,24 @@ describe('migration and health integration', () => {
         '/api/v1/reports/store-credit', '/api/v1/reports/store-credit.csv', '/api/v1/reports/store-credit.pdf',
         '/api/v1/reports/customer-deposits', '/api/v1/reports/customer-deposits.csv', '/api/v1/reports/customer-deposits.pdf',
         '/api/v1/reports/invoice-receivables', '/api/v1/reports/invoice-receivables.csv', '/api/v1/reports/invoice-receivables.pdf',
-        '/api/v1/reports/tax-activity', '/api/v1/reports/tax-activity.csv', '/api/v1/reports/tax-activity.pdf']) {
+        '/api/v1/reports/tax-activity', '/api/v1/reports/tax-activity.csv', '/api/v1/reports/tax-activity.pdf',
+        '/api/v1/reports/invoice-age', '/api/v1/reports/invoice-age.csv', '/api/v1/reports/invoice-age.pdf']) {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       for (const path of ['/api/v1/timeclock/payroll-runs']) {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       const schemas = openapi.json().paths;
+      const invoiceAgeSchema = schemas['/api/v1/reports/invoice-age'].get.responses['200'].content['application/json'].schema;
+      for (const field of ['location_id', 'as_of', 'rows', 'buckets', 'positive_total', 'negative_total', 'net_total', 'notes']) {
+        expect(invoiceAgeSchema.properties).toHaveProperty(field);
+      }
+      for (const field of ['invoice_id', 'number', 'customer_name', 'issued_date', 'age_days', 'bucket', 'balance_due']) {
+        expect(invoiceAgeSchema.properties.rows.items.properties).toHaveProperty(field);
+      }
+      for (const field of ['bucket', 'amount', 'count']) {
+        expect(invoiceAgeSchema.properties.buckets.items.properties).toHaveProperty(field);
+      }
       const taxActivitySchema = schemas['/api/v1/reports/tax-activity'].get.responses['200'].content['application/json'].schema;
       for (const field of ['location_id', 'from', 'to', 'rows', 'total_net_tax', 'notes']) {
         expect(taxActivitySchema.properties).toHaveProperty(field);

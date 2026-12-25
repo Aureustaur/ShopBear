@@ -274,7 +274,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           <label className="field">Tax amount<input inputMode="decimal" value={draft.tax_amount} onChange={event => setDraft({ ...draft, tax_amount: event.target.value })} /></label>
           <button type="submit" disabled={busy}>Add expense</button>
         </form>}
-        <table>
+        <div className="table-wrap" role="region" aria-label="Expenses table" tabIndex={0}><table>
           <thead><tr><th>Date</th><th>Vendor</th><th>Category</th><th>Description</th><th>Amount</th><th>Tax</th><th>Status</th><th></th></tr></thead>
           <tbody>{expenses.map(expense => <Fragment key={expense.id}>
             <tr>
@@ -313,7 +313,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
               }} />
             </td></tr>}
           </Fragment>)}</tbody>
-        </table>
+        </table></div>
       </>}
 
       {canExpenseWrite && <>
@@ -333,7 +333,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
         <div className="toolbar">
           <button type="button" disabled={busy || !locationId} onClick={() => void postDueRecurring()}>Post due expenses</button>
         </div>
-        {recurring.length === 0 ? <p>No recurring expenses.</p> : <table>
+        {recurring.length === 0 ? <p>No recurring expenses.</p> : <div className="table-wrap" role="region" aria-label="Recurring expenses table" tabIndex={0}><table>
           <thead><tr><th>Next due</th><th>Frequency</th><th>Vendor</th><th>Category</th><th>Description</th><th>Amount</th><th>Tax</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody>{recurring.map(schedule => <tr key={schedule.id}>
             <td>{schedule.next_due_date}</td><td>{schedule.frequency}</td><td>{schedule.vendor_name ?? '-'}</td><td>{schedule.category}</td>
@@ -341,7 +341,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <td>{schedule.is_active ? 'Active' : 'Paused'}</td>
             <td><button type="button" className="secondary" disabled={busy} onClick={() => void toggleRecurring(schedule)}>{schedule.is_active ? 'Pause' : 'Resume'}</button></td>
           </tr>)}</tbody>
-        </table>}
+        </table></div>}
       </>}
 
       {canReports && <>
@@ -383,12 +383,12 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <dt>Net</dt><dd>{accrualPnl.net}</dd>
           </dl>
           <h4>Expenses by category</h4>
-          {accrualPnl.expenses_by_category.length === 0 ? <p>No expenses in this period.</p> : <table>
+          {accrualPnl.expenses_by_category.length === 0 ? <p>No expenses in this period.</p> : <div className="table-wrap" role="region" aria-label="Expenses by category table" tabIndex={0}><table>
             <thead><tr><th>Category</th><th>Amount</th><th>Count</th></tr></thead>
             <tbody>{accrualPnl.expenses_by_category.map(row => <tr key={row.category}>
               <td>{row.category}</td><td>{row.amount}</td><td>{row.count}</td>
             </tr>)}</tbody>
-          </table>}
+          </table></div>}
           <p>{accrualPnl.notes.join(' ')}</p>
         </section>}
         {cashFlow && <section aria-label="Cash flow">
@@ -437,18 +437,18 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
         </section>}
         {tax && <section aria-label="Tax liability">
           <h3>Tax liability by jurisdiction</h3>
-          <table>
+          <div className="table-wrap" role="region" aria-label="Tax liability table" tabIndex={0}><table>
             <thead><tr><th>Level</th><th>Jurisdiction</th><th>Rate</th><th>Invoice tax</th><th>POS tax (net)</th><th>Taxable base</th><th>Tax collected</th><th>Invoices</th><th>POS sales</th></tr></thead>
             <tbody>{tax.rows.map(row => <tr key={`${row.jurisdiction_level}-${row.jurisdiction_name}-${row.rate}`}>
               <td>{row.jurisdiction_level}</td><td>{row.jurisdiction_name}</td><td>{row.rate}</td><td>{row.invoice_tax_collected}</td><td>{row.pos_tax_collected}</td><td>{row.taxable_base}</td><td>{row.tax_collected}</td><td>{row.invoice_count}</td><td>{row.pos_sale_count}</td>
             </tr>)}</tbody>
-          </table>
+          </table></div>
           <p>Total: {tax.total_tax_collected}. {tax.note}</p>
         </section>}
         {filings && <section aria-label="Tax filing forms">
           <h3>Sales tax filing forms</h3>
           {filings.forms.length === 0 ? <p>No tax collected in this period.</p> :
-            <table>
+            <div className="table-wrap" role="region" aria-label="Sales tax filing forms table" tabIndex={0}><table>
               <thead><tr><th>Level</th><th>Jurisdiction</th><th>Rate</th><th>Invoice taxable sales</th><th>Invoice tax</th><th>POS taxable sales (net)</th><th>POS tax (net)</th><th>Total taxable sales</th><th>Total tax due</th></tr></thead>
               <tbody>{filings.forms.map(form => <tr key={`${form.jurisdiction_level}-${form.jurisdiction_name}-${form.rate}`}>
                 <td>{form.jurisdiction_level}</td><td>{form.jurisdiction_name}</td><td>{form.rate}</td>
@@ -456,19 +456,19 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
                 <td>{form.pos_taxable_base}</td><td>{form.pos_tax_collected}</td>
                 <td>{form.taxable_base}</td><td>{form.tax_collected}</td>
               </tr>)}</tbody>
-            </table>}
+            </table></div>}
           <p>{filings.form_count} filing form(s). Total tax due: {filings.total_tax_collected}. {filings.note}</p>
         </section>}
         <h3>Inventory valuation</h3>
         <label className="field">As of<input type="date" value={asOf} onChange={event => setAsOf(event.target.value)} /></label>
         <button type="button" onClick={() => void loadReports()} disabled={busy}>Refresh valuation</button>
         {valuation && <section aria-label="Inventory valuation">
-          <table>
+          <div className="table-wrap" role="region" aria-label="Inventory valuation table" tabIndex={0}><table>
             <thead><tr><th>SKU</th><th>Name</th><th>Quantity</th><th>Average cost</th><th>Serialized units</th><th>Value</th></tr></thead>
             <tbody>{valuation.rows.map(row => <tr key={row.sku}>
               <td>{row.sku}</td><td>{row.name}</td><td>{row.bulk_quantity}</td><td>{row.average_cost}</td><td>{row.serialized_units}</td><td>{row.value}</td>
             </tr>)}</tbody>
-          </table>
+          </table></div>
           <p>Total value: {valuation.total_value}. {valuation.method}</p>
         </section>}
       </>}

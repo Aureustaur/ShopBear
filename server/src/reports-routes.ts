@@ -5,7 +5,8 @@ import { PlatformError } from './platform.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
-  inventoryValuation, inventoryValuationPdf, pnlCsv, pnlPdf, pnlReport, periodQuery,
+  inventoryValuation, inventoryValuationPdf, invoiceReceivablesCsv, invoiceReceivablesPdf, invoiceReceivablesReport,
+  pnlCsv, pnlPdf, pnlReport, periodQuery,
   storeCreditCsv, storeCreditPdf, storeCreditQuery, storeCreditReport,
   taxFilingForms, taxFilingPacket, taxFilingsPdf, taxLiabilityCsv, taxLiabilityPdf, taxLiabilityReport, valuationQuery,
 } from './reports.js';
@@ -65,6 +66,14 @@ const customerDepositsResponse = obj({
   refunded_count: { type: 'integer' }, notes: arrayOf(str),
 }, ['location_id', 'from', 'to', 'opening_balance', 'received', 'applied', 'unapplied', 'refunded',
   'closing_balance', 'received_count', 'applied_count', 'unapplied_count', 'refunded_count', 'notes']);
+const invoiceReceivablesRow = obj({
+  invoice_id: id, number: str, customer_name: { type: ['string', 'null'] }, issued_date: dateString,
+  total: numericString, payments: numericString, applied: numericString, unapplied: numericString, balance_due: numericString,
+}, ['invoice_id', 'number', 'customer_name', 'issued_date', 'total', 'payments', 'applied', 'unapplied', 'balance_due']);
+const invoiceReceivablesResponse = obj({
+  location_id: id, as_of: dateString, rows: arrayOf(invoiceReceivablesRow), outstanding_balance: numericString,
+  invoice_count: { type: 'integer' }, notes: arrayOf(str),
+}, ['location_id', 'as_of', 'rows', 'outstanding_balance', 'invoice_count', 'notes']);
 const ecommerceRow = obj({
   source: str, currency_code: str, order_count: { type: 'integer' }, gross_revenue: numericString,
   returned_count: { type: 'integer' }, returned_revenue: numericString, net_revenue: numericString,
@@ -98,6 +107,14 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     taxLiabilityReport(db, actorOf(request), periodQuery.parse(request.query)));
   app.get('/api/v1/reports/inventory-valuation', { schema: { summary: 'Inventory value at weighted average cost as of a date', querystring: valuationQuerySchema, response: result(valuationResponse) } }, async request =>
     inventoryValuation(db, actorOf(request), valuationQuery.parse(request.query)));
+  app.get('/api/v1/reports/invoice-receivables', { schema: { summary: 'Invoice receivables as of a date', querystring: valuationQuerySchema, response: result(invoiceReceivablesResponse) } }, async request =>
+    invoiceReceivablesReport(db, actorOf(request), valuationQuery.parse(request.query)));
+  app.get('/api/v1/reports/invoice-receivables.csv', {
+    schema: { summary: 'Download invoice receivables as CSV', querystring: valuationQuerySchema, response: { 200: { type: 'string', description: 'Invoice receivables CSV with metadata, summary, invoice rows, and notes' }, ...errors } },
+  }, async (request, reply) => {
+    const csv = await invoiceReceivablesCsv(db, actorOf(request), valuationQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="invoice-receivables.csv"').send(csv);
+  });
   app.get('/api/v1/reports/tax-filings', {
     schema: { summary: 'Sales tax filing forms by jurisdiction for a filing period', querystring: filingQuerySchema, response: result(filingFormsResponse) },
   }, async request => taxFilingForms(db, actorOf(request), filingQuery.parse(request.query)));
@@ -213,6 +230,12 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     schema: { summary: 'Download the tax liability report as a white-label PDF', querystring: periodQuerySchema, response: pdfResponse },
   }, async (request, reply) => {
     const { pdf, filename } = await taxLiabilityPdf(db, actorOf(request), periodQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
+  app.get('/api/v1/reports/invoice-receivables.pdf', {
+    schema: { summary: 'Download invoice receivables as a white-label PDF', querystring: valuationQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await invoiceReceivablesPdf(db, actorOf(request), valuationQuery.parse(request.query));
     return sendPdf(reply, pdf, filename);
   });
   app.get('/api/v1/reports/inventory-valuation.pdf', {

@@ -448,6 +448,59 @@ export async function customerDepositsReport(db: Kysely<unknown>, p: Principal |
   };
 }
 
+// Invoice balances as of a database-session date, based on recorded transactions.
+export async function invoiceReceivablesReport(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<Row> {
+  const actor = await access(db, p, q.location_id);
+  const org = actor.orgId;
+  const loc = q.location_id;
+  const result = (await sql<Row>`WITH cutoff AS (
+      SELECT COALESCE(${q.as_of ?? null}::date, CURRENT_DATE) AS as_of
+    ), movements AS (
+      SELECT invoice_id, 'payments' AS kind, amount FROM invoice_payments, cutoff
+        WHERE organization_id=${org} AND location_id=${loc} AND created_at::date <= cutoff.as_of
+      UNION ALL
+      SELECT invoice_id, 'applied', amount FROM invoice_deposit_applications, cutoff
+        WHERE organization_id=${org} AND location_id=${loc} AND created_at::date <= cutoff.as_of
+      UNION ALL
+      SELECT invoice_id, 'unapplied', amount FROM invoice_deposit_unapplications, cutoff
+        WHERE organization_id=${org} AND location_id=${loc} AND created_at::date <= cutoff.as_of
+    ), totals AS (
+      SELECT invoice_id,
+        COALESCE(sum(amount) FILTER (WHERE kind='payments'), 0) AS payments,
+        COALESCE(sum(amount) FILTER (WHERE kind='applied'), 0) AS applied,
+        COALESCE(sum(amount) FILTER (WHERE kind='unapplied'), 0) AS unapplied
+      FROM movements GROUP BY invoice_id
+    ), balances AS (
+      SELECT i.id AS invoice_id, i.number, i.customer_name, i.created_at::date AS issued_date, i.total,
+        COALESCE(t.payments, 0) AS payments, COALESCE(t.applied, 0) AS applied, COALESCE(t.unapplied, 0) AS unapplied,
+        i.total - COALESCE(t.payments, 0) - COALESCE(t.applied, 0) + COALESCE(t.unapplied, 0) AS balance_due
+      FROM invoices i CROSS JOIN cutoff LEFT JOIN totals t ON t.invoice_id=i.id
+      WHERE i.organization_id=${org} AND i.location_id=${loc} AND i.created_at::date <= cutoff.as_of
+        AND NOT EXISTS (SELECT 1 FROM invoice_voids v WHERE v.invoice_id=i.id
+          AND v.organization_id=${org} AND v.location_id=${loc} AND v.created_at::date <= cutoff.as_of)
+    ), outstanding AS (SELECT * FROM balances WHERE balance_due <> 0)
+    SELECT to_char(cutoff.as_of, 'YYYY-MM-DD') AS as_of,
+      COALESCE((SELECT json_agg(json_build_object(
+        'invoice_id', invoice_id, 'number', number::text, 'customer_name', customer_name,
+        'issued_date', to_char(issued_date, 'YYYY-MM-DD'), 'total', total::numeric(30,2)::text,
+        'payments', payments::numeric(30,2)::text, 'applied', applied::numeric(30,2)::text,
+        'unapplied', unapplied::numeric(30,2)::text, 'balance_due', balance_due::numeric(30,2)::text
+      ) ORDER BY issued_date, number, invoice_id) FROM outstanding), '[]'::json) AS rows,
+      (SELECT COALESCE(sum(balance_due), 0)::numeric(30,2)::text FROM outstanding) AS outstanding_balance,
+      (SELECT count(*)::int FROM outstanding) AS invoice_count
+    FROM cutoff`.execute(db)).rows[0];
+  if (!result) throw new Error('Invoice receivables not returned');
+  return {
+    location_id: loc, as_of: result.as_of, rows: result.rows,
+    outstanding_balance: result.outstanding_balance, invoice_count: result.invoice_count,
+    notes: [
+      'Amounts are gross and include tax. Balance due is invoice total minus payments and deposit applications plus deposit unapplications recorded through the as-of date.',
+      'Transaction timestamps use database transaction-start time; dates use the database session time zone. Invoices voided on or before the as-of date are excluded.',
+      'Negative balances are included and reduce the signed total. This report covers invoice receivables only and is not a complete balance sheet.',
+    ],
+  };
+}
+
 // CSV export helper: quotes commas, quotes, and newlines, and blocks spreadsheet formulas in text cells.
 export function csvCell(value: unknown): string {
   let text = value === null || value === undefined ? '' : String(value);
@@ -487,6 +540,22 @@ export async function customerDepositsCsv(db: Kysely<unknown>, p: Principal | nu
   add('summary', 'closing_balance', report.closing_balance);
   const notes = Array.isArray(report.notes) ? report.notes : [];
   for (const note of notes) add('note', '', note);
+  return `${lines.join('\n')}\n`;
+}
+
+export async function invoiceReceivablesCsv(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<string> {
+  const report = await invoiceReceivablesReport(db, p, q);
+  const lines = ['section,key,value,invoice_id,number,customer_name,issued_date,total,payments,applied,unapplied,balance_due'];
+  const add = (values: unknown[]) => lines.push(values.map(csvCell).join(','));
+  add(['report', 'location_id', report.location_id]);
+  add(['report', 'as_of', report.as_of]);
+  add(['summary', 'outstanding_balance', report.outstanding_balance]);
+  add(['summary', 'invoice_count', report.invoice_count]);
+  const rows = Array.isArray(report.rows) ? report.rows as Row[] : [];
+  for (const row of rows) add(['invoice', '', '', row.invoice_id, row.number, row.customer_name, row.issued_date,
+    row.total, row.payments, row.applied, row.unapplied, row.balance_due]);
+  const notes = Array.isArray(report.notes) ? report.notes : [];
+  for (const note of notes) add(['note', '', note]);
   return `${lines.join('\n')}\n`;
 }
 
@@ -859,6 +928,39 @@ export async function customerDepositsPdf(db: Kysely<unknown>, p: Principal | nu
   return {
     pdf: reportPdf({ title: 'Customer Deposit Activity', subtitle: `Period ${rangeLabel(q.from, q.to, 'All dates')}`, sections }, branding, location),
     filename: `customer-deposits-${q.from ?? 'all'}-${q.to ?? 'all'}.pdf`,
+  };
+}
+
+export async function invoiceReceivablesPdf(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await invoiceReceivablesReport(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const rows = Array.isArray(report.rows) ? report.rows as Row[] : [];
+  const notes = Array.isArray(report.notes) ? report.notes.map(note => ({ kind: 'note' as const, text: String(note) })) : [];
+  const asOf = oneLineValue(report.as_of);
+  const sections: PdfSection[] = [
+    { kind: 'heading', text: 'Summary' },
+    { kind: 'summary', rows: [
+      { label: 'Invoices with a balance', value: oneLineValue(report.invoice_count) },
+      { label: 'Outstanding balance', value: oneLineValue(report.outstanding_balance), strong: true },
+    ] },
+    { kind: 'heading', text: 'Invoice balances' },
+    ...(rows.length === 0 ? [{ kind: 'note' as const, text: 'No invoices with a balance as of this date.' }]
+      : [{ kind: 'table' as const, table: {
+        columns: [
+          { label: 'Invoice', width: 55 }, { label: 'Customer', width: 85 }, { label: 'Issued', width: 60 },
+          { label: 'Total', width: 66, align: 'right' as const }, { label: 'Payments', width: 66, align: 'right' as const },
+          { label: 'Applied', width: 66, align: 'right' as const }, { label: 'Unapplied', width: 66, align: 'right' as const },
+          { label: 'Balance', width: 68, align: 'right' as const },
+        ],
+        rows: rows.map(row => [oneLineValue(row.number), oneLineValue(row.customer_name), oneLineValue(row.issued_date),
+          oneLineValue(row.total), oneLineValue(row.payments), oneLineValue(row.applied), oneLineValue(row.unapplied), oneLineValue(row.balance_due)]),
+      } }]),
+    ...notes,
+  ];
+  return {
+    pdf: reportPdf({ title: 'Invoice Receivables', subtitle: `As of ${asOf}`, sections }, branding, location),
+    filename: `invoice-receivables-${asOf}.pdf`,
   };
 }
 

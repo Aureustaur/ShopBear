@@ -39,6 +39,13 @@ type FilingForms = {
 };
 type ValuationRow = { sku: string; name: string; bulk_quantity: string; average_cost: string; serialized_units: number; value: string };
 type Valuation = { rows: ValuationRow[]; total_value: string; method: string };
+type InvoiceReceivableRow = {
+  invoice_id: string; number: string; customer_name: string | null; issued_date: string; total: string;
+  payments: string; applied: string; unapplied: string; balance_due: string;
+};
+type InvoiceReceivables = {
+  location_id: string; as_of: string; rows: InvoiceReceivableRow[]; outstanding_balance: string; invoice_count: number; notes: string[];
+};
 type RecurringExpense = {
   id: string; vendor_name: string | null; category: string; description: string; amount: string; tax_amount: string;
   frequency: string; next_due_date: string; is_active: boolean;
@@ -128,6 +135,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [customerDeposits, setCustomerDeposits] = useState<CustomerDeposits | null>(null);
   const [filings, setFilings] = useState<FilingForms | null>(null);
   const [valuation, setValuation] = useState<Valuation | null>(null);
+  const [receivables, setReceivables] = useState<InvoiceReceivables | null>(null);
   const [asOf, setAsOf] = useState(today());
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -245,7 +253,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   async function loadReports() {
     if (!locationId) return;
     await run(async () => {
-      const [p, a, t, f, c, e, s, d] = await Promise.all([
+      const [p, a, t, f, c, e, s, d, r] = await Promise.all([
         request<Pnl>(`/api/v1/reports/pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<Pnl>(`/api/v1/reports/accrual-pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<TaxReport>(`/api/v1/reports/tax-liability?location_id=${locationId}&from=${from}&to=${to}`),
@@ -254,8 +262,9 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
         request<EcommerceRevenue>(`/api/v1/reports/ecommerce-revenue?location_id=${locationId}&from=${from}&to=${to}`),
         request<StoreCredit>(`/api/v1/reports/store-credit?location_id=${locationId}&from=${from}&to=${to}`),
         request<CustomerDeposits>(`/api/v1/reports/customer-deposits?location_id=${locationId}&from=${from}&to=${to}`),
+        request<InvoiceReceivables>(`/api/v1/reports/invoice-receivables?location_id=${locationId}&as_of=${asOf}`),
       ]);
-      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e); setStoreCredit(s); setCustomerDeposits(d);
+      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e); setStoreCredit(s); setCustomerDeposits(d); setReceivables(r);
       setValuation(await request<Valuation>(`/api/v1/reports/inventory-valuation?location_id=${locationId}&as_of=${asOf}`));
     });
   }
@@ -359,6 +368,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
           {locationId && <a href={`/api/v1/reports/store-credit.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download store credit CSV</a>}
           {locationId && <a href={`/api/v1/reports/customer-deposits.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download customer deposits CSV</a>}
+          {locationId && <a href={`/api/v1/reports/invoice-receivables.csv?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download invoice receivables CSV</a>}
           {locationId && <a href={`/api/v1/reports/ecommerce-revenue.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax CSV</a>}
           {locationId && <a href={`/api/v1/reports/tax-filings/print?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`} target="_blank" rel="noopener noreferrer">Open tax filing forms</a>}
@@ -367,6 +377,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {locationId && <a href={`/api/v1/reports/cash-flow.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow PDF</a>}
           {locationId && <a href={`/api/v1/reports/store-credit.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download store credit PDF</a>}
           {locationId && <a href={`/api/v1/reports/customer-deposits.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download customer deposits PDF</a>}
+          {locationId && <a href={`/api/v1/reports/invoice-receivables.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download invoice receivables PDF</a>}
           {locationId && <a href={`/api/v1/reports/ecommerce-revenue.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download e-commerce PDF</a>}
           {locationId && <a href={`/api/v1/reports/tax-liability.pdf?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download tax PDF</a>}
           {locationId && <a href={`/api/v1/reports/inventory-valuation.pdf?location_id=${encodeURIComponent(locationId)}&as_of=${asOf}`}>Download valuation PDF</a>}
@@ -483,9 +494,26 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             </table></div>}
           <p>{filings.form_count} filing form(s). Total tax due: {filings.total_tax_collected}. {filings.note}</p>
         </section>}
-        <h3>Inventory valuation</h3>
+        <h3>Reports as of a date</h3>
         <label className="field">As of<input type="date" value={asOf} onChange={event => setAsOf(event.target.value)} /></label>
-        <button type="button" onClick={() => void loadReports()} disabled={busy}>Refresh valuation</button>
+        <button type="button" onClick={() => void loadReports()} disabled={busy}>Refresh reports</button>
+        {receivables && receivables.location_id === locationId && <section aria-label="Invoice receivables">
+          <h3>Invoice receivables</h3>
+          <p>As of {receivables.as_of}</p>
+          <dl>
+            <dt>Outstanding balance</dt><dd>{receivables.outstanding_balance}</dd>
+            <dt>Invoices</dt><dd>{receivables.invoice_count}</dd>
+          </dl>
+          {receivables.rows.length === 0 ? <p>No outstanding invoices as of this date.</p> : <div className="table-wrap" role="region" aria-label="Invoice receivables table" tabIndex={0}><table>
+            <thead><tr><th>Invoice</th><th>Customer</th><th>Issued</th><th>Total</th><th>Payments</th><th>Deposits applied</th><th>Deposits unapplied</th><th>Balance due</th></tr></thead>
+            <tbody>{receivables.rows.map(row => <tr key={row.invoice_id}>
+              <td>{row.number}</td><td>{row.customer_name ?? 'Walk-in'}</td><td>{row.issued_date}</td><td>{row.total}</td>
+              <td>{row.payments}</td><td>{row.applied}</td><td>{row.unapplied}</td><td>{row.balance_due}</td>
+            </tr>)}</tbody>
+          </table></div>}
+          <p>{receivables.notes.join(' ')}</p>
+        </section>}
+        <h3>Inventory valuation</h3>
         {valuation && <section aria-label="Inventory valuation">
           <div className="table-wrap" role="region" aria-label="Inventory valuation table" tabIndex={0}><table>
             <thead><tr><th>SKU</th><th>Name</th><th>Quantity</th><th>Average cost</th><th>Serialized units</th><th>Value</th></tr></thead>

@@ -617,13 +617,21 @@ describe('migration and health integration', () => {
       }
       for (const path of ['/api/v1/reports/accrual-pnl', '/api/v1/reports/accrual-pnl.csv', '/api/v1/reports/accrual-pnl.pdf',
         '/api/v1/reports/store-credit', '/api/v1/reports/store-credit.csv', '/api/v1/reports/store-credit.pdf',
-        '/api/v1/reports/customer-deposits', '/api/v1/reports/customer-deposits.csv', '/api/v1/reports/customer-deposits.pdf']) {
+        '/api/v1/reports/customer-deposits', '/api/v1/reports/customer-deposits.csv', '/api/v1/reports/customer-deposits.pdf',
+        '/api/v1/reports/invoice-receivables', '/api/v1/reports/invoice-receivables.csv', '/api/v1/reports/invoice-receivables.pdf']) {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       for (const path of ['/api/v1/timeclock/payroll-runs']) {
         expect(openapi.json().paths).toHaveProperty(path);
       }
       const schemas = openapi.json().paths;
+      const receivableSchema = schemas['/api/v1/reports/invoice-receivables'].get.responses['200'].content['application/json'].schema;
+      for (const field of ['location_id', 'as_of', 'rows', 'outstanding_balance', 'invoice_count', 'notes']) {
+        expect(receivableSchema.properties).toHaveProperty(field);
+      }
+      for (const field of ['invoice_id', 'number', 'customer_name', 'issued_date', 'total', 'payments', 'applied', 'unapplied', 'balance_due']) {
+        expect(receivableSchema.properties.rows.items.properties).toHaveProperty(field);
+      }
       expect(schemas['/api/v1/branding'].get.responses['200'].content['application/json'].schema.properties).not.toHaveProperty('tax_id');
       expect(schemas['/api/v1/settings/branding'].get.responses['200'].content['application/json'].schema.properties).toHaveProperty('tax_id');
       for (const [path,method,status] of [['/api/v1/auth/login','post','200'],['/api/v1/auth/me','get','200'],['/api/v1/users','get','200'],['/api/v1/users','post','201'],['/api/v1/api-keys','get','200'],['/api/v1/api-keys','post','201']] as const) {

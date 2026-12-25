@@ -8,7 +8,7 @@ import { createDatabase } from '../src/database.js';
 import { migrate } from '../src/migrations.js';
 import { seed } from '../src/seed.js';
 import { createFirstAdmin } from '../src/first-admin.js';
-import { storeCreditReport } from '../src/reports.js';
+import { invoiceReceivablesReport, storeCreditReport } from '../src/reports.js';
 
 // A new database on the dedicated test server keeps this file independent of other workers.
 const testUrl = process.env.TEST_DATABASE_URL;
@@ -536,6 +536,111 @@ describe('expenses and financial reports integration', () => {
     expect(depositPdf.rawPayload.toString('latin1')).toContain('Harbor Repair');
     expect(depositPdf.rawPayload.toString('latin1')).toContain('70.00');
     expect(depositPdf.rawPayload.toString('latin1')).toContain('97.00');
+
+    // Invoice receivables are reconstructed from dated records, not current balances.
+    // These backdated fixtures exist only in the isolated test database.
+    const makeReceivable = async (home: string, number: number, subtotal: string, tax: string, name: string, date: string) => {
+      const row = (await sql<{ id: string }>`INSERT INTO invoices
+        (organization_id, location_id, number, customer_name, customer_tax_exempt, location_name, subtotal, tax_total, total, created_at)
+        VALUES (${orgId}, ${home}, ${number}, ${name}, false, 'Report location', ${subtotal}::numeric, ${tax}::numeric,
+          ${subtotal}::numeric + ${tax}::numeric, ${date}::timestamptz) RETURNING id`.execute(database)).rows[0];
+      if (!row) throw new Error('Missing receivables invoice');
+      return row.id;
+    };
+    const receivableId = await makeReceivable(location, 9101, '100.00', '10.00', 'Smith, "Alex"', '1999-02-10 12:00:00+00');
+    const overpaidId = await makeReceivable(location, 9102, '20.00', '0.00', 'Overpaid', '1999-02-10 12:00:00+00');
+    const settledId = await makeReceivable(location, 9103, '10.00', '0.00', 'Settled', '1999-02-10 12:00:00+00');
+    const futureId = await makeReceivable(location, 9104, '50.00', '0.00', 'Future', '1999-02-21 00:00:00');
+    await makeReceivable(secondLocationId, 9101, '300.00', '0.00', 'Other location', '1999-02-10 12:00:00+00');
+    await sql`INSERT INTO invoice_payments (organization_id, location_id, invoice_id, amount, method, created_at) VALUES
+      (${orgId}, ${location}, ${receivableId}, 20.00, 'cash', '1999-02-20 23:59:59'),
+      (${orgId}, ${location}, ${receivableId}, 10.00, 'cash', '1999-02-21 00:00:00'),
+      (${orgId}, ${location}, ${overpaidId}, 25.00, 'cash', '1999-02-10 12:00:00+00'),
+      (${orgId}, ${location}, ${settledId}, 10.00, 'cash', '1999-02-10 12:00:00+00')`.execute(database);
+    const receivableDeposit = (await sql<{ id: string }>`INSERT INTO invoice_deposits
+      (organization_id, location_id, amount, method, created_at)
+      VALUES (${orgId}, ${location}, 100.00, 'cash', '1999-02-10 12:00:00+00') RETURNING id`.execute(database)).rows[0];
+    if (!receivableDeposit) throw new Error('Missing receivables deposit');
+    const receivableApplication = (await sql<{ id: string }>`INSERT INTO invoice_deposit_applications
+      (organization_id, location_id, deposit_id, invoice_id, amount, created_at)
+      VALUES (${orgId}, ${location}, ${receivableDeposit.id}, ${receivableId}, 30.00, '1999-02-20 23:59:59') RETURNING id`.execute(database)).rows[0];
+    if (!receivableApplication) throw new Error('Missing receivables application');
+    await sql`INSERT INTO invoice_deposit_applications (organization_id, location_id, deposit_id, invoice_id, amount, created_at)
+      VALUES (${orgId}, ${location}, ${receivableDeposit.id}, ${receivableId}, 5.00, '1999-02-21 00:00:00')`.execute(database);
+    await sql`INSERT INTO invoice_deposit_unapplications
+      (organization_id, location_id, application_id, deposit_id, invoice_id, amount, reason, created_at) VALUES
+      (${orgId}, ${location}, ${receivableApplication.id}, ${receivableDeposit.id}, ${receivableId}, 10.00, 'Adjustment', '1999-02-20 23:59:59'),
+      (${orgId}, ${location}, ${receivableApplication.id}, ${receivableDeposit.id}, ${receivableId}, 2.00, 'Later adjustment', '1999-02-21 00:00:00')`.execute(database);
+    await sql`INSERT INTO invoice_voids (organization_id, location_id, invoice_id, reason, created_at)
+      VALUES (${orgId}, ${location}, ${receivableId}, 'Later void', '1999-02-22 00:00:00')`.execute(database);
+
+    const receivableUrl = (asOf: string, suffix = '', home = location) =>
+      `/api/v1/reports/invoice-receivables${suffix}?location_id=${home}&as_of=${asOf}`;
+    const beforeInvoices = await managerInject({ method: 'GET', url: receivableUrl('1999-02-09') });
+    expect(beforeInvoices.statusCode).toBe(200);
+    expect(beforeInvoices.json()).toMatchObject({ as_of: '1999-02-09', rows: [], invoice_count: 0, outstanding_balance: '0.00' });
+    const beforeActivity = await managerInject({ method: 'GET', url: receivableUrl('1999-02-19') });
+    expect(beforeActivity.statusCode).toBe(200);
+    expect(beforeActivity.json()).toMatchObject({ invoice_count: 2, outstanding_balance: '105.00' });
+    expect(beforeActivity.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ invoice_id: receivableId, payments: '0.00', applied: '0.00', unapplied: '0.00', balance_due: '110.00' }),
+    ]));
+    const receivables = await managerInject({ method: 'GET', url: receivableUrl('1999-02-20') });
+    expect(receivables.statusCode).toBe(200);
+    expect(receivables.json()).toMatchObject({ location_id: location, as_of: '1999-02-20', invoice_count: 2, outstanding_balance: '65.00' });
+    expect(receivables.json().notes).toEqual(expect.arrayContaining([expect.any(String)]));
+    expect(receivables.json().rows).toHaveLength(2);
+    expect(receivables.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ invoice_id: receivableId, number: '9101', customer_name: 'Smith, "Alex"', issued_date: '1999-02-10',
+        total: '110.00', payments: '20.00', applied: '30.00', unapplied: '10.00', balance_due: '70.00' }),
+      expect.objectContaining({ invoice_id: overpaidId, number: '9102', total: '20.00', payments: '25.00', balance_due: '-5.00' }),
+    ]));
+    expect(receivables.json().rows.map((row: { invoice_id: string }) => row.invoice_id)).not.toContain(settledId);
+    expect(receivables.json().rows.map((row: { invoice_id: string }) => row.invoice_id)).not.toContain(futureId);
+    const nextDay = await managerInject({ method: 'GET', url: receivableUrl('1999-02-21') });
+    expect(nextDay.statusCode).toBe(200);
+    expect(nextDay.json()).toMatchObject({ invoice_count: 3, outstanding_balance: '102.00' });
+    expect(nextDay.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ invoice_id: receivableId, payments: '30.00', applied: '35.00', unapplied: '12.00', balance_due: '57.00' }),
+      expect.objectContaining({ invoice_id: futureId, balance_due: '50.00' }),
+    ]));
+    const receivablesAfterVoid = await managerInject({ method: 'GET', url: receivableUrl('1999-02-22') });
+    expect(receivablesAfterVoid.statusCode).toBe(200);
+    expect(receivablesAfterVoid.json()).toMatchObject({ invoice_count: 2, outstanding_balance: '45.00' });
+    expect(receivablesAfterVoid.json().rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ invoice_id: overpaidId, balance_due: '-5.00' }),
+      expect.objectContaining({ invoice_id: futureId, balance_due: '50.00' }),
+    ]));
+    const otherReceivables = await inject({ method: 'GET', url: receivableUrl('1999-02-20', '', secondLocationId) });
+    expect(otherReceivables.statusCode).toBe(200);
+    expect(otherReceivables.json()).toMatchObject({ invoice_count: 1, outstanding_balance: '300.00' });
+    const adminUser = (await sql<{ id: string }>`SELECT id FROM users WHERE email='report-admin@example.test'`.execute(database)).rows[0];
+    if (!adminUser) throw new Error('Missing report admin');
+    await expect(invoiceReceivablesReport(database, { kind: 'session', id: adminUser.id, userId: adminUser.id,
+      orgId: '00000000-0000-4000-8000-000000000001', locationId: location, authMethod: 'password', scopes: [] },
+    { location_id: location, as_of: '1999-02-20' })).rejects.toMatchObject({ status: 404 });
+    for (const suffix of ['', '.csv', '.pdf']) {
+      expect((await managerInject({ method: 'GET', url: receivableUrl('1999-02-30', suffix) })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'GET', url: receivableUrl('not-a-date', suffix) })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'GET', url: receivableUrl('1999-02-20', suffix, secondLocationId) })).statusCode).toBe(403);
+      expect((await counterInject({ method: 'GET', url: receivableUrl('1999-02-20', suffix) })).statusCode).toBe(403);
+      expect((await techInject({ method: 'GET', url: receivableUrl('1999-02-20', suffix) })).statusCode).toBe(403);
+      expect((await server.inject({ method: 'GET', url: receivableUrl('1999-02-20', suffix) })).statusCode).toBe(401);
+    }
+    const receivableCsv = await managerInject({ method: 'GET', url: receivableUrl('1999-02-20', '.csv') });
+    expect(receivableCsv.statusCode).toBe(200);
+    expect(receivableCsv.headers['content-type']).toContain('text/csv');
+    expect(receivableCsv.body).toContain('"Smith, ""Alex"""');
+    expect(receivableCsv.body).toContain('70.00');
+    expect(receivableCsv.body).toContain('-5.00');
+    expect(receivableCsv.body).toContain('65.00');
+    const receivablePdf = await managerInject({ method: 'GET', url: receivableUrl('1999-02-20', '.pdf') });
+    expect(receivablePdf.statusCode).toBe(200);
+    expect(receivablePdf.headers['content-type']).toContain('application/pdf');
+    expect(receivablePdf.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect(receivablePdf.rawPayload.toString('latin1')).toContain('Harbor Repair');
+    expect(receivablePdf.rawPayload.toString('latin1')).toContain('70.00');
+    expect(receivablePdf.rawPayload.toString('latin1')).toContain('65.00');
 
     // Audit rows exist for expense writes.
     const audit = (await sql<{ action: string }>`SELECT action FROM audit_logs WHERE action IN ('expense.create','expense.void')`.execute(db)).rows.map(row => row.action);

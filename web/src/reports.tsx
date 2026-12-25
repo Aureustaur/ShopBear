@@ -88,11 +88,17 @@ type BalanceSheetOpening = {
 };
 type BalanceSheet = {
   location_id: string; as_of: string; opening_as_of: string | null;
-  opening_cash: string; pos_cash_sales: string; pos_cash_refunds: string; cash: string;
+  opening_cash: string; pos_cash_sales: string; pos_cash_refunds: string;
+  owner_contributions: string; owner_draws: string; cash: string;
   invoice_receivables: string; inventory: string; total_assets: string;
   store_credit: string; customer_deposits: string; total_liabilities: string;
-  owner_equity: string; check: string; notes: string[];
+  opening_owner_equity: string; owner_equity: string; check: string; notes: string[];
 };
+type OwnerMovement = {
+  id: string; location_id: string; movement_date: string; kind: 'contribution' | 'draw'; amount: string; note: string | null;
+  entered_by: string | null; entered_at: string; voided: boolean; void_reason: string | null;
+};
+type OwnerMovements = { location_id: string; movements: OwnerMovement[]; notes: string[] };
 type RecurringExpense = {
   id: string; vendor_name: string | null; category: string; description: string; amount: string; tax_amount: string;
   frequency: string; next_due_date: string; is_active: boolean;
@@ -195,8 +201,8 @@ function ExpenseHistoryPanel({ expenseId, request, revision }: { expenseId: stri
   </div>;
 }
 
-export function Reports({ locationId, canExpenseWrite, canExpenseManage, canOpeningManage, canReports, request, onBusyChange }: {
-  locationId: string | null; canExpenseWrite: boolean; canExpenseManage: boolean; canOpeningManage: boolean; canReports: boolean; request: Request; onBusyChange: (busy: boolean) => void;
+export function Reports({ locationId, canExpenseWrite, canExpenseManage, canReportsManage, canReports, request, onBusyChange }: {
+  locationId: string | null; canExpenseWrite: boolean; canExpenseManage: boolean; canReportsManage: boolean; canReports: boolean; request: Request; onBusyChange: (busy: boolean) => void;
 }) {
   const [from, setFrom] = useState(monthStart());
   const [to, setTo] = useState(today());
@@ -223,6 +229,13 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canOpen
   const [openingError, setOpeningError] = useState<string | null>(null);
   const [openingDraft, setOpeningDraft] = useState({ as_of: today(), cash_amount: '', owner_equity_amount: '' });
   const [openingMessage, setOpeningMessage] = useState<string | null>(null);
+  const [ownerMovements, setOwnerMovements] = useState<OwnerMovements | null>(null);
+  const [movementsLoading, setMovementsLoading] = useState(false);
+  const [movementsError, setMovementsError] = useState<string | null>(null);
+  const [movementDraft, setMovementDraft] = useState<{ movement_date: string; kind: 'contribution' | 'draw'; amount: string; note: string }>({ movement_date: today(), kind: 'contribution', amount: '', note: '' });
+  const [movementMessage, setMovementMessage] = useState<string | null>(null);
+  const [voidingMovementId, setVoidingMovementId] = useState<string | null>(null);
+  const [movementVoidReason, setMovementVoidReason] = useState('');
   const [asOf, setAsOf] = useState(today());
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -274,9 +287,48 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canOpen
     });
   }
 
+  async function loadOwnerMovements() {
+    if (!locationId) return;
+    setMovementsLoading(true); setMovementsError(null);
+    try {
+      setOwnerMovements(await request<OwnerMovements>(`/api/v1/reports/balance-sheet-owner-movements?location_id=${encodeURIComponent(locationId)}`));
+    } catch (caught) {
+      setOwnerMovements(null); setMovementsError(msg(caught));
+    } finally { setMovementsLoading(false); }
+  }
+
+  async function addOwnerMovement(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      setMovementMessage(null);
+      const note = movementDraft.note.trim();
+      await request(`/api/v1/reports/balance-sheet-owner-movements?location_id=${encodeURIComponent(locationId)}`, json('POST', {
+        movement_date: movementDraft.movement_date, kind: movementDraft.kind, amount: movementDraft.amount,
+        ...(note ? { note } : {}),
+      }));
+      setMovementDraft({ ...movementDraft, amount: '', note: '' });
+      setMovementMessage('Owner movement saved.');
+      await loadOwnerMovements();
+    });
+  }
+
+  async function voidOwnerMovement(event: React.FormEvent, movement: OwnerMovement) {
+    event.preventDefault();
+    const reason = movementVoidReason.trim();
+    if (!reason) return;
+    await run(async () => {
+      await request(`/api/v1/reports/balance-sheet-owner-movements/${encodeURIComponent(movement.id)}/void`, json('POST', { reason }));
+      setVoidingMovementId(null); setMovementVoidReason('');
+      setMovementMessage('Owner movement voided.');
+      await loadOwnerMovements();
+    });
+  }
+
   useEffect(() => {
     if (!locationId || !canReports) return;
     void loadOpening();
+    void loadOwnerMovements();
   }, [locationId, canReports]);
 
   useEffect(() => {
@@ -498,7 +550,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canOpen
       {canReports && <>
         <h2>Reports</h2>
         <div className="toolbar">
-          <button type="button" onClick={() => { void loadOpening(); void loadReports(); }} disabled={busy}>Run reports</button>
+          <button type="button" onClick={() => { void loadOpening(); void loadOwnerMovements(); void loadReports(); }} disabled={busy}>Run reports</button>
           {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download payment-based invoice P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/accrual-pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
@@ -542,7 +594,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canOpen
               <dt>Entered at</dt><dd>{opening.opening.entered_at}</dd>
             </dl>
           </>}
-          {canOpeningManage && <form onSubmit={event => void saveOpening(event)} aria-label="Save opening cash and owner equity">
+          {canReportsManage && <form onSubmit={event => void saveOpening(event)} aria-label="Save opening cash and owner equity">
             <label className="field">As of date<input type="date" required value={openingDraft.as_of} disabled={busy}
               onChange={event => setOpeningDraft({ ...openingDraft, as_of: event.target.value })} /></label>
             <label className="field">Opening cash<input required inputMode="decimal" value={openingDraft.cash_amount} disabled={busy}
@@ -553,6 +605,48 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canOpen
             {openingMessage && <p role="status">{openingMessage}</p>}
           </form>}
           <p>{opening.notes.join(' ')}</p>
+        </section>}
+        {(movementsLoading || movementsError || ownerMovements) && <section aria-label="Owner contributions and draws">
+          <h3>Owner contributions and draws</h3>
+          {movementsLoading && <p role="status">Loading owner contributions and draws…</p>}
+          {movementsError && <p className="alert error" role="alert">{movementsError}</p>}
+          {movementMessage && <p role="status">{movementMessage}</p>}
+          {canReportsManage && <form onSubmit={event => void addOwnerMovement(event)} aria-label="Add owner contribution or draw">
+            <label className="field">Date<input type="date" required value={movementDraft.movement_date} disabled={busy}
+              onChange={event => setMovementDraft({ ...movementDraft, movement_date: event.target.value })} /></label>
+            <label className="field">Type<select value={movementDraft.kind} disabled={busy}
+              onChange={event => setMovementDraft({ ...movementDraft, kind: event.target.value === 'draw' ? 'draw' : 'contribution' })}>
+              <option value="contribution">Contribution (owner puts money in)</option>
+              <option value="draw">Draw (owner takes money out)</option>
+            </select></label>
+            <label className="field">Amount<input required inputMode="decimal" value={movementDraft.amount} disabled={busy}
+              onChange={event => setMovementDraft({ ...movementDraft, amount: event.target.value })} /></label>
+            <label className="field">Note (optional)<input maxLength={400} value={movementDraft.note} disabled={busy}
+              onChange={event => setMovementDraft({ ...movementDraft, note: event.target.value })} /></label>
+            <button type="submit" disabled={busy}>Add owner movement</button>
+          </form>}
+          {ownerMovements && ownerMovements.location_id === locationId && <>
+            {ownerMovements.movements.length === 0 ? <p>No owner contributions or draws are saved for this location.</p> :
+              <div className="table-wrap" role="region" aria-label="Owner contributions and draws table" tabIndex={0}><table>
+                <thead><tr><th>Date</th><th>Type</th><th>Amount</th><th>Note</th><th>Entered by user ID</th><th>Entered at</th><th>Status</th><th></th></tr></thead>
+                <tbody>{ownerMovements.movements.map(movement => <tr key={movement.id}>
+                  <td>{movement.movement_date}</td><td>{movement.kind === 'contribution' ? 'Contribution' : 'Draw'}</td>
+                  <td>{movement.amount}</td><td>{movement.note ?? '-'}</td><td>{movement.entered_by ?? 'Not recorded'}</td>
+                  <td>{movement.entered_at}</td><td>{movement.voided ? `Voided: ${movement.void_reason ?? ''}` : 'Active'}</td>
+                  <td>{canReportsManage && !movement.voided && (voidingMovementId === movement.id
+                    ? <form onSubmit={event => void voidOwnerMovement(event, movement)} aria-label={`Void owner movement ${movement.movement_date}`} className="row-actions">
+                      <label className="field">Reason for voiding<input required maxLength={400} value={movementVoidReason} disabled={busy}
+                        onChange={event => setMovementVoidReason(event.target.value)} /></label>
+                      <button disabled={busy || !movementVoidReason.trim()}>Confirm void</button>
+                      <button type="button" className="secondary" disabled={busy}
+                        onClick={() => { setVoidingMovementId(null); setMovementVoidReason(''); }}>Cancel</button>
+                    </form>
+                    : <button type="button" className="secondary" disabled={busy}
+                      onClick={() => { setVoidingMovementId(movement.id); setMovementVoidReason(''); }}>Void</button>)}</td>
+                </tr>)}</tbody>
+              </table></div>}
+            <p>{ownerMovements.notes.join(' ')}</p>
+          </>}
         </section>}
         {pnl && <section aria-label="Payment-based invoice P and L summary">
           <h3>P&amp;L summary: invoice payments</h3>
@@ -687,6 +781,8 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canOpen
             <dt>Opening cash{balanceSheet.opening_as_of ? ` (at ${balanceSheet.opening_as_of})` : ''}</dt><dd>{balanceSheet.opening_cash}</dd>
             <dt>POS cash sales {balanceSheet.opening_as_of ? 'after opening date' : 'through as-of date'}</dt><dd>{balanceSheet.pos_cash_sales}</dd>
             <dt>POS cash refunds {balanceSheet.opening_as_of ? 'after opening date' : 'through as-of date'}</dt><dd>{balanceSheet.pos_cash_refunds}</dd>
+            <dt>Owner contributions {balanceSheet.opening_as_of ? 'after opening date' : 'through as-of date'}</dt><dd>{balanceSheet.owner_contributions}</dd>
+            <dt>Owner draws {balanceSheet.opening_as_of ? 'after opening date' : 'through as-of date'}</dt><dd>{balanceSheet.owner_draws}</dd>
             <dt>Cash</dt><dd>{balanceSheet.cash}</dd>
             <dt>Invoice receivables</dt><dd>{balanceSheet.invoice_receivables}</dd>
             <dt>Inventory at cost</dt><dd>{balanceSheet.inventory}</dd>
@@ -694,6 +790,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canOpen
             <dt>Store credit</dt><dd>{balanceSheet.store_credit}</dd>
             <dt>Customer deposits</dt><dd>{balanceSheet.customer_deposits}</dd>
             <dt>Total liabilities</dt><dd>{balanceSheet.total_liabilities}</dd>
+            <dt>Opening owner equity</dt><dd>{balanceSheet.opening_owner_equity}</dd>
             <dt>Owner equity</dt><dd>{balanceSheet.owner_equity}</dd>
             <dt>Check line (assets minus liabilities minus equity)</dt><dd>{balanceSheet.check}</dd>
           </dl>

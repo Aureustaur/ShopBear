@@ -1,8 +1,9 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Kysely } from 'kysely';
+import { z } from 'zod';
 import { principal } from './auth-routes.js';
-import { PlatformError } from './platform.js';
-import { balanceSheetCsv, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetPdf, balanceSheetReport, saveBalanceSheetOpening } from './balance-sheet.js';
+import { PlatformError, uuid } from './platform.js';
+import { balanceSheetCsv, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, saveBalanceSheetOpening, voidBalanceSheetOwnerMovement } from './balance-sheet.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
@@ -28,6 +29,8 @@ const periodQuerySchema = obj({ location_id: id, from: dateString, to: dateStrin
 const filingQuerySchema = obj({ location_id: id, from: dateString, to: dateString }, ['location_id', 'from', 'to']);
 const valuationQuerySchema = obj({ location_id: id, as_of: dateString }, ['location_id']);
 const expenseHistoryQuerySchema = obj({ location_id: id, from: dateString, to: dateString, as_of: dateString }, ['location_id']);
+const params = obj({ id }, ['id']);
+const parsedId = (request: FastifyRequest) => z.object({ id: uuid }).parse(request.params).id;
 
 const pnlResponse = obj({
   location_id: id, from: { type: ['string', 'null'] }, to: { type: ['string', 'null'] },
@@ -116,10 +119,26 @@ const balanceSheetResponse = obj({
   opening_cash: numericString, pos_cash_sales: numericString, pos_cash_refunds: numericString, cash: numericString,
   invoice_receivables: numericString, inventory: numericString, total_assets: numericString,
   store_credit: numericString, customer_deposits: numericString, total_liabilities: numericString,
-  owner_equity: numericString, check: numericString, notes: arrayOf(str),
-}, ['location_id', 'as_of', 'opening_as_of', 'opening_cash', 'pos_cash_sales', 'pos_cash_refunds', 'cash',
+  owner_contributions: numericString, owner_draws: numericString,
+  opening_owner_equity: numericString, owner_equity: numericString, check: numericString, notes: arrayOf(str),
+}, ['location_id', 'as_of', 'opening_as_of', 'opening_cash', 'pos_cash_sales', 'pos_cash_refunds',
+  'owner_contributions', 'owner_draws', 'cash',
   'invoice_receivables', 'inventory', 'total_assets', 'store_credit', 'customer_deposits', 'total_liabilities',
-  'owner_equity', 'check', 'notes']);
+  'opening_owner_equity', 'owner_equity', 'check', 'notes']);
+const ownerMovementRow = obj({
+  id, location_id: id, movement_date: dateString, kind: { type: 'string', enum: ['contribution', 'draw'] }, amount: numericString,
+  note: { type: ['string', 'null'] }, entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
+  voided: { type: 'boolean' }, void_reason: { type: ['string', 'null'] },
+}, ['id', 'location_id', 'movement_date', 'kind', 'amount', 'note', 'entered_by', 'entered_at', 'voided', 'void_reason']);
+const ownerMovementsResponse = obj({
+  location_id: id, movements: arrayOf(ownerMovementRow), notes: arrayOf(str),
+}, ['location_id', 'movements', 'notes']);
+const ownerMovementBody = obj({
+  movement_date: dateString, kind: { type: 'string', enum: ['contribution', 'draw'] },
+  amount: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', exclusiveMinimum: 0 }], description: 'Money amount, up to two decimal places, more than zero' },
+  note: { type: 'string', maxLength: 400 },
+}, ['movement_date', 'kind', 'amount']);
+const ownerMovementVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
 const openingWriteBody = obj({
   as_of: dateString,
   cash_amount: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }], description: 'Money amount, up to two decimal places' },
@@ -341,6 +360,14 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   app.put('/api/v1/reports/balance-sheet-openings', {
     schema: { summary: 'Save or change the opening cash and owner equity for a location (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: openingWriteBody, response: result(balanceSheetOpeningResponse) },
   }, async request => saveBalanceSheetOpening(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, balanceSheetOpeningWriteInput.parse(request.body)));
+  app.get('/api/v1/reports/balance-sheet-owner-movements', { schema: { summary: 'Owner contributions and draws for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(ownerMovementsResponse) } }, async request =>
+    balanceSheetOwnerMovementsReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query)));
+  app.post('/api/v1/reports/balance-sheet-owner-movements', {
+    schema: { summary: 'Record an owner contribution or draw for a location (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: ownerMovementBody, response: result(ownerMovementRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await createBalanceSheetOwnerMovement(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, balanceSheetOwnerMovementInput.parse(request.body))));
+  app.post('/api/v1/reports/balance-sheet-owner-movements/:id/void', {
+    schema: { summary: 'Void an owner contribution or draw (manager only)', params, body: ownerMovementVoidBody, response: result(ownerMovementRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await voidBalanceSheetOwnerMovement(db, actorOf(request), parsedId(request), balanceSheetOwnerMovementVoidInput.parse(request.body).reason)));
   app.get('/api/v1/reports/balance-sheet', { schema: { summary: 'Balance sheet as of a date: assets, liabilities, owner equity, and check line', querystring: valuationQuerySchema, response: result(balanceSheetResponse) } }, async request =>
     balanceSheetReport(db, actorOf(request), valuationQuery.parse(request.query)));
   app.get('/api/v1/reports/balance-sheet.csv', {

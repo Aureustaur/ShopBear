@@ -86,13 +86,36 @@ describe('balance sheet report', () => {
       opening_cash: '0.00', pos_cash_sales: '0.00', pos_cash_refunds: '0.00', cash: '0.00',
       invoice_receivables: '0.00', inventory: '0.00', total_assets: '0.00',
       store_credit: '0.00', customer_deposits: '0.00', total_liabilities: '0.00',
-      owner_equity: '0.00', check: '0.00',
+      owner_contributions: '0.00', owner_draws: '0.00', opening_owner_equity: '0.00', owner_equity: '0.00', check: '0.00',
     });
     expect(empty.json().notes.length).toBeGreaterThan(0);
+
+    // A contribution before any opening exists is recorded, then excluded once the opening date covers it.
+    const movementsUrl = `/api/v1/reports/balance-sheet-owner-movements?location_id=${location}`;
+    const preOpening = await managerInject({ method: 'POST', url: movementsUrl,
+      payload: { movement_date: '2025-12-15', kind: 'contribution', amount: '999.00', note: 'Before opening' } });
+    expect(preOpening.statusCode).toBe(201);
 
     // Opening amounts at 2026-01-01: cash 100.00, owner equity -40.00.
     expect((await managerInject({ method: 'PUT', url: `/api/v1/reports/balance-sheet-openings?location_id=${location}`,
       payload: { as_of: '2026-01-01', cash_amount: '100.00', owner_equity_amount: '-40.00' } })).statusCode).toBe(200);
+    expect((await managerInject({ method: 'POST', url: movementsUrl,
+      payload: { movement_date: '2025-12-20', kind: 'draw', amount: '1.00' } })).statusCode).toBe(400);
+
+    // Owner movements included as of 2026-12-31: contribution 30.00, draw 10.00.
+    // A voided contribution and a later contribution are recorded but excluded.
+    const contributed = await managerInject({ method: 'POST', url: movementsUrl,
+      payload: { movement_date: '2026-03-01', kind: 'contribution', amount: '30.00', note: 'Owner money in' } });
+    expect(contributed.statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: movementsUrl,
+      payload: { movement_date: '2026-04-01', kind: 'draw', amount: '10.00' } })).statusCode).toBe(201);
+    const voidedMovement = await managerInject({ method: 'POST', url: movementsUrl,
+      payload: { movement_date: '2026-05-01', kind: 'contribution', amount: '7.00' } });
+    expect(voidedMovement.statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: `/api/v1/reports/balance-sheet-owner-movements/${voidedMovement.json().id}/void`,
+      payload: { reason: 'Wrong amount' } })).statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: movementsUrl,
+      payload: { movement_date: '2027-01-05', kind: 'contribution', amount: '5.00' } })).statusCode).toBe(201);
 
     // Inventory: 10 bulk units at cost 5.00.
     const product = await inject({ method: 'POST', url: '/api/v1/inventory/products', payload: { sku: 'BS-BELT', name: 'Balance belt', product_type: 'part_bulk', default_sale_price: '20.00', default_cost: '5.0000' } });
@@ -119,19 +142,22 @@ describe('balance sheet report', () => {
     expect((await managerInject({ method: 'POST', url: '/api/v1/invoice-deposits', payload: { location_id: location, customer_id: customer.json().id, amount: '30.00', method: 'cash' } })).statusCode).toBe(201);
 
     // Known dataset as of 2026-12-31:
-    // Cash = 100.00 opening + 40.00 POS cash sales - 20.00 POS cash refunds = 120.00.
-    // Inventory = 9 units at 5.00 = 45.00. Receivables = 100.00. Liabilities = 30.00 deposits. Equity = -40.00.
-    // Total assets = 120.00 + 100.00 + 45.00 = 265.00. Check = 265.00 - 30.00 - (-40.00) = 275.00.
+    // Cash = 100.00 opening + 40.00 POS cash sales - 20.00 POS cash refunds + 30.00 contributions - 10.00 draws = 140.00.
+    // Inventory = 9 units at 5.00 = 45.00. Receivables = 100.00. Liabilities = 30.00 deposits.
+    // Equity = -40.00 opening + 30.00 contributions - 10.00 draws = -20.00.
+    // Total assets = 140.00 + 100.00 + 45.00 = 285.00. Check = 285.00 - 30.00 - (-20.00) = 275.00.
     const report = await managerInject({ method: 'GET', url: reportUrl('2026-12-31') });
     expect(report.statusCode).toBe(200);
     expect(report.json()).toMatchObject({
       location_id: location, as_of: '2026-12-31', opening_as_of: '2026-01-01',
-      opening_cash: '100.00', pos_cash_sales: '40.00', pos_cash_refunds: '20.00', cash: '120.00',
-      invoice_receivables: '100.00', inventory: '45.00', total_assets: '265.00',
+      opening_cash: '100.00', pos_cash_sales: '40.00', pos_cash_refunds: '20.00',
+      owner_contributions: '30.00', owner_draws: '10.00', cash: '140.00',
+      invoice_receivables: '100.00', inventory: '45.00', total_assets: '285.00',
       store_credit: '0.00', customer_deposits: '30.00', total_liabilities: '30.00',
-      owner_equity: '-40.00', check: '275.00',
+      opening_owner_equity: '-40.00', owner_equity: '-20.00', check: '275.00',
     });
     expect(report.json().notes.join(' ')).toContain('not a complete balance sheet');
+    expect(report.json().notes.join(' ')).toContain('contributions');
 
     // The as-of date cannot be before the opening date, and the default date is today.
     expect((await managerInject({ method: 'GET', url: reportUrl('2025-12-31') })).statusCode).toBe(400);
@@ -147,10 +173,13 @@ describe('balance sheet report', () => {
     const csvText = csv.body;
     expect(csvText).toContain('report,location_id,' + location);
     expect(csvText).toContain('report,as_of,2026-12-31');
-    expect(csvText).toContain('assets,cash,120.00');
-    expect(csvText).toContain('assets,total_assets,265.00');
+    expect(csvText).toContain('assets,owner_contributions,30.00');
+    expect(csvText).toContain('assets,owner_draws,10.00');
+    expect(csvText).toContain('assets,cash,140.00');
+    expect(csvText).toContain('assets,total_assets,285.00');
     expect(csvText).toContain('liabilities,total_liabilities,30.00');
-    expect(csvText).toContain('equity,owner_equity,-40.00');
+    expect(csvText).toContain('equity,opening_owner_equity,-40.00');
+    expect(csvText).toContain('equity,owner_equity,-20.00');
     expect(csvText).toContain('check,assets_minus_liabilities_minus_equity,275.00');
     expect(csvText).toContain('note,,');
 

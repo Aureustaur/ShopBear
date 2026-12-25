@@ -114,6 +114,52 @@ describe('balance sheet opening amounts', () => {
     expect((await managerInject({ method: 'PUT', url: url(location), payload: { ...payload, owner_equity_amount: '1.234' } })).statusCode).toBe(400);
     expect((await managerInject({ method: 'PUT', url: url(location), payload: { ...payload, as_of: '2026-02-30' } })).statusCode).toBe(400);
 
+    // Owner contributions and draws: list, add, void, validation, and permissions.
+    const movementsUrl = (loc: string) => `/api/v1/reports/balance-sheet-owner-movements?location_id=${loc}`;
+    const emptyMovements = await inject({ method: 'GET', url: movementsUrl(location) });
+    expect(emptyMovements.statusCode).toBe(200);
+    expect(emptyMovements.json()).toMatchObject({ location_id: location, movements: [] });
+    const contribution = { movement_date: '2026-02-10', kind: 'contribution', amount: '50.00', note: 'Owner deposit' };
+    const draw = { movement_date: '2026-03-05', kind: 'draw', amount: '20.50' };
+    expect((await counterInject({ method: 'POST', url: movementsUrl(location), payload: contribution })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: movementsUrl(location), payload: { ...contribution, movement_date: '2026-01-15' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: movementsUrl(location), payload: { ...contribution, amount: '0.00' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: movementsUrl(location), payload: { ...contribution, kind: 'loan' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: movementsUrl(location), payload: { ...contribution, movement_date: '2026-02-30' } })).statusCode).toBe(400);
+    const addedContribution = await managerInject({ method: 'POST', url: movementsUrl(location), payload: contribution });
+    expect(addedContribution.statusCode).toBe(201);
+    expect(addedContribution.json()).toMatchObject({
+      location_id: location, movement_date: '2026-02-10', kind: 'contribution', amount: '50.00', note: 'Owner deposit',
+      entered_by: managerId, voided: false, void_reason: null,
+    });
+    const addedDraw = await managerInject({ method: 'POST', url: movementsUrl(location), payload: draw });
+    expect(addedDraw.statusCode).toBe(201);
+    expect(addedDraw.json()).toMatchObject({ movement_date: '2026-03-05', kind: 'draw', amount: '20.50', note: null });
+    const listed = await inject({ method: 'GET', url: movementsUrl(location) });
+    expect(listed.statusCode).toBe(200);
+    expect(listed.json().movements.map((row: { kind: string; amount: string }) => [row.kind, row.amount])).toEqual([['contribution', '50.00'], ['draw', '20.50']]);
+    expect(listed.json().notes.length).toBeGreaterThan(0);
+
+    const drawId: string = addedDraw.json().id;
+    const voidUrl = `/api/v1/reports/balance-sheet-owner-movements/${drawId}/void`;
+    expect((await counterInject({ method: 'POST', url: voidUrl, payload: { reason: 'Entered twice' } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: voidUrl, payload: { reason: '   ' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/balance-sheet-owner-movements/00000000-0000-4000-8000-000000000000/void', payload: { reason: 'Missing' } })).statusCode).toBe(404);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/balance-sheet-owner-movements/not-a-uuid/void', payload: { reason: 'Bad id' } })).statusCode).toBe(400);
+    const voided = await managerInject({ method: 'POST', url: voidUrl, payload: { reason: 'Entered twice' } });
+    expect(voided.statusCode).toBe(201);
+    expect(voided.json()).toMatchObject({ id: drawId, kind: 'draw', amount: '20.50', voided: true, void_reason: 'Entered twice' });
+    expect((await managerInject({ method: 'POST', url: voidUrl, payload: { reason: 'Again' } })).statusCode).toBe(409);
+    const afterVoid = await inject({ method: 'GET', url: movementsUrl(location) });
+    expect(afterVoid.json().movements.map((row: { kind: string; voided: boolean }) => [row.kind, row.voided])).toEqual([['contribution', false], ['draw', true]]);
+    const movementAudit = await sql<{ action: string }>`SELECT action FROM audit_logs WHERE entity_type='balance_sheet_owner_movement' AND location_id=${location} ORDER BY created_at`.execute(database);
+    expect(movementAudit.rows.map(row => row.action)).toEqual([
+      'balance_sheet_owner_movement.create', 'balance_sheet_owner_movement.create', 'balance_sheet_owner_movement.void',
+    ]);
+    expect((await inject({ method: 'POST', url: movementsUrl('00000000-0000-4000-8000-000000000000'), payload: contribution })).statusCode).toBe(404);
+    expect((await inject({ method: 'GET', url: movementsUrl('00000000-0000-4000-8000-000000000000') })).statusCode).toBe(404);
+    expect((await server.inject({ method: 'GET', url: movementsUrl(location) })).statusCode).toBe(401);
+
     // The location check rejects a location that does not exist in this organization.
     const missing = await inject({ method: 'GET', url: url('00000000-0000-4000-8000-000000000000') });
     expect(missing.statusCode).toBe(404);
@@ -125,13 +171,18 @@ describe('balance sheet opening amounts', () => {
     const anonymousWrite = await server.inject({ method: 'PUT', url: url(location), headers: { origin: 'http://localhost:80' }, payload });
     expect(anonymousWrite.statusCode).toBe(401);
 
-    // The migration down-steps remove the permission and then the table.
+    // The migration down-steps remove the owner movement tables, then the permission, then the opening table.
+    await migrate(db, 'down');
+    const movementsGone = await sql<{ movements: string | null; voids: string | null }>`SELECT to_regclass('balance_sheet_owner_movements')::text AS movements,
+      to_regclass('balance_sheet_owner_movement_voids')::text AS voids`.execute(database);
+    expect(movementsGone.rows[0]).toEqual({ movements: null, voids: null });
     await migrate(db, 'down');
     const permissionGone = await sql<{ n: string }>`SELECT count(*)::text AS n FROM permissions WHERE code='reports.manage'`.execute(database);
     expect(permissionGone.rows[0]).toEqual({ n: '0' });
     await migrate(db, 'down');
     const gone = await sql<{ t: string | null }>`SELECT to_regclass('balance_sheet_openings')::text AS t`.execute(database);
     expect(gone.rows[0]).toEqual({ t: null });
+    await migrate(db, 'up');
     await migrate(db, 'up');
     await migrate(db, 'up');
   });

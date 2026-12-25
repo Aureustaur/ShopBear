@@ -681,6 +681,38 @@ describe('expenses and financial reports integration', () => {
     expect(depositPdf.rawPayload.toString('latin1')).toContain('70.00');
     expect(depositPdf.rawPayload.toString('latin1')).toContain('97.00');
 
+    // Liability balances are as of one date and use recorded deposit and store credit transactions.
+    const liabilityUrl = (asOf: string, suffix = '', home = location) =>
+      `/api/v1/reports/liability-balances${suffix}?location_id=${home}&as_of=${asOf}`;
+    const liabilityAfter = await managerInject({ method: 'GET', url: liabilityUrl('2004-01-20') });
+    expect(liabilityAfter.statusCode).toBe(200);
+    expect(liabilityAfter.json()).toMatchObject({ location_id: location, as_of: '2004-01-20',
+      store_credit_balance: '0.00', deposit_balance: '97.00', total_balance: '97.00', deposit_count: 8 });
+    // 2004-01-09 includes the opening deposit (100.00) less its 30.00 application; the walk-in deposit starts on 2004-01-10.
+    const liabilityBefore = await managerInject({ method: 'GET', url: liabilityUrl('2004-01-09') });
+    expect(liabilityBefore.statusCode).toBe(200);
+    expect(liabilityBefore.json()).toMatchObject({ as_of: '2004-01-09', deposit_balance: '70.00', total_balance: '70.00' });
+    const liabilityOtherLocation = await inject({ method: 'GET', url: liabilityUrl('2004-01-20', '', secondLocationId) });
+    expect(liabilityOtherLocation.statusCode).toBe(200);
+    // The second location has 220.00 of store credit from the earlier store credit fixture, so its total is 440.00.
+    expect(liabilityOtherLocation.json()).toMatchObject({ store_credit_balance: '220.00', deposit_balance: '220.00', total_balance: '440.00' });
+    for (const suffix of ['', '.csv', '.pdf']) {
+      expect((await managerInject({ method: 'GET', url: liabilityUrl('2004-02-30', suffix) })).statusCode).toBe(400);
+      expect((await managerInject({ method: 'GET', url: liabilityUrl('2004-01-20', suffix, secondLocationId) })).statusCode).toBe(403);
+      expect((await counterInject({ method: 'GET', url: liabilityUrl('2004-01-20', suffix) })).statusCode).toBe(403);
+      expect((await techInject({ method: 'GET', url: liabilityUrl('2004-01-20', suffix) })).statusCode).toBe(403);
+      expect((await server.inject({ method: 'GET', url: liabilityUrl('2004-01-20', suffix) })).statusCode).toBe(401);
+    }
+    const liabilityCsv = await managerInject({ method: 'GET', url: liabilityUrl('2004-01-20', '.csv') });
+    expect(liabilityCsv.statusCode).toBe(200);
+    expect(liabilityCsv.headers['content-type']).toContain('text/csv');
+    expect(liabilityCsv.body).toContain('deposit_balance,97.00');
+    const liabilityPdf = await managerInject({ method: 'GET', url: liabilityUrl('2004-01-20', '.pdf') });
+    expect(liabilityPdf.statusCode).toBe(200);
+    expect(liabilityPdf.headers['content-type']).toContain('application/pdf');
+    expect(liabilityPdf.rawPayload.subarray(0, 8).toString('latin1')).toBe('%PDF-1.4');
+    expect(liabilityPdf.rawPayload.toString('latin1')).toContain('97.00');
+
     // Invoice receivables are reconstructed from dated records, not current balances.
     // These backdated fixtures exist only in the isolated test database.
     const makeReceivable = async (home: string, number: number, subtotal: string, tax: string, name: string, date: string) => {

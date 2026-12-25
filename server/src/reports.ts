@@ -644,6 +644,52 @@ export async function invoiceAgeReport(db: Kysely<unknown>, p: Principal | null,
   };
 }
 
+// Liability balances as of a date: store credit and unapplied deposits from recorded transactions only.
+export async function liabilityBalancesReport(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<Row> {
+  const actor = await access(db, p, q.location_id);
+  const org = actor.orgId;
+  const loc = q.location_id;
+  const totals = (await sql<Row>`WITH cutoff AS (
+      SELECT COALESCE(${q.as_of ?? null}::date, CURRENT_DATE) AS as_of
+    ), credit AS (
+      SELECT COALESCE(sum(CASE WHEN s.kind='issue' THEN s.amount ELSE -s.amount END),0) AS balance, count(*)::int AS count
+      FROM store_credit_transactions s CROSS JOIN cutoff
+      WHERE s.organization_id=${org} AND s.location_id=${loc} AND s.created_at::date <= cutoff.as_of
+    ), deposit_movements AS (
+      SELECT 'received' AS kind, amount, created_at FROM invoice_deposits
+        WHERE organization_id=${org} AND location_id=${loc}
+      UNION ALL
+      SELECT 'applied', amount, created_at FROM invoice_deposit_applications
+        WHERE organization_id=${org} AND location_id=${loc}
+      UNION ALL
+      SELECT 'unapplied', amount, created_at FROM invoice_deposit_unapplications
+        WHERE organization_id=${org} AND location_id=${loc}
+      UNION ALL
+      SELECT 'refunded', amount, created_at FROM invoice_deposit_refunds
+        WHERE organization_id=${org} AND location_id=${loc}
+    ), deposits AS (
+      SELECT COALESCE(sum(CASE WHEN m.kind IN ('received','unapplied') THEN m.amount ELSE -m.amount END),0) AS balance,
+        count(*)::int AS count
+      FROM deposit_movements m CROSS JOIN cutoff WHERE m.created_at::date <= cutoff.as_of
+    ) SELECT to_char(cutoff.as_of,'YYYY-MM-DD') AS as_of,
+      credit.balance::numeric(30,2)::text AS store_credit_balance, credit.count AS store_credit_count,
+      deposits.balance::numeric(30,2)::text AS deposit_balance, deposits.count AS deposit_count,
+      (credit.balance + deposits.balance)::numeric(30,2)::text AS total_balance
+    FROM cutoff, credit, deposits`.execute(db)).rows[0];
+  if (!totals) throw new Error('Liability balances not returned');
+  return {
+    location_id: loc, as_of: totals.as_of,
+    store_credit_balance: totals.store_credit_balance, store_credit_count: totals.store_credit_count,
+    deposit_balance: totals.deposit_balance, deposit_count: totals.deposit_count,
+    total_balance: totals.total_balance,
+    notes: [
+      'Balances are the net of recorded transactions through the as-of date. Store credit is issued minus redeemed; customer deposits are received plus unapplications minus applications and refunds.',
+      'Store credit amounts include refund tax. Deposit amounts are gross. Invoice voids do not reverse deposit applications.',
+      'Dates use the database session time zone; timestamps use transaction-start time, not commit time. This report does not include invoice receivables, sales tax, or other liabilities, and it is not a complete balance sheet.',
+    ],
+  };
+}
+
 // CSV export helper: quotes commas, quotes, and newlines, and blocks spreadsheet formulas in text cells.
 export function csvCell(value: unknown): string {
   let text = value === null || value === undefined ? '' : String(value);
@@ -728,6 +774,21 @@ export async function invoiceAgeCsv(db: Kysely<unknown>, p: Principal | null, q:
     add(['invoice', '', '', '', row.invoice_id, row.number, row.customer_name, row.issued_date, row.age_days, row.bucket, row.balance_due]);
   }
   for (const note of Array.isArray(report.notes) ? report.notes : []) add(['note', '', note]);
+  return `${lines.join('\n')}\n`;
+}
+
+export async function liabilityBalancesCsv(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<string> {
+  const report = await liabilityBalancesReport(db, p, q);
+  const lines = ['section,key,value,count'];
+  const add = (section: string, key: unknown, value: unknown, count: unknown = '') => {
+    lines.push([section, key, value, count].map(csvCell).join(','));
+  };
+  add('report', 'location_id', report.location_id);
+  add('report', 'as_of', report.as_of);
+  add('summary', 'store_credit_balance', report.store_credit_balance, report.store_credit_count);
+  add('summary', 'deposit_balance', report.deposit_balance, report.deposit_count);
+  add('summary', 'total_balance', report.total_balance);
+  for (const note of Array.isArray(report.notes) ? report.notes : []) add('note', '', note);
   return `${lines.join('\n')}\n`;
 }
 
@@ -1211,6 +1272,27 @@ export async function expenseHistoryPdf(db: Kysely<unknown>, p: Principal | null
   ];
   return { pdf: reportPdf({ title: 'Expense History', subtitle: `As of ${asOf}; ${rangeLabel(q.from, q.to, 'All expense dates')}`, sections }, branding, location),
     filename: `expense-history-${asOf}.pdf` };
+}
+
+export async function liabilityBalancesPdf(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<{ pdf: Buffer; filename: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const report = await liabilityBalancesReport(db, p, q);
+  const { branding, location } = await pdfIdentity(db, p.orgId, q.location_id);
+  const notes = Array.isArray(report.notes) ? report.notes.map(note => ({ kind: 'note' as const, text: String(note) })) : [];
+  const asOf = oneLineValue(report.as_of);
+  const sections: PdfSection[] = [
+    { kind: 'heading', text: 'Liability balances' },
+    { kind: 'summary', rows: [
+      { label: `Store credit (${oneLineValue(report.store_credit_count)} transactions)`, value: oneLineValue(report.store_credit_balance) },
+      { label: `Customer deposits (${oneLineValue(report.deposit_count)} transactions)`, value: oneLineValue(report.deposit_balance) },
+      { label: 'Total balance', value: oneLineValue(report.total_balance), strong: true },
+    ] },
+    ...notes,
+  ];
+  return {
+    pdf: reportPdf({ title: 'Liability Balances', subtitle: `As of ${asOf}`, sections }, branding, location),
+    filename: `liability-balances-${asOf}.pdf`,
+  };
 }
 
 export async function invoiceAgePdf(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<{ pdf: Buffer; filename: string }> {

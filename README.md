@@ -327,6 +327,12 @@ The invoice receivables report shows nonzero invoice balances for the selected l
 
 Dates use the database session time zone. Timestamps use the database transaction-start time. This report is not a complete balance sheet.
 
+## Liability Balances Report
+
+The liability balances report shows store credit and unapplied customer deposit balances for one location as of a selected date. Store credit is issued minus redeemed. Deposits are received plus unapplied, minus applied and refunded, through that date. The report provides JSON at `GET /api/v1/reports/liability-balances`, CSV at `.csv`, and white-label PDF at `.pdf` (`reports.read`).
+
+Dates use the database session time zone, and timestamps use database transaction-start time. It excludes invoice receivables, sales tax, and other liabilities. This is not a complete balance sheet or liability ledger.
+
 ## Invoice Age Report
 
 The invoice age report groups positive invoice balances for the selected location and date by calendar days since issue: 0–30, 31–60, 61–90, and 91 or more. Negative balances have a separate signed total and do not reduce the age groups. Zero balances are excluded. The report provides JSON, CSV, and white-label PDF output.

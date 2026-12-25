@@ -38,6 +38,15 @@ Baseline: **`v0.1.0`** (aligned with [SPEC.md](SPEC.md)).
   - Store credit reporting uses transaction dates in the database session time zone. Amounts include tax and cover POS store credit only. Issuing or redeeming credit is not cash flow or new revenue, and the report is not a complete liability ledger.
   - Liability balances reporting shows store credit and unapplied customer deposit balances for a location as of a selected date, from recorded transactions, with JSON, CSV, and white-label PDF output. Dates use the database session time zone and timestamps use transaction-start time. Invoice receivables, sales tax, and other liabilities are excluded. This is not a complete balance sheet.
   - Not built yet: full accrual accounting, multi-currency, and balance sheet.
+- [ ] Balance sheet (planned, not built)
+  - Plan: a balance sheet per location as of one date, with assets, liabilities, owner equity, and a check line that shows assets minus liabilities minus equity.
+  - Assets: cash, invoice receivables (existing report), and inventory at cost (existing valuation report).
+  - Liabilities: store credit and customer deposits (existing liability balances report). Sales tax owed is excluded because remittances are not tracked.
+  - Cash: a manual opening cash amount at a start date, plus later cash sales and cash refunds from POS sessions. POS session opening floats are not added again, so the float is not counted twice.
+  - Owner equity: a manual opening amount entered at the same start date. It is not calculated from assets minus liabilities.
+  - First slice scope: opening amounts only. Owner money in and out (contributions and draws) is a later slice.
+  - Storage: one migration adding a per-location opening table with the as-of date, cash amount, owner equity amount, and who entered it.
+  - Limits to state in the report: not a complete balance sheet; full accrual accounting remains open; no bank accounts or reconciliation; no vendor bills or fixed assets; dates use the database session time zone and timestamps use transaction-start time.
 - [ ] E-commerce webhook sync and pick/pack/ship fulfillment queue
   - Built: signed inbound order intake (HMAC-SHA256 webhook, idempotent on event id and external order id), a fulfillment queue with status history (new, picking, packed, shipped, cancelled), stock reservation at order intake (bulk stock per bin in bin code order, serialized units oldest first; an order that needs more stock than is available is rejected), reservation consumption at ship with stock deduction in the same transaction, release of reservations on cancel, and stock deduction at ship for older orders with no reservations. Service and non-inventory lines need no reservation. A shipped order can be marked returned once through `POST /api/v1/fulfillment/orders/{id}/return`, which restocks the shipped items into the same bin (or puts the serialized units back to in_stock) at the ship-time cost with `online_return` movements in the same transaction.
   - Not built yet: connectors to a specific store platform, outbound sync, retry queue for outbound calls, and shipping labels.

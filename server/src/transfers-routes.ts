@@ -28,8 +28,8 @@ const statusEnum = [...transferStatuses];
 const transferLineResponse = obj({
   id, transfer_id: id, product_id: id, product_sku: str, product_name: str,
   product_type: { type: 'string', enum: ['part_bulk', 'part_serialized', 'service', 'non_inventory'] },
-  quantity: numericString, dispatched_unit_cost: nullableString, created_at: timestamp,
-}, ['id', 'transfer_id', 'product_id', 'product_sku', 'product_name', 'product_type', 'quantity', 'dispatched_unit_cost', 'created_at'], true);
+  quantity: numericString, dispatched_unit_cost: nullableString, serial_numbers: arrayOf(str), created_at: timestamp,
+}, ['id', 'transfer_id', 'product_id', 'product_sku', 'product_name', 'product_type', 'quantity', 'dispatched_unit_cost', 'serial_numbers', 'created_at'], true);
 const transferEventResponse = obj({
   id, transfer_id: id, event_type: { type: 'string', enum: statusEnum }, note: nullableString,
   actor_user_id: nullableId, actor_name: nullableString, actor_type: { type: 'string', enum: ['user', 'api_key', 'system'] }, created_at: timestamp,
@@ -65,7 +65,7 @@ export async function registerTransferRoutes(app: FastifyInstance, db: Kysely<un
     schema: { summary: 'List stock transfers that involve a location', querystring: listQuery, response: result(arrayOf(transferSummaryResponse)) },
   }, async request => listTransfers(db, actorOf(request), listTransfersQuery.parse(request.query)));
   app.post('/api/v1/transfers', {
-    schema: { summary: 'Request a bulk stock transfer between two locations', body: createBody, response: result(transferDetailResponse, 201) },
+    schema: { summary: 'Request a bulk or serialized stock transfer between two locations', body: createBody, response: result(transferDetailResponse, 201) },
   }, async (request, reply) => reply.code(201).send(await createTransfer(db, actorOf(request), createTransferInput.parse(request.body))));
   app.get('/api/v1/transfers/:id', {
     schema: { summary: 'Get one stock transfer with lines and history', params, response: result(transferDetailResponse) },

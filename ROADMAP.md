@@ -22,7 +22,7 @@ These were the last open items from the phases below. Each was built as its own 
   - [x] Multiple offsite targets with per-target retry state, while the environment single-target setup keeps working.
   - [x] Restore verification, SuperAdmin restore from the admin console with a typed confirmation and safety backup, and in-app failure alerts. Email or webhook alert delivery is not built. Restore requires a password session and an active SuperAdmin role; missing or changed backup files stop before the safety backup, and a failed or busy safety backup does not start the restore.
   - [x] First-run setup wizard on the sign-in screen when no users exist. Repeat and concurrent setup requests return 409 without changes; a location code already used by an inactive or archived location returns a clear 409.
-- [x] Inter-location stock transfers with request, in-transit, receive, and cancel states. Bulk products only; serialized product transfers are rejected with a clear 409.
+- [x] Inter-location stock transfers with request, in-transit, receive, and cancel states. Bulk and serialized products transfer between active locations. Serialized transfers need a whole quantity, pick available in-stock units oldest first when sent, keep each unit's cost, move to the receiving bin, and show serial numbers in transfer details.
 - [x] Supplier price and stock adapters over a generic HTTP JSON contract with append-only quote snapshots. Supplier-specific auth (DigiKey, Mouser, LCSC) is not built.
 - [x] Small fixes: unused variable lint error fixed; period close screen still not viewed in a browser.
 - [x] Final docs, changelog, and full checks

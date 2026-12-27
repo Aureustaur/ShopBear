@@ -9,7 +9,7 @@ type Stock = { product_id: string; bin_id: string | null; quantity_on_hand: stri
 type Movement = { id: string; movement_type: string; quantity_delta: string | number; unit_cost: string | number | null; reason: string | null; bin_id: string | null; created_at: string };
 type Unit = { id: string; serial_number: string; status: string; bin_id: string | null };
 type LocationOption = { id: string; name: string; code: string; is_active: boolean };
-type TransferLine = { id: string; product_id: string; product_sku: string; product_name: string; quantity: string; dispatched_unit_cost: string | null };
+type TransferLine = { id: string; product_id: string; product_sku: string; product_name: string; quantity: string; dispatched_unit_cost: string | null; serial_numbers?: string[] };
 type TransferEvent = { id: string; event_type: string; note: string | null; actor_name: string | null; created_at: string };
 type Transfer = {
   id: string; from_location_id: string; to_location_id: string; from_location_name: string; to_location_name: string;
@@ -158,6 +158,9 @@ export function Inventory({ locationId, canWrite, canCatalogWrite, canAdjust, re
   function addTransferLine() {
     if (!transferDraft || !transferProductId || !transferQuantity.trim()) return;
     if (transferDraft.lines.some(line => line.product_id === transferProductId)) { setError('Each product can appear only once on a transfer.'); return; }
+    if (products.find(product => product.id === transferProductId)?.product_type === 'part_serialized' && !Number.isInteger(Number(transferQuantity))) {
+      setError('Serialized transfers need a whole quantity.'); return;
+    }
     setTransferDraft({ ...transferDraft, lines: [...transferDraft.lines, { product_id: transferProductId, quantity: transferQuantity.trim() }] });
     setTransferProductId(''); setTransferQuantity('1'); setError('');
   }
@@ -190,6 +193,7 @@ export function Inventory({ locationId, canWrite, canCatalogWrite, canAdjust, re
     } catch (e) { setError(msg(e)); }
   }
   const productName = (productId: string) => { const item = products.find(product => product.id === productId); return item ? `${item.name} (${item.sku})` : productId; };
+  const transferProductIsSerialized = products.find(product => product.id === transferProductId)?.product_type === 'part_serialized';
   function totals(id: string) {
     const sums = stock.filter(item => item.product_id === id).reduce((sum, item) => ({ onHand: sum.onHand + thousandths(item.quantity_on_hand), reserved: sum.reserved + thousandths(item.reserved), available: sum.available + thousandths(item.available) }), { onHand: 0n, reserved: 0n, available: 0n });
     return { onHand: formatQuantity(sums.onHand), reserved: formatQuantity(sums.reserved), available: formatQuantity(sums.available) };
@@ -221,27 +225,27 @@ export function Inventory({ locationId, canWrite, canCatalogWrite, canAdjust, re
       </>}
     </section></div>
     <section className="panel" aria-label="Location transfers">
-      <div className="section-heading"><div><h2>Location transfers</h2><p>Move bulk stock between locations. Requested transfers do not change stock until sent.</p></div>{canWrite && <button type="button" disabled={busy} onClick={openTransfer}>New transfer</button>}</div>
+      <div className="section-heading"><div><h2>Location transfers</h2><p>Move bulk or serialized stock between locations. Requested transfers do not change stock until sent.</p></div>{canWrite && <button type="button" disabled={busy} onClick={openTransfer}>New transfer</button>}</div>
       {transferDraft && <form className="location-form" onSubmit={event => void saveTransfer(event)}><h3>New transfer</h3>
         <fieldset disabled={busy} style={{ display: 'contents' }}>
           <label className="field">Destination location<select required value={transferDraft.to_location_id} onChange={event => setTransferDraft({ ...transferDraft, to_location_id: event.target.value })}><option value="">Choose a location</option>{locations.filter(item => item.is_active && item.id !== locationId).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
           <label className="field">Note<input maxLength={2000} value={transferDraft.note} onChange={event => setTransferDraft({ ...transferDraft, note: event.target.value })} /></label>
-          <label className="field">Product<select value={transferProductId} onChange={event => setTransferProductId(event.target.value)}><option value="">Choose a bulk product</option>{products.filter(product => product.product_type === 'part_bulk').map(product => <option key={product.id} value={product.id}>{product.name} ({product.sku})</option>)}</select></label>
-          <label className="field">Quantity<input type="number" min="0.001" step="0.001" value={transferQuantity} onChange={event => setTransferQuantity(event.target.value)} /></label>
+          <label className="field">Product<select value={transferProductId} onChange={event => setTransferProductId(event.target.value)}><option value="">Choose a product</option>{products.filter(product => product.product_type === 'part_bulk' || product.product_type === 'part_serialized').map(product => <option key={product.id} value={product.id}>{product.name} ({product.sku})</option>)}</select></label>
+          <label className="field">Quantity<input type="number" min={transferProductIsSerialized ? '1' : '0.001'} step={transferProductIsSerialized ? '1' : '0.001'} value={transferQuantity} onChange={event => setTransferQuantity(event.target.value)} /></label>
         </fieldset>
         <ul className="location-list">{transferDraft.lines.map((line, index) => <li key={`${line.product_id}-${index}`}><span>{productName(line.product_id)} · {line.quantity}</span><button type="button" className="text-button" disabled={busy} onClick={() => setTransferDraft({ ...transferDraft, lines: transferDraft.lines.filter((_, position) => position !== index) })}>Remove</button></li>)}</ul>
         <div className="row-actions"><button type="button" className="secondary" disabled={busy || !transferProductId || !transferQuantity.trim()} onClick={addTransferLine}>Add line</button><button disabled={busy || !transferDraft.to_location_id || !transferDraft.lines.length}>Request transfer</button><button type="button" className="secondary" disabled={busy} onClick={() => setTransferDraft(null)}>Cancel</button></div>
-        <p>Serialized products are not supported for transfers yet. Sending deducts source stock; receiving adds it at the dispatched average cost.</p>
+        <p>Serialized transfers choose available in-stock units oldest first when sent and keep each unit's cost. Sending deducts source stock; receiving adds it at cost.</p>
       </form>}
       {!transfers.length ? <p>No transfers involve this location.</p> : <ul className="location-list">{transfers.map(transfer => <li key={transfer.id}><div>
         <button type="button" className="text-button customer-name" disabled={busy} aria-pressed={openTransferId === transfer.id} onClick={() => void toggleTransfer(transfer.id)}>{transfer.from_location_name} → {transfer.to_location_name}</button>
         <p>{transfer.status.replaceAll('_', ' ')} · {transfer.line_count} line{transfer.line_count === 1 ? '' : 's'} · requested {new Date(transfer.requested_at).toLocaleString()}</p>
         {transfer.note && <p>{transfer.note}</p>}
-        {openTransferId === transfer.id && transfer.lines && <div className="table-wrap"><table><thead><tr><th>Product</th><th>Quantity</th><th>Dispatched unit cost</th></tr></thead><tbody>{transfer.lines.map(line => <tr key={line.id}><td>{line.product_name} ({line.product_sku})</td><td>{line.quantity}</td><td>{line.dispatched_unit_cost ?? '—'}</td></tr>)}</tbody></table></div>}
+        {openTransferId === transfer.id && transfer.lines && <div className="table-wrap"><table><thead><tr><th>Product</th><th>Quantity</th><th>Dispatched unit cost</th><th>Serial numbers</th></tr></thead><tbody>{transfer.lines.map(line => <tr key={line.id}><td>{line.product_name} ({line.product_sku})</td><td>{line.quantity}</td><td>{line.dispatched_unit_cost ?? '—'}</td><td>{line.serial_numbers?.length ? line.serial_numbers.join(', ') : '—'}</td></tr>)}</tbody></table></div>}
         {openTransferId === transfer.id && transfer.events && <p>History: {transfer.events.map(event => `${event.event_type.replaceAll('_', ' ')}${event.actor_name ? ` by ${event.actor_name}` : ''}`).join(' · ')}</p>}
       </div>{canWrite && transfer.status === 'requested' && transfer.from_location_id === locationId && <div className="row-actions"><button type="button" disabled={busy} onClick={() => void transferAction(transfer.id, 'send')}>Send</button><button type="button" className="secondary" disabled={busy} onClick={() => void transferAction(transfer.id, 'cancel')}>Cancel</button></div>}
       {canWrite && transfer.status === 'in_transit' && transfer.to_location_id === locationId && <div className="row-actions"><label className="compact-field">Destination bin<select value={receiveBinId} onChange={event => setReceiveBinId(event.target.value)}><option value="">No bin</option>{bins.map(bin => <option key={bin.id} value={bin.id}>{bin.code} {bin.name}</option>)}</select></label><button type="button" disabled={busy} onClick={() => void receiveTransfer(transfer.id)}>Receive</button></div>}
       </li>)}</ul>}
-      <p>Transfers move bulk stock only. Serialized products are not supported yet. Requesting a transfer does not move stock; sending deducts source stock and receiving adds it at the dispatched average cost.</p>
+      <p>Transfers move bulk and serialized stock. Requesting a transfer does not move stock; sending deducts source stock and receiving adds it to the destination. Serialized transfers choose available in-stock units oldest first when sent.</p>
     </section></main>;
 }

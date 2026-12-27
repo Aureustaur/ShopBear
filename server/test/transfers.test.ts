@@ -52,7 +52,7 @@ describe('inter-location stock transfers', () => {
     }
   });
 
-  it('moves bulk stock between locations with send, receive, cancel, and access checks', async () => {
+  it('moves bulk and serialized stock between locations with send, receive, cancel, and access checks', async () => {
     if (!app || !db) throw new Error('Transfers test setup failed');
     const server = app;
     const database = db;
@@ -131,9 +131,9 @@ describe('inter-location stock transfers', () => {
     expect((await createTransfer({ from_location_id: location, to_location_id: location, lines: [{ product_id: bulkA, quantity: '1' }] })).statusCode).toBe(400);
     expect((await createTransfer({ from_location_id: location, to_location_id: otherLocation, lines: [{ product_id: bulkA, quantity: '1' }, { product_id: bulkA, quantity: '1' }] })).statusCode).toBe(400);
     expect((await createTransfer({ from_location_id: location, to_location_id: otherLocation, lines: [{ product_id: service, quantity: '1' }] })).statusCode).toBe(400);
-    const serializedAttempt = await createTransfer({ from_location_id: location, to_location_id: otherLocation, lines: [{ product_id: serialized, quantity: '1' }] });
-    expect(serializedAttempt.statusCode).toBe(409);
-    expect(serializedAttempt.json().error).toContain('Serialized');
+    const serializedAttempt = await createTransfer({ from_location_id: location, to_location_id: otherLocation, lines: [{ product_id: serialized, quantity: '1.5' }] });
+    expect(serializedAttempt.statusCode).toBe(400);
+    expect(serializedAttempt.json().error).toContain('whole quantity');
     expect((await createTransfer({ from_location_id: location, to_location_id: otherLocation, lines: [{ product_id: bulkA, quantity: '0' }] })).statusCode).toBe(400);
     expect((await createTransfer({ from_location_id: location, to_location_id: otherLocation, lines: [{ product_id: bulkA, quantity: '1.2345' }] })).statusCode).toBe(400);
     expect((await createTransfer({ from_location_id: location, to_location_id: otherLocation, lines: [{ product_id: '00000000-0000-4000-8000-000000000000', quantity: '1' }] })).statusCode).toBe(404);
@@ -253,5 +253,83 @@ describe('inter-location stock transfers', () => {
     await expect(sql`UPDATE stock_transfer_events SET note='changed' WHERE transfer_id=${transferId}`.execute(database)).rejects.toThrow(/immutable/);
     await expect(sql`DELETE FROM stock_transfers WHERE id=${transferId}`.execute(database)).rejects.toThrow(/cannot be deleted/);
     await expect(sql`UPDATE stock_transfers SET status='requested' WHERE id=${transferId}`.execute(database)).rejects.toThrow(/Invalid stock transfer status change/);
+
+    // Serialized products transfer whole in-stock units oldest first and keep each unit's cost.
+    const receiveUnit = async (binId: string, serialNumber: string, cost: string) => {
+      const response = await inject({ method: 'POST', url: '/api/v1/inventory/units', payload: {
+        location_id: location, product_id: serialized, bin_id: binId, serial_number: serialNumber, unit_cost: cost, reason: 'Serialized transfer setup',
+      } });
+      expect(response.statusCode).toBe(201);
+      return String(response.json().id);
+    };
+    const serialOne = await receiveUnit(sourceBinA, 'TR-SN-1', '10.0000');
+    const serialTwo = await receiveUnit(sourceBinB, 'TR-SN-2', '14.0000');
+    const serialThree = await receiveUnit(sourceBinA, 'TR-SN-3', '18.0000');
+    const reserveSerial = await inject({ method: 'POST', url: '/api/v1/inventory/reservations', payload: {
+      location_id: location, product_id: serialized, bin_id: sourceBinA, inventory_unit_id: serialThree, quantity: '1',
+      reference_type: 'test', reference_id: 'serialized-transfer-reserve',
+    } });
+    expect(reserveSerial.statusCode).toBe(201);
+
+    // A reserved unit is not available, so a send for three units fails and changes nothing.
+    const tooManySerial = await createTransfer({ from_location_id: location, to_location_id: otherLocation, lines: [{ product_id: serialized, quantity: '3' }] });
+    expect(tooManySerial.statusCode).toBe(201);
+    expect(tooManySerial.json().lines[0]).toMatchObject({ product_type: 'part_serialized', quantity: '3.000', serial_numbers: [] });
+    const tooManySerialId: string = tooManySerial.json().id;
+    expect((await sourceManager({ method: 'POST', url: `/api/v1/transfers/${tooManySerialId}/send` })).statusCode).toBe(409);
+    expect((await inject({ method: 'GET', url: `/api/v1/transfers/${tooManySerialId}` })).json()).toMatchObject({ status: 'requested', sent_at: null });
+    const serialUnitsBeforeSend = (await inject({ method: 'GET', url: `/api/v1/inventory/units?location_id=${location}&product_id=${serialized}` })).json() as { status: string }[];
+    expect(serialUnitsBeforeSend.every(unit => unit.status !== 'in_transit')).toBe(true);
+    expect((await sql<{ n: string }>`SELECT count(*)::text AS n FROM inventory_movements WHERE product_id=${serialized} AND movement_type='transfer_out'`.execute(database)).rows).toEqual([{ n: '0' }]);
+    expect((await sourceManager({ method: 'POST', url: `/api/v1/transfers/${tooManySerialId}/cancel` })).statusCode).toBe(200);
+
+    const serialTransfer = await createTransfer({ from_location_id: location, to_location_id: otherLocation, lines: [{ product_id: serialized, quantity: '2' }] });
+    expect(serialTransfer.statusCode).toBe(201);
+    const serialTransferId: string = serialTransfer.json().id;
+    const sentSerial = await sourceManager({ method: 'POST', url: `/api/v1/transfers/${serialTransferId}/send` });
+    expect(sentSerial.statusCode).toBe(200);
+    expect(sentSerial.json()).toMatchObject({ status: 'in_transit' });
+    expect(sentSerial.json().lines[0]).toMatchObject({
+      product_type: 'part_serialized', quantity: '2.000', dispatched_unit_cost: '12.000000', serial_numbers: ['TR-SN-1', 'TR-SN-2'],
+    });
+    const afterSendUnits = (await inject({ method: 'GET', url: `/api/v1/inventory/units?location_id=${location}&product_id=${serialized}` })).json() as { id: string; status: string }[];
+    expect(afterSendUnits.filter(unit => unit.id === serialOne || unit.id === serialTwo).map(unit => unit.status)).toEqual(['in_transit', 'in_transit']);
+    expect(afterSendUnits.find(unit => unit.id === serialThree)?.status).toBe('reserved');
+    const sourceSerialStock = (await inject({ method: 'GET', url: `/api/v1/inventory/stock?location_id=${location}&product_id=${serialized}` })).json() as { quantity_on_hand: string; reserved: string; available: string }[];
+    expect(sourceSerialStock.reduce((sum, row) => sum + Number(row.quantity_on_hand), 0)).toBe(1);
+    expect(sourceSerialStock.reduce((sum, row) => sum + Number(row.reserved), 0)).toBe(1);
+    expect(sourceSerialStock.reduce((sum, row) => sum + Number(row.available), 0)).toBe(0);
+    const sourceSerialMoves = (await sql<{ inventory_unit_id: string; quantity_delta: string }>`SELECT inventory_unit_id, quantity_delta::text AS quantity_delta
+      FROM inventory_movements WHERE product_id=${serialized} AND movement_type='transfer_out' ORDER BY sequence`.execute(database)).rows;
+    expect(sourceSerialMoves.map(move => move.inventory_unit_id)).toEqual([serialOne, serialTwo]);
+    expect(sourceSerialMoves.every(move => move.quantity_delta === '-1.000')).toBe(true);
+
+    const receivedSerial = await destManager({ method: 'POST', url: `/api/v1/transfers/${serialTransferId}/receive`, payload: { bin_id: destBin } });
+    expect(receivedSerial.statusCode).toBe(200);
+    expect(receivedSerial.json()).toMatchObject({ status: 'received' });
+    expect(receivedSerial.json().lines[0].serial_numbers).toEqual(['TR-SN-1', 'TR-SN-2']);
+    const destUnits = (await inject({ method: 'GET', url: `/api/v1/inventory/units?location_id=${otherLocation}&product_id=${serialized}` })).json() as { id: string; status: string; bin_id: string | null; unit_cost: string; location_id: string }[];
+    expect(destUnits).toHaveLength(2);
+    expect(destUnits.every(unit => unit.status === 'in_stock' && unit.bin_id === destBin && unit.location_id === otherLocation)).toBe(true);
+    expect(Number(destUnits.find(unit => unit.id === serialOne)?.unit_cost)).toBe(10);
+    expect(Number(destUnits.find(unit => unit.id === serialTwo)?.unit_cost)).toBe(14);
+    const destSerialStock = (await inject({ method: 'GET', url: `/api/v1/inventory/stock?location_id=${otherLocation}&product_id=${serialized}` })).json() as { bin_id: string | null; quantity_on_hand: string; available: string }[];
+    expect(destSerialStock).toHaveLength(1);
+    expect(destSerialStock[0]).toMatchObject({ bin_id: destBin });
+    expect(Number(destSerialStock[0]?.quantity_on_hand)).toBe(2);
+    expect(Number(destSerialStock[0]?.available)).toBe(2);
+    const destSerialCost = (await sql<{ average_cost: string }>`SELECT average_cost::text AS average_cost FROM inventory_costs
+      WHERE location_id=${otherLocation} AND product_id=${serialized}`.execute(database)).rows[0];
+    expect(Number(destSerialCost?.average_cost)).toBe(12);
+    const destSerialMoves = (await sql<{ inventory_unit_id: string; quantity_delta: string; unit_cost: string; source_unit_cost: string | null; reference_type: string; reference_id: string; location_id: string }>`
+      SELECT inventory_unit_id, quantity_delta::text AS quantity_delta, unit_cost::text AS unit_cost, source_unit_cost::text AS source_unit_cost,
+        reference_type, reference_id, location_id FROM inventory_movements
+      WHERE product_id=${serialized} AND movement_type='transfer_in' ORDER BY sequence`.execute(database)).rows;
+    expect(destSerialMoves).toHaveLength(2);
+    expect(destSerialMoves.map(move => move.inventory_unit_id)).toEqual([serialOne, serialTwo]);
+    expect(destSerialMoves.every(move => move.quantity_delta === '1.000' && move.reference_type === 'stock_transfer'
+      && move.reference_id === serialTransferId && move.location_id === otherLocation)).toBe(true);
+    expect(Number(destSerialMoves[0]?.source_unit_cost)).toBe(10);
+    expect(Number(destSerialMoves[1]?.source_unit_cost)).toBe(14);
   });
 });

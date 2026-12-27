@@ -24,8 +24,8 @@ export const listTransfersQuery = z.object({ location_id: uuid, status: z.enum(t
 export type CreateTransferInput = z.infer<typeof createTransferInput>;
 
 const NOTES = [
-  'Transfers move bulk stock between active locations. Serialized products are not supported yet.',
-  'Requesting a transfer does not move stock. Sending deducts stock from the source location; receiving adds it to the destination at the dispatched average cost.',
+  'Transfers move bulk and serialized stock between active locations. Serialized transfers choose available in-stock units oldest first when sent.',
+  'Requesting a transfer does not move stock. Sending deducts stock from the source location; receiving adds it to the destination. Bulk stock uses the dispatched average cost. Serialized units keep their own cost and move into the receiving bin.',
   'In-transit transfers can only be received. Only requested transfers can be cancelled. Transfer lines, dispatches, and history cannot be changed.',
 ];
 
@@ -60,7 +60,11 @@ async function loadTransfer(db: DB, p: Principal, id: string): Promise<Row> {
   const header = (await sql<Row>`${transferSummary} WHERE t.organization_id=${p.orgId} AND t.id=${id}`.execute(db)).rows[0];
   if (!header) throw new PlatformError('Transfer not found', 404);
   const lines = (await sql<Row>`SELECT l.id, l.transfer_id, l.product_id, pr.sku AS product_sku, pr.name AS product_name,
-      pr.product_type, l.quantity::text AS quantity, d.unit_cost::text AS dispatched_unit_cost, l.created_at
+      pr.product_type, l.quantity::text AS quantity, d.unit_cost::text AS dispatched_unit_cost, l.created_at,
+      COALESCE((SELECT json_agg(u.serial_number ORDER BY u.serial_number)
+        FROM inventory_movements m JOIN inventory_units u ON u.organization_id=m.organization_id AND u.id=m.inventory_unit_id
+        WHERE m.organization_id=l.organization_id AND m.product_id=l.product_id AND m.movement_type='transfer_out'
+          AND m.reference_type='stock_transfer' AND m.reference_id=l.transfer_id::text AND m.inventory_unit_id IS NOT NULL), '[]'::json) AS serial_numbers
     FROM stock_transfer_lines l
     JOIN products pr ON pr.organization_id=l.organization_id AND pr.id=l.product_id
     LEFT JOIN stock_transfer_dispatches d ON d.organization_id=l.organization_id AND d.transfer_line_id=l.id
@@ -110,7 +114,10 @@ export async function createTransfer(db: Kysely<unknown>, p: Principal | null, i
     for (const line of input.lines) {
       const prod = products.find(item => item.id === line.product_id);
       if (!prod || prod.archived_at) throw new PlatformError('Product not found', 404);
-      if (prod.product_type === 'part_serialized') throw new PlatformError('Serialized products are not supported for transfer yet', 409);
+      if (prod.product_type === 'part_serialized') {
+        if (!Number.isInteger(Number(line.quantity))) throw new PlatformError('Serialized transfers need a whole quantity');
+        continue;
+      }
       if (prod.product_type !== 'part_bulk') throw new PlatformError('Product does not track stock');
     }
     const saved = (await sql<{ id: string }>`INSERT INTO stock_transfers(organization_id, from_location_id, to_location_id, note, requested_by)

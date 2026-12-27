@@ -229,12 +229,30 @@ export async function receivePurchaseStock(trx:Transaction<unknown>,p:Principal,
   throw new PlatformError('Product does not track stock');
 }
 export type StockTransferMoveInput = {transferId:string;locationId:string;productId:string;quantity:string};
-// Deducts bulk stock from the source location across bins with available stock, in bin code order.
-// Returns the source average cost recorded on the transfer dispatch.
+// Deducts bulk stock across bins in bin code order, or the oldest available serialized units.
+// Returns the line unit cost recorded on the transfer dispatch.
 export async function sendStockTransferStock(trx:Transaction<unknown>,p:Principal,input:StockTransferMoveInput):Promise<{unitCost:string}> {
   const prod=await product(trx,p,input.productId,true);
-  if(prod.product_type!=='part_bulk') throw new PlatformError('Only bulk products are supported for transfers',409);
+  if(prod.product_type!=='part_bulk' && prod.product_type!=='part_serialized') throw new PlatformError('Product does not track stock',409);
   await stockLock(trx,p,input.locationId,input.productId);
+  if(prod.product_type==='part_serialized') {
+    const qty=Number(input.quantity);
+    if(!Number.isInteger(qty)) throw new PlatformError('Serialized transfers need a whole quantity',409);
+    const units=(await sql<{id:string;bin_id:string|null;unit_cost:string}>`SELECT id, bin_id, unit_cost::text AS unit_cost FROM inventory_units
+      WHERE organization_id=${p.orgId} AND location_id=${input.locationId} AND product_id=${input.productId} AND status='in_stock'
+      ORDER BY received_at,id LIMIT ${qty}`.execute(trx)).rows;
+    if(units.length!==qty) throw new PlatformError('Insufficient available stock',409);
+    const avg=await cost(trx,p,input.locationId,input.productId);
+    let totalCost=0;
+    for(const unit of units) {
+      const updated=await sql`UPDATE inventory_units SET status='in_transit'
+        WHERE id=${unit.id} AND status='in_stock' RETURNING id`.execute(trx);
+      if(!updated.rows.length) throw new PlatformError('Unit not available',409);
+      await movement(trx,p,input.locationId,input.productId,unit.bin_id,unit.id,'transfer_out','-1',avg,null,'stock_transfer',input.transferId,null);
+      totalCost+=Number(unit.unit_cost);
+    }
+    return {unitCost:(totalCost/qty).toFixed(6)};
+  }
   const levels=(await sql<{id:string;bin_id:string|null;available:string}>`SELECT s.id,s.bin_id,
     (s.quantity_on_hand-COALESCE((SELECT sum(r.quantity) FROM stock_reservations r WHERE r.location_id=s.location_id AND r.product_id=s.product_id AND r.bin_id IS NOT DISTINCT FROM s.bin_id AND inventory_unit_id IS NULL AND status='active'),0))::text AS available
     FROM stock_levels s LEFT JOIN bins b ON b.id=s.bin_id AND b.location_id=s.location_id
@@ -261,11 +279,33 @@ export async function sendStockTransferStock(trx:Transaction<unknown>,p:Principa
   return {unitCost:avg};
 }
 export type StockTransferReceiveInput = {transferId:string;locationId:string;productId:string;quantity:string;unitCost:string;binId:string|null};
-// Adds received transfer stock at the destination at the dispatched cost.
+// Adds received bulk stock at the dispatched cost, or moves dispatched serialized units to the destination.
 export async function receiveStockTransferStock(trx:Transaction<unknown>,p:Principal,input:StockTransferReceiveInput):Promise<Row> {
   const prod=await product(trx,p,input.productId,true);
-  if(prod.product_type!=='part_bulk') throw new PlatformError('Only bulk products are supported for transfers',409);
+  if(prod.product_type!=='part_bulk' && prod.product_type!=='part_serialized') throw new PlatformError('Product does not track stock',409);
   await bin(trx,p,input.locationId,input.binId); await stockLock(trx,p,input.locationId,input.productId);
+  if(prod.product_type==='part_serialized') {
+    const qty=Number(input.quantity);
+    if(!Number.isInteger(qty) || qty<1) throw new PlatformError('Serialized transfers need a whole quantity',409);
+    const units=(await sql<{id:string;unit_cost:string}>`SELECT u.id, u.unit_cost::text AS unit_cost
+      FROM inventory_movements m JOIN inventory_units u ON u.organization_id=m.organization_id AND u.id=m.inventory_unit_id
+      WHERE m.organization_id=${p.orgId} AND m.movement_type='transfer_out' AND m.reference_type='stock_transfer'
+        AND m.reference_id=${input.transferId} AND m.product_id=${input.productId} AND m.inventory_unit_id IS NOT NULL
+        AND u.status='in_transit' AND u.location_id=m.location_id
+      ORDER BY m.sequence`.execute(trx)).rows;
+    if(units.length!==qty) throw new PlatformError('Dispatched serialized units are not available',409);
+    let lastUnit:Row|null=null; let lastMove:Row|null=null;
+    for(const unit of units) {
+      const average=await receiveCost(trx,p,input.locationId,input.productId,'1',unit.unit_cost);
+      const updated=(await sql<Row>`UPDATE inventory_units SET location_id=${input.locationId}, bin_id=${input.binId}, status='in_stock'
+        WHERE id=${unit.id} AND organization_id=${p.orgId} AND status='in_transit' RETURNING *`.execute(trx)).rows[0];
+      if(!updated) throw new PlatformError('Dispatched serialized unit not found',409);
+      lastUnit=updated;
+      lastMove=await movement(trx,p,input.locationId,input.productId,input.binId,unit.id,'transfer_in','1',average,null,'stock_transfer',input.transferId,unit.unit_cost);
+    }
+    if(!lastUnit || !lastMove) throw new PlatformError('Transfer has no serialized units',409);
+    return {unit:lastUnit,movement:lastMove};
+  }
   const average=await receiveCost(trx,p,input.locationId,input.productId,input.quantity,input.unitCost);
   await sql`INSERT INTO stock_levels(organization_id,location_id,product_id,bin_id) VALUES (${p.orgId},${input.locationId},${input.productId},${input.binId}) ON CONFLICT(location_id,product_id,bin_id) DO NOTHING`.execute(trx);
   const level=(await sql<Row>`UPDATE stock_levels SET quantity_on_hand=quantity_on_hand+${input.quantity}::numeric,updated_at=now()

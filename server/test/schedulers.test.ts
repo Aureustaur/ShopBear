@@ -21,7 +21,7 @@ const databaseName = `schedulers_${randomBytes(8).toString('hex')}_test`;
 const isolatedUrl = new URL(testUrl);
 isolatedUrl.pathname = `/${databaseName}`;
 let created = false;
-let db: Kysely<unknown> | undefined;
+let db!: Kysely<unknown>;
 let org = '';
 let locA = '';
 let locB = '';
@@ -35,16 +35,34 @@ let activeStoreRequests = 0;
 let maxActiveStoreRequests = 0;
 
 async function waitFor(check: () => Promise<boolean> | boolean, label: string): Promise<void> {
-  for (let index = 0; index < 120; index++) {
+  for (let attempt = 0; attempt < 200; attempt++) {
     if (await check()) return;
-    await new Promise(resolve => setTimeout(resolve, 25));
+    await new Promise(resolve => setTimeout(resolve, 50));
   }
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+async function insertJob(location: string): Promise<string> {
+  const payload = { event: 'stock.update', location_id: location };
+  const row = (await sql<{ id: string }>`INSERT INTO commerce_sync_jobs(organization_id, location_id, job_type, payload)
+    VALUES (${org}, ${location}, 'stock_snapshot', ${JSON.stringify(payload)}::jsonb) RETURNING id`.execute(db)).rows[0];
+  if (!row) throw new Error('Commerce sync job insert failed');
+  return row.id;
+}
+
+async function jobState(id: string) {
+  return (await sql<{
+    status: string; attempts: number; last_error: string | null; sent_at: string | null;
+    retry_seconds: number | null; no_next_attempt: boolean;
+  }>`SELECT status, attempts, last_error, sent_at,
+      EXTRACT(EPOCH FROM (next_attempt_at - updated_at))::float AS retry_seconds,
+      (next_attempt_at IS NULL) AS no_next_attempt
+    FROM commerce_sync_jobs WHERE id=${id}`.execute(db)).rows[0];
+}
+
 type CapturedInterval = {
   fn: () => void; ms: number | undefined;
-  timer: { unref: ReturnType<typeof vi.fn>; ref: ReturnType<typeof vi.fn> };
+  timer: { unref: ReturnType<typeof vi.fn> };
 };
 
 function captureIntervals(): {
@@ -54,7 +72,7 @@ function captureIntervals(): {
 } {
   const scheduled: CapturedInterval[] = [];
   const setSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation(((callback: (...args: unknown[]) => unknown, ms?: number) => {
-    const timer = { unref: vi.fn(), ref: vi.fn() };
+    const timer = { unref: vi.fn() };
     scheduled.push({ fn: () => { void callback(); }, ms, timer });
     return timer as unknown as NodeJS.Timeout;
   }) as unknown as typeof setInterval);
@@ -95,26 +113,26 @@ describe('automatic ledger and commerce sync schedulers', () => {
     storeUrl = `http://127.0.0.1:${address.port}/shopbear/sync`;
 
     db = createDatabase(isolatedUrl.toString());
-    const database = db;
-    await migrate(database, 'up');
-    await seed(database);
-    const seeded = (await sql<{ id: string; organization_id: string }>`SELECT id, organization_id FROM locations ORDER BY created_at LIMIT 1`.execute(database)).rows[0];
+    await migrate(db, 'up');
+    await seed(db);
+    const seeded = (await sql<{ id: string; organization_id: string }>`SELECT id, organization_id FROM locations ORDER BY created_at LIMIT 1`.execute(db)).rows[0];
     if (!seeded) throw new Error('Seeded location missing');
     org = seeded.organization_id;
     locA = seeded.id;
-    const makeLocation = async (name: string, code: string, archived = false) => {
-      const row = (await sql<{ id: string }>`INSERT INTO locations(organization_id, name, code, timezone, archived_at)
-        VALUES (${org}, ${name}, ${code}, 'UTC', CASE WHEN ${archived} THEN now() ELSE NULL END) RETURNING id`.execute(database)).rows[0];
+    const makeLocation = async (name: string, code: string, options: { archived?: boolean; active?: boolean } = {}) => {
+      const archived = options.archived ?? false;
+      const active = options.active ?? true;
+      const row = (await sql<{ id: string }>`INSERT INTO locations(organization_id, name, code, timezone, archived_at, is_active)
+        VALUES (${org}, ${name}, ${code}, 'UTC', CASE WHEN ${archived} THEN now() ELSE NULL END, ${active}) RETURNING id`.execute(db)).rows[0];
       if (!row) throw new Error(`Location ${code} missing`);
       return row.id;
     };
     locB = await makeLocation('Scheduler branch', 'SCH-B');
-    locArchived = await makeLocation('Archived scheduler branch', 'SCH-C', true);
-    locInactive = (await sql<{ id: string }>`INSERT INTO locations(organization_id, name, code, timezone, is_active)
-      VALUES (${org}, 'Inactive scheduler branch', 'SCH-D', 'UTC', false) RETURNING id`.execute(database)).rows[0]?.id ?? '';
+    locArchived = await makeLocation('Archived scheduler branch', 'SCH-C', { archived: true });
+    locInactive = await makeLocation('Inactive scheduler branch', 'SCH-D', { active: false });
     await sql`INSERT INTO commerce_connectors(organization_id, location_id, platform, webhook_url, secret, enabled)
       VALUES (${org}, ${locA}, 'custom', ${storeUrl}, 'scheduler-secret', true),
-        (${org}, ${locB}, 'custom', ${storeUrl}, 'scheduler-secret', true)`.execute(database);
+        (${org}, ${locB}, 'custom', ${storeUrl}, 'scheduler-secret', true)`.execute(db);
   });
 
   afterAll(async () => {
@@ -137,37 +155,35 @@ describe('automatic ledger and commerce sync schedulers', () => {
   });
 
   it('posts automatic ledger entries through locked dates and isolates per-location failures', async () => {
-    if (!db) throw new Error('Scheduler test setup failed');
-    const database = db;
     const addExpense = async (location: string, date: string, description: string, amount: string) => {
       const row = (await sql<{ id: string }>`INSERT INTO expenses(organization_id, location_id, expense_date, category, description, amount)
-        VALUES (${org}, ${location}, ${date}::date, 'supplies', ${description}, ${amount}::numeric) RETURNING id`.execute(database)).rows[0];
+        VALUES (${org}, ${location}, ${date}::date, 'supplies', ${description}, ${amount}::numeric) RETURNING id`.execute(db)).rows[0];
       if (!row) throw new Error('Expense insert failed');
       return row.id;
     };
     const sourceIds = async () => (await sql<{ source_id: string }>`SELECT source_id FROM journal_entries
-      WHERE organization_id=${org} AND automatic=true`.execute(database)).rows.map(row => row.source_id);
+      WHERE organization_id=${org} AND automatic=true`.execute(db)).rows.map(row => row.source_id);
 
     await sql`INSERT INTO manual_period_events(organization_id, location_id, event_type, closed_through)
-      VALUES (${org}, ${locA}, 'close', '2026-03-31')`.execute(database);
-    const lockedA = await addExpense(locA, '2026-03-10', 'Locked expense', '10.00');
-    const openA = await addExpense(locA, '2026-04-05', 'Open expense A', '20.00');
-    const openB = await addExpense(locB, '2026-04-06', 'Open expense B', '30.00');
-    const archivedC = await addExpense(locArchived, '2026-04-07', 'Archived expense', '40.00');
-    const inactiveD = await addExpense(locInactive, '2026-04-08', 'Inactive expense', '50.00');
+      VALUES (${org}, ${locA}, 'close', '2000-01-31')`.execute(db);
+    const lockedA = await addExpense(locA, '2000-01-10', 'Locked expense', '10.00');
+    const openA = await addExpense(locA, '2000-02-05', 'Open expense A', '20.00');
+    const openB = await addExpense(locB, '2000-02-06', 'Open expense B', '30.00');
+    const archivedC = await addExpense(locArchived, '2000-02-07', 'Archived expense', '40.00');
+    const inactiveD = await addExpense(locInactive, '2000-02-08', 'Inactive expense', '50.00');
 
-    const first = await postAllLedgerPostings(database, '2026-04-30');
-    expect(first).toEqual({ through_date: '2026-04-30', location_count: 2, posted_count: 2, skipped_locked: 1 });
+    const first = await postAllLedgerPostings(db, '2000-02-28');
+    expect(first).toEqual({ through_date: '2000-02-28', location_count: 2, posted_count: 2, skipped_locked: 1 });
     const firstSources = await sourceIds();
-    expect(firstSources).toEqual(expect.arrayContaining([openA, openB]));
     expect(firstSources).toHaveLength(2);
+    expect(firstSources).toEqual(expect.arrayContaining([openA, openB]));
     expect(firstSources).not.toContain(lockedA);
     expect(firstSources).not.toContain(archivedC);
     expect(firstSources).not.toContain(inactiveD);
 
     const runAudits = (await sql<{ location_id: string; actor_type: string; after: { automatic: boolean; posted_count: number; skipped_locked: number } }>`
       SELECT location_id, actor_type, after FROM audit_logs
-      WHERE organization_id=${org} AND action='ledger.postings.run' AND entity_type='location'`.execute(database)).rows;
+      WHERE organization_id=${org} AND action='ledger.postings.run' AND entity_type='location'`.execute(db)).rows;
     expect(runAudits).toHaveLength(2);
     expect(runAudits.find(row => row.location_id === locA)).toMatchObject({
       actor_type: 'system', after: { automatic: true, posted_count: 1, skipped_locked: 1 },
@@ -177,50 +193,48 @@ describe('automatic ledger and commerce sync schedulers', () => {
     });
 
     // A database failure at one location rolls back only that location; the other still posts.
-    const newA = await addExpense(locA, '2026-04-10', 'Open after close', '15.00');
-    const newB = await addExpense(locB, '2026-04-11', 'Failing location expense', '25.00');
+    const newA = await addExpense(locA, '2000-02-10', 'Open after close', '15.00');
+    const newB = await addExpense(locB, '2000-02-11', 'Failing location expense', '25.00');
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
       await sql.raw(`CREATE OR REPLACE FUNCTION test_fail_journal() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
           IF NEW.location_id = '${locB}'::uuid THEN RAISE EXCEPTION 'Test journal posting failure'; END IF;
           RETURN NEW;
-        END $$`).execute(database);
-      await sql.raw('CREATE TRIGGER test_fail_journal_trigger BEFORE INSERT ON journal_entries FOR EACH ROW EXECUTE FUNCTION test_fail_journal()').execute(database);
-      const isolated = await postAllLedgerPostings(database, '2026-04-30');
-      expect(isolated).toEqual({ through_date: '2026-04-30', location_count: 1, posted_count: 1, skipped_locked: 1 });
+        END $$`).execute(db);
+      await sql.raw('CREATE TRIGGER test_fail_journal_trigger BEFORE INSERT ON journal_entries FOR EACH ROW EXECUTE FUNCTION test_fail_journal()').execute(db);
+      const isolated = await postAllLedgerPostings(db, '2000-02-28');
+      expect(isolated).toEqual({ through_date: '2000-02-28', location_count: 1, posted_count: 1, skipped_locked: 1 });
       const afterFailure = await sourceIds();
       expect(afterFailure).toContain(newA);
       expect(afterFailure).not.toContain(newB);
       expect(errorSpy.mock.calls.some(call => String(call[0]).includes('Ledger posting failed') && call.includes(locB))).toBe(true);
     } finally {
       errorSpy.mockRestore();
-      await sql`DROP TRIGGER IF EXISTS test_fail_journal_trigger ON journal_entries`.execute(database);
-      await sql`DROP FUNCTION IF EXISTS test_fail_journal()`.execute(database);
+      await sql`DROP TRIGGER IF EXISTS test_fail_journal_trigger ON journal_entries`.execute(db);
+      await sql`DROP FUNCTION IF EXISTS test_fail_journal()`.execute(db);
     }
 
     // After the failure is gone, the next run posts the waiting location.
-    const recovered = await postAllLedgerPostings(database, '2026-04-30');
-    expect(recovered).toEqual({ through_date: '2026-04-30', location_count: 2, posted_count: 1, skipped_locked: 1 });
+    const recovered = await postAllLedgerPostings(db, '2000-02-28');
+    expect(recovered).toEqual({ through_date: '2000-02-28', location_count: 2, posted_count: 1, skipped_locked: 1 });
     expect(await sourceIds()).toContain(newB);
   });
 
   it('runs one ledger scheduler tick and stops cleanly', async () => {
-    if (!db) throw new Error('Scheduler test setup failed');
-    const database = db;
     const expense = (await sql<{ id: string }>`INSERT INTO expenses(organization_id, location_id, expense_date, category, description, amount)
-      VALUES (${org}, ${locA}, CURRENT_DATE, 'supplies', 'Scheduler tick expense', 5.00) RETURNING id`.execute(database)).rows[0];
+      VALUES (${org}, ${locA}, CURRENT_DATE, 'supplies', 'Scheduler tick expense', 5.00) RETURNING id`.execute(db)).rows[0];
     if (!expense) throw new Error('Expense insert failed');
     const timers = captureIntervals();
     try {
-      const stop = startLedgerPostingScheduler(database);
+      const stop = startLedgerPostingScheduler(db);
       expect(timers.scheduled).toHaveLength(1);
       expect(timers.scheduled[0]?.ms).toBe(60_000);
       expect(timers.scheduled[0]?.timer.unref).toHaveBeenCalledTimes(1);
       timers.scheduled[0]?.fn();
       await waitFor(async () => {
         const row = (await sql<{ id: string }>`SELECT id FROM journal_entries
-          WHERE organization_id=${org} AND location_id=${locA} AND source_type='expense' AND source_id=${expense.id}`.execute(database)).rows[0];
+          WHERE organization_id=${org} AND location_id=${locA} AND source_type='expense' AND source_id=${expense.id}`.execute(db)).rows[0];
         return Boolean(row);
       }, 'scheduler ledger posting');
       stop();
@@ -231,91 +245,62 @@ describe('automatic ledger and commerce sync schedulers', () => {
   });
 
   it('retries due commerce sync jobs with growing delay and stops after five attempts', async () => {
-    if (!db) throw new Error('Scheduler test setup failed');
-    const database = db;
-    const insertJob = async (location: string) => {
-      const payload = { event: 'stock.update', location_id: location, marker: `retry-${Math.random()}` };
-      const row = (await sql<{ id: string }>`INSERT INTO commerce_sync_jobs(organization_id, location_id, job_type, payload)
-        VALUES (${org}, ${location}, 'stock_snapshot', ${JSON.stringify(payload)}::jsonb) RETURNING id`.execute(database)).rows[0];
-      if (!row) throw new Error('Commerce sync job insert failed');
-      return row.id;
-    };
-    const jobState = async (id: string) => (await sql<{ status: string; attempts: number; last_error: string | null; next_seconds: number | null; sent_at: string | null }>`
-      SELECT status, attempts, last_error, sent_at,
-        EXTRACT(EPOCH FROM (next_attempt_at - now()))::float AS next_seconds
-      FROM commerce_sync_jobs WHERE id=${id}`.execute(database)).rows[0];
-
     storeMode = 'fail';
     received.length = 0;
     const retryJob = await insertJob(locA);
-    const first = await processAllDueCommerceSync(database);
+    const first = await processAllDueCommerceSync(db);
     expect(first).toEqual({ location_count: 1, processed: 1, sent: 0, failed: 0 });
     const firstState = await jobState(retryJob);
-    expect(firstState).toMatchObject({ status: 'pending', attempts: 1, sent_at: null });
+    expect(firstState).toMatchObject({ status: 'pending', attempts: 1, sent_at: null, retry_seconds: 60 });
     expect(firstState?.last_error).toContain('500');
-    expect(firstState?.next_seconds).toBeGreaterThan(45);
-    expect(firstState?.next_seconds).toBeLessThan(75);
 
     // Not due yet: a second run sends nothing.
-    const immediate = await processAllDueCommerceSync(database);
+    const immediate = await processAllDueCommerceSync(db);
     expect(immediate).toEqual({ location_count: 0, processed: 0, sent: 0, failed: 0 });
     expect(received).toHaveLength(1);
 
     for (let attempt = 2; attempt <= 5; attempt++) {
-      await sql`UPDATE commerce_sync_jobs SET next_attempt_at=now() - interval '1 second' WHERE id=${retryJob}`.execute(database);
-      const retried = await processAllDueCommerceSync(database);
+      await sql`UPDATE commerce_sync_jobs SET next_attempt_at=now() - interval '1 second' WHERE id=${retryJob}`.execute(db);
+      const retried = await processAllDueCommerceSync(db);
       const state = await jobState(retryJob);
       expect(state?.attempts).toBe(attempt);
       if (attempt < 5) {
         expect(retried).toEqual({ location_count: 1, processed: 1, sent: 0, failed: 0 });
-        expect(state).toMatchObject({ status: 'pending' });
-        expect(state?.last_error).toContain('500');
-        expect(state?.next_seconds).toBeGreaterThan(attempt * 60 - 25);
-        expect(state?.next_seconds).toBeLessThan(attempt * 60 + 25);
+        expect(state).toMatchObject({ status: 'pending', last_error: expect.stringContaining('500'), retry_seconds: attempt * 60 });
       } else {
         expect(retried).toEqual({ location_count: 1, processed: 1, sent: 0, failed: 1 });
-        expect(state).toMatchObject({ status: 'failed', attempts: 5, next_seconds: null });
-        expect(state?.last_error).toContain('500');
+        expect(state).toMatchObject({
+          status: 'failed', attempts: 5, no_next_attempt: true, retry_seconds: null,
+          last_error: expect.stringContaining('500'),
+        });
       }
     }
     expect(received).toHaveLength(5);
 
     // A failed job is not selected again, even with a past next attempt time.
-    await sql`UPDATE commerce_sync_jobs SET next_attempt_at=now() - interval '1 second' WHERE id=${retryJob}`.execute(database);
-    const exhausted = await processAllDueCommerceSync(database);
+    await sql`UPDATE commerce_sync_jobs SET next_attempt_at=now() - interval '1 second' WHERE id=${retryJob}`.execute(db);
+    const exhausted = await processAllDueCommerceSync(db);
     expect(exhausted).toEqual({ location_count: 0, processed: 0, sent: 0, failed: 0 });
   });
 
   it('sends due jobs and isolates retries and failures between locations', async () => {
-    if (!db) throw new Error('Scheduler test setup failed');
-    const database = db;
-    const insertJob = async (location: string) => {
-      const payload = { event: 'stock.update', location_id: location };
-      const row = (await sql<{ id: string }>`INSERT INTO commerce_sync_jobs(organization_id, location_id, job_type, payload)
-        VALUES (${org}, ${location}, 'stock_snapshot', ${JSON.stringify(payload)}::jsonb) RETURNING id`.execute(database)).rows[0];
-      if (!row) throw new Error('Commerce sync job insert failed');
-      return row.id;
-    };
-    const jobState = async (id: string) => (await sql<{ status: string; attempts: number; last_error: string | null; next_attempt_at: string | null; sent_at: string | null }>`
-      SELECT status, attempts, last_error, next_attempt_at::text AS next_attempt_at, sent_at::text AS sent_at
-      FROM commerce_sync_jobs WHERE id=${id}`.execute(database)).rows[0];
-
     storeMode = 'ok';
     received.length = 0;
     const successJob = await insertJob(locA);
-    const sent = await processAllDueCommerceSync(database);
+    const sent = await processAllDueCommerceSync(db);
     expect(sent).toEqual({ location_count: 1, processed: 1, sent: 1, failed: 0 });
     expect(await jobState(successJob)).toMatchObject({ status: 'sent', attempts: 1, last_error: null });
     expect(received).toHaveLength(1);
     expect(JSON.parse(received[0] ?? '{}')).toMatchObject({ event: 'stock.update', location_id: locA });
     const sendAudit = (await sql<{ actor_type: string; entity_id: string }>`SELECT actor_type, entity_id FROM audit_logs
-      WHERE organization_id=${org} AND action='commerce_sync.send' AND entity_id=${successJob}`.execute(database)).rows[0];
+      WHERE organization_id=${org} AND action='commerce_sync.send' AND entity_id=${successJob}`.execute(db)).rows[0];
     expect(sendAudit).toEqual({ actor_type: 'system', entity_id: successJob });
 
     // A location-level database failure is caught; the other location still sends.
     const jobA = await insertJob(locA);
     const jobB = await insertJob(locB);
     const jobArchived = await insertJob(locArchived);
+    const jobInactive = await insertJob(locInactive);
     received.length = 0;
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
@@ -323,53 +308,47 @@ describe('automatic ledger and commerce sync schedulers', () => {
         BEGIN
           IF OLD.location_id = '${locB}'::uuid THEN RAISE EXCEPTION 'Test commerce sync failure'; END IF;
           RETURN NEW;
-        END $$`).execute(database);
-      await sql.raw('CREATE TRIGGER test_fail_sync_job_trigger BEFORE UPDATE ON commerce_sync_jobs FOR EACH ROW EXECUTE FUNCTION test_fail_sync_job()').execute(database);
-      const isolated = await processAllDueCommerceSync(database);
+        END $$`).execute(db);
+      await sql.raw('CREATE TRIGGER test_fail_sync_job_trigger BEFORE UPDATE ON commerce_sync_jobs FOR EACH ROW EXECUTE FUNCTION test_fail_sync_job()').execute(db);
+      const isolated = await processAllDueCommerceSync(db);
       expect(isolated).toEqual({ location_count: 2, processed: 1, sent: 1, failed: 0 });
       expect(await jobState(jobA)).toMatchObject({ status: 'sent', attempts: 1 });
-      expect(await jobState(jobB)).toMatchObject({ status: 'pending', attempts: 0, next_attempt_at: null });
-      expect(await jobState(jobArchived)).toMatchObject({ status: 'pending', attempts: 0, next_attempt_at: null });
+      expect(await jobState(jobB)).toMatchObject({ status: 'pending', attempts: 0, no_next_attempt: true });
+      expect(await jobState(jobArchived)).toMatchObject({ status: 'pending', attempts: 0, no_next_attempt: true });
+      expect(await jobState(jobInactive)).toMatchObject({ status: 'pending', attempts: 0, no_next_attempt: true });
       expect(received).toHaveLength(1);
       expect(JSON.parse(received[0] ?? '{}')).toMatchObject({ location_id: locA });
       expect(errorSpy.mock.calls.some(call => String(call[0]).includes('Commerce sync job processing failed') && call.includes(locB))).toBe(true);
     } finally {
       errorSpy.mockRestore();
-      await sql`DROP TRIGGER IF EXISTS test_fail_sync_job_trigger ON commerce_sync_jobs`.execute(database);
-      await sql`DROP FUNCTION IF EXISTS test_fail_sync_job()`.execute(database);
+      await sql`DROP TRIGGER IF EXISTS test_fail_sync_job_trigger ON commerce_sync_jobs`.execute(db);
+      await sql`DROP FUNCTION IF EXISTS test_fail_sync_job()`.execute(db);
     }
 
-    // After the failure is gone, the waiting location's job sends. Archived locations stay untouched.
-    const recovered = await processAllDueCommerceSync(database);
+    // After the failure is gone, the waiting location's job sends. Archived and inactive locations stay untouched.
+    const recovered = await processAllDueCommerceSync(db);
     expect(recovered).toEqual({ location_count: 1, processed: 1, sent: 1, failed: 0 });
     expect(await jobState(jobB)).toMatchObject({ status: 'sent', attempts: 1 });
     expect(await jobState(jobArchived)).toMatchObject({ status: 'pending', attempts: 0 });
+    expect(await jobState(jobInactive)).toMatchObject({ status: 'pending', attempts: 0 });
 
     // A disabled connector fails only its own job while another location still sends.
-    await sql`UPDATE commerce_connectors SET enabled=false WHERE location_id=${locB}`.execute(database);
+    await sql`UPDATE commerce_connectors SET enabled=false WHERE location_id=${locB}`.execute(db);
     const jobNextA = await insertJob(locA);
     const jobDisabledB = await insertJob(locB);
     received.length = 0;
-    const mixed = await processAllDueCommerceSync(database);
+    const mixed = await processAllDueCommerceSync(db);
     expect(mixed).toEqual({ location_count: 2, processed: 2, sent: 1, failed: 1 });
     expect(await jobState(jobNextA)).toMatchObject({ status: 'sent', attempts: 1 });
-    expect(await jobState(jobDisabledB)).toMatchObject({ status: 'failed', attempts: 1, next_attempt_at: null });
+    expect(await jobState(jobDisabledB)).toMatchObject({ status: 'failed', attempts: 1, no_next_attempt: true });
     expect((await jobState(jobDisabledB))?.last_error).toContain('not configured or is disabled');
+    expect(await jobState(jobInactive)).toMatchObject({ status: 'pending', attempts: 0 });
     expect(received).toHaveLength(1);
     expect(JSON.parse(received[0] ?? '{}')).toMatchObject({ location_id: locA });
   });
 
   it('runs one commerce scheduler tick at a time and stops cleanly', async () => {
-    if (!db) throw new Error('Scheduler test setup failed');
-    const database = db;
-    await sql`UPDATE commerce_connectors SET enabled=true WHERE location_id=${locB}`.execute(database);
-    const insertJob = async (location: string) => {
-      const payload = { event: 'stock.update', location_id: location };
-      const row = (await sql<{ id: string }>`INSERT INTO commerce_sync_jobs(organization_id, location_id, job_type, payload)
-        VALUES (${org}, ${location}, 'stock_snapshot', ${JSON.stringify(payload)}::jsonb) RETURNING id`.execute(database)).rows[0];
-      if (!row) throw new Error('Commerce sync job insert failed');
-      return row.id;
-    };
+    await sql`UPDATE commerce_connectors SET enabled=true WHERE location_id=${locB}`.execute(db);
     const tickA = await insertJob(locA);
     const tickB = await insertJob(locB);
     storeMode = 'slow';
@@ -378,16 +357,18 @@ describe('automatic ledger and commerce sync schedulers', () => {
     maxActiveStoreRequests = 0;
     const timers = captureIntervals();
     try {
-      const stop = startCommerceSyncScheduler(database);
+      const stop = startCommerceSyncScheduler(db);
       expect(timers.scheduled).toHaveLength(1);
       expect(timers.scheduled[0]?.ms).toBe(60_000);
       expect(timers.scheduled[0]?.timer.unref).toHaveBeenCalledTimes(1);
-      // Start two ticks back to back while the first is still sending; the busy guard must skip the second.
       timers.scheduled[0]?.fn();
+      // Fire a second tick only after the first store request is in flight. Without the busy guard,
+      // the second tick can claim the other location and send a second request at the same time.
+      await waitFor(() => received.length === 1, 'first scheduler store request');
       timers.scheduled[0]?.fn();
       await waitFor(async () => {
         const rows = (await sql<{ id: string }>`SELECT id FROM commerce_sync_jobs
-          WHERE id IN (${tickA}, ${tickB}) AND status='sent'`.execute(database)).rows;
+          WHERE id IN (${tickA}, ${tickB}) AND status='sent'`.execute(db)).rows;
         return rows.length === 2;
       }, 'scheduler commerce sync');
       expect(maxActiveStoreRequests).toBe(1);

@@ -274,7 +274,14 @@ export async function taxFilingForms(db: Kysely<unknown>, p: Principal | null, q
   const report = await taxLiabilityReport(db, p, { location_id: q.location_id, from: q.from, to: q.to });
   const location = (await sql<{ name: string }>`SELECT name FROM locations
     WHERE organization_id=${p.orgId} AND id=${q.location_id}`.execute(db)).rows[0];
-  const forms = Array.isArray(report.rows) ? report.rows as Row[] : [];
+  const layoutRows = (await sql<Row>`SELECT jurisdiction_level, jurisdiction_name, form_title, form_number,
+      account_reference, fields, footer_text
+    FROM tax_form_layouts WHERE organization_id=${p.orgId} AND location_id=${q.location_id}`.execute(db)).rows;
+  const forms = Array.isArray(report.rows) ? (report.rows as Row[]).map(form => {
+    const layout = layoutRows.find(item => item.jurisdiction_level === form.jurisdiction_level
+      && item.jurisdiction_name === form.jurisdiction_name);
+    return layout ? { ...form, layout } : form;
+  }) : [];
   return {
     location_id: q.location_id, location_name: location?.name ?? '', from: q.from, to: q.to,
     generated_at: new Date().toISOString(), form_count: forms.length, forms,
@@ -911,12 +918,71 @@ export async function ecommerceRevenueReport(db: Kysely<unknown>, p: Principal |
     currency_code: item.currency_code, order_count: item.orderCount,
     gross_revenue: money(item.gross), returned_count: item.returnedCount, returned_revenue: money(item.returned), net_revenue: money(item.gross - item.returned),
   }));
+  const setting = (await sql<{ base_currency: string }>`SELECT base_currency FROM location_currency_settings
+    WHERE organization_id=${org} AND location_id=${loc}`.execute(db)).rows[0];
+  const baseCurrency = setting?.base_currency ?? 'USD';
+  const rates = (await sql<{ currency_code: string; rate_to_base: string; effective_date: string }>`SELECT currency_code,
+      rate_to_base::text AS rate_to_base, effective_date::text AS effective_date
+    FROM currency_exchange_rates WHERE organization_id=${org} AND location_id=${loc}
+    ORDER BY currency_code, effective_date, sequence`.execute(db)).rows;
+  const orders = (await sql<{ id: string; currency_code: string; total: string; rate_date: string; returned: boolean }>`SELECT o.id,
+      o.currency_code, o.total::text AS total, COALESCE(o.shipped_at::date, o.received_at::date)::text AS rate_date,
+      r.id IS NOT NULL AS returned
+    FROM online_orders o LEFT JOIN online_order_returns r ON r.organization_id=o.organization_id AND r.order_id=o.id
+    WHERE o.organization_id=${org} AND o.location_id=${loc} AND o.status='shipped'
+      AND o.shipped_at::date BETWEEN ${from}::date AND ${to}::date`.execute(db)).rows;
+  const converted = new Map<string, { currency_code: string; orderCount: number; gross: number; returnedCount: number;
+    returned: number; missingCount: number }>();
+  const missingByDay = new Map<string, { currency_code: string; rate_date: string; count: number }>();
+  let missingRateCount = 0;
+  for (const order of orders) {
+    const currency = order.currency_code;
+    const item = converted.get(currency) ?? { currency_code: currency, orderCount: 0, gross: 0, returnedCount: 0, returned: 0, missingCount: 0 };
+    const rate = currency === baseCurrency ? 1 : (() => {
+      let found: string | null = null;
+      for (const row of rates) {
+        if (row.currency_code === currency && row.effective_date <= order.rate_date) found = row.rate_to_base;
+      }
+      return found === null ? null : Number(found);
+    })();
+    if (rate === null) {
+      missingRateCount += 1;
+      item.missingCount += 1;
+      const key = `${currency}|${order.rate_date}`;
+      const alert = missingByDay.get(key) ?? { currency_code: currency, rate_date: order.rate_date, count: 0 };
+      alert.count += 1;
+      missingByDay.set(key, alert);
+      converted.set(currency, item);
+      continue;
+    }
+    const orderCents = Math.round(Number(order.total ?? 0) * 100);
+    const baseCents = Math.round(orderCents * rate);
+    item.orderCount += 1;
+    item.gross += baseCents;
+    if (order.returned) { item.returnedCount += 1; item.returned += baseCents; }
+    converted.set(currency, item);
+  }
+  const convertedByCurrency = [...converted.values()].sort((a, b) => a.currency_code.localeCompare(b.currency_code)).map(item => ({
+    currency_code: item.currency_code, converted_order_count: item.orderCount,
+    gross_revenue_base: money(item.gross), converted_returned_count: item.returnedCount,
+    returned_revenue_base: money(item.returned), net_revenue_base: money(item.gross - item.returned),
+    missing_rate_count: item.missingCount,
+  }));
+  const convertedNetCents = convertedByCurrency.reduce((sum, item) => sum + Math.round(Number(item.net_revenue_base) * 100), 0);
+  const warnings = [...missingByDay.values()]
+    .sort((a, b) => a.currency_code.localeCompare(b.currency_code) || a.rate_date.localeCompare(b.rate_date))
+    .slice(0, 20)
+    .map(item => `No ${item.currency_code} to ${baseCurrency} rate on or before ${item.rate_date} for ${item.count} order(s); those orders are not converted.`);
+  if (missingByDay.size > 20) warnings.push(`${missingByDay.size - 20} more missing-rate day(s) are not listed.`);
   return {
     location_id: loc, from: q.from ?? null, to: q.to ?? null,
     rows, by_currency: byCurrency,
+    base_currency: baseCurrency, converted_by_currency: convertedByCurrency,
+    converted_net_revenue_base: money(convertedNetCents), missing_rate_count: missingRateCount, warnings,
     notes: [
       'Revenue is the total of orders shipped in the date range, grouped by source and currency. A returned order subtracts its full order total.',
-      'Open and cancelled orders are not revenue. Returns of orders shipped before the range are not included. Currencies are not converted; totals are per currency.',
+      'Open and cancelled orders are not revenue. Returns of orders shipped before the range are not included. The per-currency rows are not converted.',
+      `Converted totals use the location base currency (${baseCurrency}) and the latest manual exchange rate on or before each order ship date (received date when the ship date is missing). Orders with no rate are left out of converted totals and counted in warnings.`,
     ],
   };
 }
@@ -931,6 +997,15 @@ export async function ecommerceRevenueCsv(db: Kysely<unknown>, p: Principal | nu
   }
   for (const row of byCurrency) {
     lines.push(['TOTAL', row.currency_code, row.order_count, row.gross_revenue, row.returned_count, row.returned_revenue, row.net_revenue].map(csvCell).join(','));
+  }
+  const converted = Array.isArray(report.converted_by_currency) ? report.converted_by_currency as Row[] : [];
+  lines.push(['CONVERTED', report.base_currency, '', '', '', '', ''].map(csvCell).join(','));
+  for (const row of converted) {
+    lines.push(['CONVERTED', row.currency_code, row.converted_order_count, row.gross_revenue_base, row.converted_returned_count, row.returned_revenue_base, row.net_revenue_base].map(csvCell).join(','));
+  }
+  lines.push(['CONVERTED_TOTAL', report.base_currency, '', '', '', '', report.converted_net_revenue_base].map(csvCell).join(','));
+  for (const warning of Array.isArray(report.warnings) ? report.warnings : []) {
+    lines.push(['WARNING', warning, '', '', '', '', ''].map(csvCell).join(','));
   }
   return `${lines.join('\n')}\n`;
 }
@@ -1379,6 +1454,20 @@ export async function ecommerceRevenuePdf(db: Kysely<unknown>, p: Principal | nu
         { label: `Returned revenue (${oneLineValue(row.currency_code)})`, value: oneLineValue(row.returned_revenue) },
         { label: `Net revenue (${oneLineValue(row.currency_code)})`, value: oneLineValue(row.net_revenue), strong: true },
       ]) });
+  }
+  const converted = Array.isArray(report.converted_by_currency) ? report.converted_by_currency as Row[] : [];
+  sections.push({ kind: 'heading', text: `Converted totals (${oneLineValue(report.base_currency)})` },
+    { kind: 'summary', rows: [
+      ...converted.flatMap(row => [
+        { label: `Gross revenue (${oneLineValue(row.currency_code)} converted)`, value: oneLineValue(row.gross_revenue_base) },
+        { label: `Returned revenue (${oneLineValue(row.currency_code)} converted)`, value: oneLineValue(row.returned_revenue_base) },
+        { label: `Net revenue (${oneLineValue(row.currency_code)} converted)`, value: oneLineValue(row.net_revenue_base), strong: true },
+      ]),
+      { label: `Net converted revenue (${oneLineValue(report.base_currency)})`, value: oneLineValue(report.converted_net_revenue_base), strong: true },
+      { label: 'Orders with no exchange rate (not converted)', value: oneLineValue(report.missing_rate_count) },
+    ] });
+  for (const warning of Array.isArray(report.warnings) ? report.warnings : []) {
+    sections.push({ kind: 'note', text: oneLineValue(warning) });
   }
   sections.push(...notes);
   const fromTag = q.from ?? 'all';

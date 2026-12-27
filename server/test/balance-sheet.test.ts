@@ -447,9 +447,8 @@ describe('balance sheet opening amounts', () => {
     const anonymousWrite = await server.inject({ method: 'PUT', url: url(location), headers: { origin: 'http://localhost:80' }, payload });
     expect(anonymousWrite.statusCode).toBe(401);
 
-    // Remove the guard migration, then manual accounting and the balance sheet tables.
-    await migrate(db, 'down');
-    await migrate(db, 'down');
+    // Remove the later slice migrations, the period close, guard, and manual accounting migrations.
+    for (let i = 0; i < 13; i++) await migrate(db, 'down');
     const journalGone = await sql<{ entries: string | null; lines: string | null }>`SELECT to_regclass('journal_entries')::text AS entries,
       to_regclass('journal_lines')::text AS lines`.execute(database);
     expect(journalGone.rows[0]).toEqual({ entries: null, lines: null });
@@ -481,12 +480,6 @@ describe('balance sheet opening amounts', () => {
     await migrate(db, 'down');
     const gone = await sql<{ t: string | null }>`SELECT to_regclass('balance_sheet_openings')::text AS t`.execute(database);
     expect(gone.rows[0]).toEqual({ t: null });
-    await migrate(db, 'up');
-    await migrate(db, 'up');
-    await migrate(db, 'up');
-    await migrate(db, 'up');
-    await migrate(db, 'up');
-    await migrate(db, 'up');
     await migrate(db, 'up');
   });
 });

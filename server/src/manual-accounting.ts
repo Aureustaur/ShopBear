@@ -26,19 +26,20 @@ const accounts = [
 ] as const;
 
 export const manualAccountCodes = accounts.map(account => account.code);
+export const manualAccountDefinitions = accounts;
 
 const NOTES = [
-  'Manual accounting entries are separate from the existing balance sheet and profit and loss reports.',
-  'Existing transactions and opening balances are not posted automatically. This is a partial accounting record, not a complete balance sheet.',
-  'Reversals take effect on their reversal date. Account balances include entries through the selected date.',
-  'A period close locks manual entries and reversals on or before the closed-through date. It does not change the balance sheet or profit and loss reports.',
+  'Manual accounting entries are separate from automatic ledger postings and from the existing balance sheet and profit and loss reports.',
+  'This list shows manual entries only. Automatic ledger postings appear in the ledger trial balance.',
+  'Reversals take effect on their reversal date. Account balances include manual entries through the selected date.',
+  'A period close locks all accounting entries (manual and automatic) on or before the closed-through date. It does not change the balance sheet and profit and loss reports.',
 ];
 
 const PERIOD_NOTES = [
-  'A period close locks manual entries and reversals dated on or before the closed-through date. Later dates stay open.',
+  'A period close locks all accounting entries (manual and automatic) dated on or before the closed-through date. Later dates stay open.',
   'Close and reopen records cannot be changed or deleted. The latest record sets the current state, and a reopen needs a reason.',
-  'Only manual accounting is locked. System sales, invoices, expenses, payments, and voids are not frozen, and no automatic postings are added.',
-  'A period close does not change the existing balance sheet, profit and loss, manual account balances, or entry list. Dates use the database session time zone and timestamps use transaction-start time.',
+  'System sales, invoices, expenses, payments, and voids are not frozen. Automatic ledger postings for locked dates are skipped by the ledger posting run.',
+  'A period close does not change the existing balance sheet, profit and loss, manual account balances, ledger trial balance, or entry list. Dates use the database session time zone and timestamps use transaction-start time.',
 ];
 
 // PostgreSQL dates have no year zero, although JavaScript accepts it.
@@ -89,7 +90,7 @@ const entryColumns = sql`e.id, e.location_id, e.entry_date::text AS entry_date, 
 const periodColumns = sql`e.id, e.location_id, e.event_type, e.closed_through::text AS closed_through,
   e.note, e.reason, e.entered_by, e.entered_at`;
 
-async function currentClosedThrough(db: Kysely<unknown>, orgId: string, location: string): Promise<string | null> {
+export async function currentClosedThrough(db: Kysely<unknown>, orgId: string, location: string): Promise<string | null> {
   const row = (await sql<{ closed_through: string | null }>`SELECT CASE WHEN e.event_type='close' THEN e.closed_through::text ELSE NULL END AS closed_through
     FROM manual_period_events e
     WHERE e.organization_id=${orgId} AND e.location_id=${location}
@@ -97,11 +98,11 @@ async function currentClosedThrough(db: Kysely<unknown>, orgId: string, location
   return row?.closed_through ?? null;
 }
 
-async function assertManualDateOpen(db: Kysely<unknown>, orgId: string, location: string, date: string): Promise<void> {
+export async function assertManualDateOpen(db: Kysely<unknown>, orgId: string, location: string, date: string): Promise<void> {
   // Wait for an in-flight close or reopen before reading the current state.
   await sql`SELECT 1 FROM locations WHERE id=${location} FOR SHARE`.execute(db);
   const closed = await currentClosedThrough(db, orgId, location);
-  if (closed && date <= closed) throw new PlatformError(`Manual entries on or before ${closed} are locked by a period close`, 409);
+  if (closed && date <= closed) throw new PlatformError(`Accounting entries on or before ${closed} are locked by a period close`, 409);
 }
 
 export async function manualPeriodReport(db: Kysely<unknown>, p: Principal | null, location: string): Promise<Row> {
@@ -123,7 +124,7 @@ export async function closeManualPeriod(db: Kysely<unknown>, p: Principal | null
     await sql`SELECT 1 FROM locations WHERE id=${input.location_id} FOR UPDATE`.execute(trx);
     const closed = await currentClosedThrough(trx, actor.orgId, input.location_id);
     if (closed && input.closed_through <= closed) {
-      throw new PlatformError(`Manual accounting is already closed through ${closed}. Reopen it or choose a later date`, 409);
+      throw new PlatformError(`Accounting is already closed through ${closed}. Reopen it or choose a later date`, 409);
     }
     const saved = (await sql<{ id: string }>`INSERT INTO manual_period_events(organization_id, location_id, event_type, closed_through, note, entered_by)
       VALUES (${actor.orgId}, ${input.location_id}, 'close', ${input.closed_through}::date, ${input.note || null}, ${actor.userId})
@@ -141,7 +142,7 @@ export async function reopenManualPeriod(db: Kysely<unknown>, p: Principal | nul
   return db.transaction().execute(async trx => {
     await sql`SELECT 1 FROM locations WHERE id=${input.location_id} FOR UPDATE`.execute(trx);
     const closed = await currentClosedThrough(trx, actor.orgId, input.location_id);
-    if (!closed) throw new PlatformError('Manual accounting is not closed', 409);
+    if (!closed) throw new PlatformError('Accounting is not closed', 409);
     const saved = (await sql<{ id: string }>`INSERT INTO manual_period_events(organization_id, location_id, event_type, reason, entered_by)
       VALUES (${actor.orgId}, ${input.location_id}, 'reopen', ${input.reason}, ${actor.userId})
       RETURNING id`.execute(trx)).rows[0];
@@ -156,7 +157,7 @@ export async function reopenManualPeriod(db: Kysely<unknown>, p: Principal | nul
 export async function manualEntriesReport(db: Kysely<unknown>, p: Principal | null, location: string): Promise<Row> {
   const actor = await access(db, p, 'reports.read', location);
   const entries = (await sql<Row>`SELECT ${entryColumns} FROM journal_entries e
-    WHERE e.organization_id=${actor.orgId} AND e.location_id=${location}
+    WHERE e.organization_id=${actor.orgId} AND e.location_id=${location} AND e.automatic=false
     ORDER BY e.entry_date, e.entered_at, e.id`.execute(db)).rows;
   return { location_id: location, entries, notes: NOTES };
 }
@@ -171,6 +172,7 @@ export async function manualAccountsReport(db: Kysely<unknown>, p: Principal | n
       (sum(l.credit) - sum(l.debit))::numeric(30,2)::text AS credit_balance
     FROM journal_lines l JOIN journal_entries e ON e.id=l.entry_id AND e.location_id=l.location_id
     WHERE e.organization_id=${actor.orgId} AND e.location_id=${q.location_id} AND e.entry_date <= ${date.as_of}::date
+      AND e.automatic=false
     GROUP BY l.account_code`.execute(db)).rows;
   return { location_id: q.location_id, as_of: date.as_of, accounts: accounts.map(account => {
     const row = rows.find(item => item.account_code === account.code);
@@ -200,11 +202,12 @@ export async function createManualEntry(db: Kysely<unknown>, p: Principal | null
 export async function reverseManualEntry(db: Kysely<unknown>, p: Principal | null, id: string, input: ManualReversalInput): Promise<Row> {
   if (!p) throw new PlatformError('Sign in required', 401);
   return db.transaction().execute(async trx => {
-    const original = (await sql<{ id: string; location_id: string; entry_date: string; reversal_of: string | null }>`SELECT id, location_id,
-      entry_date::text AS entry_date, reversal_of FROM journal_entries
+    const original = (await sql<{ id: string; location_id: string; entry_date: string; reversal_of: string | null; automatic: boolean }>`SELECT id, location_id,
+      entry_date::text AS entry_date, reversal_of, automatic FROM journal_entries
       WHERE organization_id=${p.orgId} AND id=${id} FOR UPDATE`.execute(trx)).rows[0];
     if (!original) throw new PlatformError('Manual entry not found', 404);
     const actor = await access(trx, p, 'reports.manage', original.location_id);
+    if (original.automatic) throw new PlatformError('Automatic postings cannot be reversed with a manual reversal', 409);
     if (original.reversal_of) throw new PlatformError('A reversal cannot be reversed', 409);
     if (input.reversal_date < original.entry_date) throw new PlatformError('Reversal date must not be before the entry date', 409);
     await assertManualDateOpen(trx, actor.orgId, original.location_id, input.reversal_date);

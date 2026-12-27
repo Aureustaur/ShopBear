@@ -4,7 +4,8 @@ import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import { closeManualPeriod, createManualEntry, manualAccountCodes, manualAccountsQuery, manualAccountsReport, manualEntriesReport, manualEntryInput, manualPeriodCloseInput, manualPeriodReopenInput, manualPeriodReport, manualReversalInput, reopenManualPeriod, reverseManualEntry } from './manual-accounting.js';
-import { historicalVendorBillsQuery, historicalVendorBillsReport, balanceSheetCsv, bankAccountInput, bankAccountVoidInput, bankAccountsReport, bankReconciliationInput, bankReconciliationVoidInput, bankReconciliationsReport, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createBankAccount, createBankReconciliation, createFixedAsset, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, fixedAssetInput, fixedAssetVoidInput, fixedAssetsReport, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidBankAccount, voidBankReconciliation, voidFixedAsset, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
+import { importLedgerOpening, ledgerOpeningInput, ledgerPostingsInput, ledgerTrialBalanceCsv, ledgerTrialBalancePdf, ledgerTrialBalanceQuery, ledgerTrialBalanceReport, runLedgerPostings } from './ledger.js';
+import { historicalVendorBillsQuery, historicalVendorBillsReport, balanceSheetCsv, bankAccountInput, bankAccountVoidInput, bankAccountsReport, bankReconciliationInput, bankReconciliationVoidInput, bankReconciliationsReport, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createBankAccount, createBankReconciliation, createFixedAsset, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, fixedAssetInput, fixedAssetDisposalInput, fixedAssetVoidInput, fixedAssetsReport, disposeFixedAsset, bankStatementLineInput, bankStatementLineMatchInput, bankStatementLinesReport, createBankStatementLine, voidBankStatementLine, matchBankStatementLine, voidBankStatementLineMatch, currencySettingInput, currencySettingsReport, saveCurrencySetting, exchangeRateInput, exchangeRatesReport, createExchangeRate, taxFormLayoutInput, taxFormLayoutsReport, saveTaxFormLayout, taxFilingSubmissionInput, taxFilingSubmissionEventInput, taxFilingSubmissionsReport, createTaxFilingSubmission, exportTaxFilingSubmission, addTaxFilingSubmissionEvent, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidBankAccount, voidBankReconciliation, voidFixedAsset, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
@@ -118,7 +119,8 @@ const balanceSheetOpeningResponse = obj({
 const balanceSheetResponse = obj({
   location_id: id, as_of: dateString, opening_as_of: { type: ['string', 'null'] },
   opening_cash: numericString, pos_cash_sales: numericString, pos_cash_refunds: numericString, cash: numericString,
-  invoice_receivables: numericString, inventory: numericString, fixed_assets: numericString, bank_balances: numericString, total_assets: numericString,
+  invoice_receivables: numericString, inventory: numericString, fixed_assets: numericString,
+  accumulated_depreciation: numericString, fixed_assets_net: numericString, bank_balances: numericString, total_assets: numericString,
   store_credit: numericString, customer_deposits: numericString,
   sales_tax_collected: numericString, sales_tax_remitted: numericString, sales_tax_owed: numericString,
   vendor_bills_total: numericString, vendor_bill_payments: numericString, accounts_payable: numericString, total_liabilities: numericString,
@@ -126,7 +128,7 @@ const balanceSheetResponse = obj({
   opening_owner_equity: numericString, owner_equity: numericString, check: numericString, notes: arrayOf(str),
 }, ['location_id', 'as_of', 'opening_as_of', 'opening_cash', 'pos_cash_sales', 'pos_cash_refunds',
   'owner_contributions', 'owner_draws', 'cash',
-  'invoice_receivables', 'inventory', 'fixed_assets', 'bank_balances', 'total_assets', 'store_credit', 'customer_deposits',
+  'invoice_receivables', 'inventory', 'fixed_assets', 'accumulated_depreciation', 'fixed_assets_net', 'bank_balances', 'total_assets', 'store_credit', 'customer_deposits',
   'sales_tax_collected', 'sales_tax_remitted', 'sales_tax_owed',
   'vendor_bills_total', 'vendor_bill_payments', 'accounts_payable', 'total_liabilities',
   'opening_owner_equity', 'owner_equity', 'check', 'notes']);
@@ -200,18 +202,115 @@ const vendorBillPaymentBody = obj({
 const vendorBillPaymentVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
 const fixedAssetRow = obj({
   id, location_id: id, name: str, asset_tag: { type: ['string', 'null'] }, acquired_date: dateString, cost: numericString,
+  useful_life_months: { type: ['integer', 'null'] }, salvage_value: numericString,
+  disposal_date: { type: ['string', 'null'] }, disposal_proceeds: { type: ['string', 'null'] }, disposal_reason: { type: ['string', 'null'] },
   note: { type: ['string', 'null'] }, entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
   voided: { type: 'boolean' }, void_reason: { type: ['string', 'null'] },
-}, ['id', 'location_id', 'name', 'asset_tag', 'acquired_date', 'cost', 'note', 'entered_by', 'entered_at', 'voided', 'void_reason']);
+}, ['id', 'location_id', 'name', 'asset_tag', 'acquired_date', 'cost', 'useful_life_months', 'salvage_value',
+  'disposal_date', 'disposal_proceeds', 'disposal_reason', 'note', 'entered_by', 'entered_at', 'voided', 'void_reason']);
 const fixedAssetsResponse = obj({
   location_id: id, assets: arrayOf(fixedAssetRow), notes: arrayOf(str),
 }, ['location_id', 'assets', 'notes']);
 const fixedAssetBody = obj({
   name: { type: 'string', minLength: 1, maxLength: 200 }, asset_tag: { type: 'string', maxLength: 100 }, acquired_date: dateString,
   cost: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', exclusiveMinimum: 0 }], description: 'Money amount, up to two decimal places, more than zero' },
+  salvage_value: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }], description: 'Salvage value less than cost' },
+  useful_life_months: { type: 'integer', minimum: 1, maximum: 600 },
   note: { type: 'string', maxLength: 400 },
 }, ['name', 'acquired_date', 'cost']);
 const fixedAssetVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
+const fixedAssetDisposalBody = obj({
+  disposal_date: dateString,
+  proceeds: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }], description: 'Money amount, up to two decimal places' },
+  reason: { type: 'string', minLength: 1, maxLength: 400 },
+}, ['disposal_date', 'reason']);
+const bankStatementLineRow = obj({
+  id, location_id: id, account_id: id, account_name: str, line_date: dateString, description: str, amount: numericString,
+  reference: { type: ['string', 'null'] }, note: { type: ['string', 'null'] },
+  entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
+  voided: { type: 'boolean' }, void_reason: { type: ['string', 'null'] },
+  matched: { type: 'boolean' }, match_id: { type: ['string', 'null'], format: 'uuid' },
+  journal_entry_id: { type: ['string', 'null'], format: 'uuid' }, entry_date: { type: ['string', 'null'] },
+  entry_note: { type: ['string', 'null'] }, matched_by: { type: ['string', 'null'], format: 'uuid' },
+  matched_at: { type: ['string', 'null'], format: 'date-time' },
+}, ['id', 'location_id', 'account_id', 'account_name', 'line_date', 'description', 'amount', 'reference', 'note',
+  'entered_by', 'entered_at', 'voided', 'void_reason', 'matched', 'match_id', 'journal_entry_id', 'entry_date',
+  'entry_note', 'matched_by', 'matched_at'], true);
+const bankStatementLinesResponse = obj({
+  location_id: id, lines: arrayOf(bankStatementLineRow),
+  open_entries: arrayOf(obj({ journal_entry_id: id, entry_date: dateString, note: { type: ['string', 'null'] }, bank_amount: numericString },
+    ['journal_entry_id', 'entry_date', 'note', 'bank_amount'])),
+  notes: arrayOf(str),
+}, ['location_id', 'lines', 'open_entries', 'notes']);
+const bankStatementLineBody = obj({
+  account_id: id, line_date: dateString, description: { type: 'string', minLength: 1, maxLength: 400 },
+  amount: { anyOf: [{ type: 'string', pattern: '^-?\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number' }], description: 'Signed statement amount, not zero' },
+  reference: { type: 'string', maxLength: 100 }, note: { type: 'string', maxLength: 400 },
+}, ['account_id', 'line_date', 'description', 'amount']);
+const bankStatementLineVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
+const bankStatementLineMatchBody = obj({ journal_entry_id: id }, ['journal_entry_id']);
+const bankStatementLineMatchRow = obj({
+  id, location_id: id, line_id: id, journal_entry_id: id, matched_by: { type: ['string', 'null'], format: 'uuid' },
+  matched_at: timestamp, entry_date: dateString, entry_note: { type: ['string', 'null'] },
+  voided: { type: 'boolean' }, void_reason: { type: ['string', 'null'] },
+}, ['id', 'location_id', 'line_id', 'journal_entry_id', 'matched_by', 'matched_at', 'entry_date', 'entry_note', 'voided', 'void_reason']);
+const currencySettingsResponse = obj({
+  location_id: id, base_currency: str, updated_by: { type: ['string', 'null'], format: 'uuid' },
+  updated_at: { type: ['string', 'null'], format: 'date-time' }, notes: arrayOf(str),
+}, ['location_id', 'base_currency', 'updated_by', 'updated_at', 'notes']);
+const currencySettingsBody = obj({ base_currency: { type: 'string', pattern: '^[A-Z]{3}$' } }, ['base_currency']);
+const exchangeRateRow = obj({
+  id, location_id: id, currency_code: str, rate_to_base: numericString, effective_date: dateString,
+  entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
+}, ['id', 'location_id', 'currency_code', 'rate_to_base', 'effective_date', 'entered_by', 'entered_at']);
+const exchangeRatesResponse = obj({
+  location_id: id, base_currency: str, rates: arrayOf(exchangeRateRow), notes: arrayOf(str),
+}, ['location_id', 'base_currency', 'rates', 'notes']);
+const exchangeRateBody = obj({
+  currency_code: { type: 'string', pattern: '^[A-Z]{3}$' }, rate_to_base: numericString,
+  effective_date: dateString,
+}, ['currency_code', 'rate_to_base', 'effective_date']);
+const taxFormLayoutRow = obj({
+  id, location_id: id, jurisdiction_level: { type: 'string', enum: ['state', 'county', 'city'] }, jurisdiction_name: str,
+  form_title: str, form_number: { type: ['string', 'null'] }, account_reference: { type: ['string', 'null'] },
+  fields: { type: 'array', items: obj({ label: str, source: str }, ['label', 'source']) },
+  footer_text: { type: ['string', 'null'] }, updated_by: { type: ['string', 'null'], format: 'uuid' }, updated_at: timestamp,
+}, ['id', 'location_id', 'jurisdiction_level', 'jurisdiction_name', 'form_title', 'form_number', 'account_reference',
+  'fields', 'footer_text', 'updated_by', 'updated_at'], true);
+const taxFormLayoutsResponse = obj({
+  location_id: id, layouts: arrayOf(taxFormLayoutRow), field_sources: arrayOf(str), notes: arrayOf(str),
+}, ['location_id', 'layouts', 'field_sources', 'notes']);
+const taxFormLayoutBody = obj({
+  jurisdiction_level: { type: 'string', enum: ['state', 'county', 'city'] },
+  jurisdiction_name: { type: 'string', minLength: 1, maxLength: 200 },
+  form_title: { type: 'string', minLength: 1, maxLength: 200 }, form_number: { type: 'string', maxLength: 100 },
+  account_reference: { type: 'string', maxLength: 100 },
+  fields: { type: 'array', minItems: 1, items: obj({ label: { type: 'string', minLength: 1, maxLength: 100 }, source: str }, ['label', 'source']) },
+  footer_text: { type: 'string', maxLength: 400 },
+}, ['jurisdiction_level', 'jurisdiction_name', 'form_title', 'fields']);
+const taxFilingEventRow = obj({
+  id, submission_id: id, status: { type: 'string', enum: ['draft', 'submitted', 'accepted', 'rejected'] },
+  reference: { type: ['string', 'null'] }, note: { type: ['string', 'null'] },
+  entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
+}, ['id', 'submission_id', 'status', 'reference', 'note', 'entered_by', 'entered_at']);
+const taxFilingSubmissionRow = obj({
+  id, location_id: id, jurisdiction_level: { type: 'string', enum: ['state', 'county', 'city'] }, jurisdiction_name: str,
+  rate: numericString, filing_from: dateString, filing_to: dateString,
+  status: { type: 'string', enum: ['draft', 'submitted', 'accepted', 'rejected'] }, reference: { type: ['string', 'null'] },
+  entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp, events: arrayOf(taxFilingEventRow),
+}, ['id', 'location_id', 'jurisdiction_level', 'jurisdiction_name', 'rate', 'filing_from', 'filing_to', 'status',
+  'reference', 'entered_by', 'entered_at', 'events']);
+const taxFilingSubmissionsResponse = obj({
+  location_id: id, submissions: arrayOf(taxFilingSubmissionRow), notes: arrayOf(str),
+}, ['location_id', 'submissions', 'notes']);
+const taxFilingSubmissionBody = obj({
+  from: dateString, to: dateString, jurisdiction_level: { type: 'string', enum: ['state', 'county', 'city'] },
+  jurisdiction_name: { type: 'string', minLength: 1, maxLength: 200 }, rate: numericString,
+}, ['from', 'to', 'jurisdiction_level', 'jurisdiction_name', 'rate']);
+const taxFilingSubmissionEventBody = obj({
+  status: { type: 'string', enum: ['submitted', 'accepted', 'rejected'] },
+  reference: { type: 'string', maxLength: 200 }, note: { type: 'string', maxLength: 400 },
+}, ['status']);
 const bankAccountRow = obj({
   id, location_id: id, name: str, account_reference: { type: ['string', 'null'] }, note: { type: ['string', 'null'] },
   entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
@@ -266,6 +365,25 @@ const manualPeriodResponse = obj({
 }, ['location_id', 'closed_through', 'events', 'notes']);
 const manualPeriodCloseBody = obj({ location_id: id, closed_through: dateString, note: { type: 'string', maxLength: 400 } }, ['location_id', 'closed_through']);
 const manualPeriodReopenBody = obj({ location_id: id, reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['location_id', 'reason']);
+const ledgerAccountRow = obj({ code: str, name: str, type: { type: 'string', enum: ['asset', 'liability', 'equity', 'income', 'expense'] },
+  debits: numericString, credits: numericString, debit_balance: numericString, credit_balance: numericString, balance: numericString },
+  ['code', 'name', 'type', 'debits', 'credits', 'debit_balance', 'credit_balance', 'balance']);
+const ledgerTrialBalanceResponse = obj({ location_id: id, as_of: dateString, accounts: arrayOf(ledgerAccountRow),
+  total_debits: numericString, total_credits: numericString, balanced: { type: 'boolean' },
+  entry_count: { type: 'integer' }, automatic_entry_count: { type: 'integer' }, manual_entry_count: { type: 'integer' }, notes: arrayOf(str) },
+  ['location_id', 'as_of', 'accounts', 'total_debits', 'total_credits', 'balanced', 'entry_count', 'automatic_entry_count', 'manual_entry_count', 'notes']);
+const ledgerEntryRef = obj({ id, entry_date: dateString, source_type: str, source_id: str }, ['id', 'entry_date', 'source_type', 'source_id']);
+const ledgerPostingsResponse = obj({ location_id: id, through_date: dateString, posted_count: { type: 'integer' },
+  skipped_locked: { type: 'integer' }, skipped_existing: { type: 'integer' }, entries: arrayOf(ledgerEntryRef), notes: arrayOf(str) },
+  ['location_id', 'through_date', 'posted_count', 'skipped_locked', 'skipped_existing', 'entries', 'notes']);
+const ledgerPostingsBody = obj({ location_id: id, through_date: dateString }, ['location_id']);
+const ledgerOpeningResponse = obj({ id, location_id: id, entry_date: dateString, note: { type: ['string', 'null'] },
+  entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp, source_type: str, source_id: str,
+  automatic: { type: 'boolean' }, lines: arrayOf(manualLine),
+  opening: obj({ id, as_of: dateString, cash_amount: numericString, owner_equity_amount: numericString }, ['id', 'as_of', 'cash_amount', 'owner_equity_amount']),
+  difference: numericString, notes: arrayOf(str) },
+  ['id', 'location_id', 'entry_date', 'note', 'entered_by', 'entered_at', 'source_type', 'source_id', 'automatic', 'lines', 'opening', 'difference', 'notes']);
+const ledgerOpeningBody = obj({ location_id: id }, ['location_id']);
 const openingWriteBody = obj({
   as_of: dateString,
   cash_amount: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }], description: 'Money amount, up to two decimal places' },
@@ -288,10 +406,18 @@ const ecommerceCurrencyRow = obj({
   currency_code: str, order_count: { type: 'integer' }, gross_revenue: numericString,
   returned_count: { type: 'integer' }, returned_revenue: numericString, net_revenue: numericString,
 }, ['currency_code', 'order_count', 'gross_revenue', 'returned_count', 'returned_revenue', 'net_revenue']);
+const ecommerceConvertedRow = obj({
+  currency_code: str, converted_order_count: { type: 'integer' }, gross_revenue_base: numericString,
+  converted_returned_count: { type: 'integer' }, returned_revenue_base: numericString, net_revenue_base: numericString,
+  missing_rate_count: { type: 'integer' },
+}, ['currency_code', 'converted_order_count', 'gross_revenue_base', 'converted_returned_count', 'returned_revenue_base', 'net_revenue_base', 'missing_rate_count']);
 const ecommerceResponse = obj({
   location_id: id, from: { type: ['string', 'null'] }, to: { type: ['string', 'null'] },
-  rows: arrayOf(ecommerceRow), by_currency: arrayOf(ecommerceCurrencyRow), notes: arrayOf(str),
-}, ['location_id', 'from', 'to', 'rows', 'by_currency', 'notes'], true);
+  rows: arrayOf(ecommerceRow), by_currency: arrayOf(ecommerceCurrencyRow),
+  base_currency: str, converted_by_currency: arrayOf(ecommerceConvertedRow),
+  converted_net_revenue_base: numericString, missing_rate_count: { type: 'integer' }, warnings: arrayOf(str), notes: arrayOf(str),
+}, ['location_id', 'from', 'to', 'rows', 'by_currency', 'base_currency', 'converted_by_currency',
+  'converted_net_revenue_base', 'missing_rate_count', 'warnings', 'notes'], true);
 const valuationResponse = obj({
   location_id: id, as_of: dateString,
   rows: { type: 'array', items: obj({ product_id: id, sku: str, name: str, bulk_quantity: numericString, average_cost: numericString, cost_uncertain: { type: 'boolean', description: 'An excluded bulk movement precedes the latest included bulk movement in sequence, so its cost may be affected.' }, serialized_units: { type: 'integer' }, value: numericString }, ['product_id', 'sku', 'name', 'bulk_quantity', 'average_cost', 'cost_uncertain', 'serialized_units', 'value'], true) },
@@ -559,6 +685,27 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     reply.code(201).send(await createManualEntry(db, actorOf(request), manualEntryInput.parse(request.body))));
   app.post('/api/v1/reports/manual-entries/:id/reverse', { schema: { summary: 'Reverse a manual accounting entry (manager only)', params, body: manualReversalBody, response: result(manualEntryRow, 201) } }, async (request, reply) =>
     reply.code(201).send(await reverseManualEntry(db, actorOf(request), parsedId(request), manualReversalInput.parse(request.body))));
+  app.get('/api/v1/reports/ledger-trial-balance', {
+    schema: { summary: 'Trial balance including manual entries and automatic ledger postings as of a date', querystring: valuationQuerySchema, response: result(ledgerTrialBalanceResponse) },
+  }, async request => ledgerTrialBalanceReport(db, actorOf(request), ledgerTrialBalanceQuery.parse(request.query)));
+  app.get('/api/v1/reports/ledger-trial-balance.csv', {
+    schema: { summary: 'Download the trial balance as CSV', querystring: valuationQuerySchema, response: { 200: { type: 'string', description: 'Trial balance CSV with accounts, totals, and notes' }, ...errors } },
+  }, async (request, reply) => {
+    const csv = await ledgerTrialBalanceCsv(db, actorOf(request), ledgerTrialBalanceQuery.parse(request.query));
+    return reply.type('text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="trial-balance.csv"').send(csv);
+  });
+  app.get('/api/v1/reports/ledger-trial-balance.pdf', {
+    schema: { summary: 'Download the trial balance as a white-label PDF', querystring: valuationQuerySchema, response: pdfResponse },
+  }, async (request, reply) => {
+    const { pdf, filename } = await ledgerTrialBalancePdf(db, actorOf(request), ledgerTrialBalanceQuery.parse(request.query));
+    return sendPdf(reply, pdf, filename);
+  });
+  app.post('/api/v1/reports/ledger/postings', {
+    schema: { summary: 'Post recorded system transactions to the ledger through a date (manager only)', body: ledgerPostingsBody, response: result(ledgerPostingsResponse) },
+  }, async request => runLedgerPostings(db, actorOf(request), ledgerPostingsInput.parse(request.body)));
+  app.post('/api/v1/reports/ledger/opening', {
+    schema: { summary: 'Import the saved balance sheet opening into the ledger (manager only)', body: ledgerOpeningBody, response: result(ledgerOpeningResponse, 201) },
+  }, async (request, reply) => reply.code(201).send(await importLedgerOpening(db, actorOf(request), ledgerOpeningInput.parse(request.body))));
   app.get('/api/v1/reports/balance-sheet', { schema: { summary: 'Balance sheet as of a date: assets, liabilities, owner equity, and check line', querystring: valuationQuerySchema, response: result(balanceSheetResponse) } }, async request =>
     balanceSheetReport(db, actorOf(request), valuationQuery.parse(request.query)));
   app.get('/api/v1/reports/balance-sheet.csv', {
@@ -602,5 +749,58 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   }, async (request, reply) => {
     const { pdf, filename } = await taxFilingsPdf(db, actorOf(request), filingQuery.parse(request.query));
     return sendPdf(reply, pdf, filename);
+  });
+  app.post('/api/v1/reports/fixed-assets/:id/dispose', {
+    schema: { summary: 'Record the disposal of a fixed asset (manager only)', params, body: fixedAssetDisposalBody, response: result(fixedAssetRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await disposeFixedAsset(db, actorOf(request), parsedId(request), fixedAssetDisposalInput.parse(request.body))));
+  app.get('/api/v1/reports/bank-statement-lines', {
+    schema: { summary: 'Bank statement lines and open bank journal entries for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(bankStatementLinesResponse) },
+  }, async request => bankStatementLinesReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query)));
+  app.post('/api/v1/reports/bank-statement-lines', {
+    schema: { summary: 'Record a bank statement line (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: bankStatementLineBody, response: result(bankStatementLineRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await createBankStatementLine(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, bankStatementLineInput.parse(request.body))));
+  app.post('/api/v1/reports/bank-statement-lines/:id/void', {
+    schema: { summary: 'Void a bank statement line with a reason (manager only)', params, body: bankStatementLineVoidBody, response: result(bankStatementLineRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await voidBankStatementLine(db, actorOf(request), parsedId(request), fixedAssetVoidInput.parse(request.body).reason)));
+  app.post('/api/v1/reports/bank-statement-lines/:id/match', {
+    schema: { summary: 'Match a bank statement line to a bank journal entry (manager only)', params, body: bankStatementLineMatchBody, response: result(bankStatementLineMatchRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await matchBankStatementLine(db, actorOf(request), parsedId(request), bankStatementLineMatchInput.parse(request.body))));
+  app.post('/api/v1/reports/bank-statement-line-matches/:id/void', {
+    schema: { summary: 'Unmatch a bank statement line match with a reason (manager only)', params, body: bankStatementLineVoidBody, response: result(bankStatementLineMatchRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await voidBankStatementLineMatch(db, actorOf(request), parsedId(request), fixedAssetVoidInput.parse(request.body).reason)));
+  app.get('/api/v1/reports/currency-settings', {
+    schema: { summary: 'Base currency setting for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(currencySettingsResponse) },
+  }, async request => currencySettingsReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id));
+  app.put('/api/v1/reports/currency-settings', {
+    schema: { summary: 'Save the base currency for a location (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: currencySettingsBody, response: result(currencySettingsResponse) },
+  }, async request => saveCurrencySetting(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, currencySettingInput.parse(request.body)));
+  app.get('/api/v1/reports/exchange-rates', {
+    schema: { summary: 'Manual exchange rates to the base currency for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(exchangeRatesResponse) },
+  }, async request => exchangeRatesReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id));
+  app.post('/api/v1/reports/exchange-rates', {
+    schema: { summary: 'Record a manual exchange rate (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: exchangeRateBody, response: result(exchangeRateRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await createExchangeRate(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, exchangeRateInput.parse(request.body))));
+  app.get('/api/v1/reports/tax-form-layouts', {
+    schema: { summary: 'Filing form layouts for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(taxFormLayoutsResponse) },
+  }, async request => taxFormLayoutsReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id));
+  app.put('/api/v1/reports/tax-form-layouts', {
+    schema: { summary: 'Save a filing form layout for one jurisdiction (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: taxFormLayoutBody, response: result(taxFormLayoutRow) },
+  }, async request => saveTaxFormLayout(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, taxFormLayoutInput.parse(request.body)));
+  app.get('/api/v1/reports/tax-filings/submissions', {
+    schema: { summary: 'E-filing submission records for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(taxFilingSubmissionsResponse) },
+  }, async request => taxFilingSubmissionsReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id));
+  app.post('/api/v1/reports/tax-filings/submissions', {
+    schema: { summary: 'Create an e-filing submission record from a filing form (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: taxFilingSubmissionBody, response: result(taxFilingSubmissionRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await createTaxFilingSubmission(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, taxFilingSubmissionInput.parse(request.body))));
+  app.post('/api/v1/reports/tax-filings/submissions/:id/events', {
+    schema: { summary: 'Add a status event to an e-filing submission (manager only)', params, body: taxFilingSubmissionEventBody, response: result(taxFilingSubmissionRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await addTaxFilingSubmissionEvent(db, actorOf(request), parsedId(request), taxFilingSubmissionEventInput.parse(request.body))));
+  app.get('/api/v1/reports/tax-filings/submissions/:id/export', {
+    schema: { summary: 'Download a plain JSON export of an e-filing submission', params, response: { 200: { type: 'string', description: 'Plain JSON export, not an official government e-filing format' }, ...errors } },
+  }, async (request, reply) => {
+    const result = await exportTaxFilingSubmission(db, actorOf(request), parsedId(request));
+    return reply.header('Content-Type', 'application/json; charset=utf-8')
+      .header('Content-Disposition', `attachment; filename="${result.filename}"`)
+      .send(result.body);
   });
 }

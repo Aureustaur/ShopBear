@@ -2,7 +2,7 @@ import { sql, type Kysely } from 'kysely';
 import { z } from 'zod';
 import { auditAuth, requirePermission, type Principal } from './auth.js';
 import { PlatformError, getBranding, uuid } from './platform.js';
-import { csvCell, inventoryValuation, invoiceReceivablesReport, liabilityBalancesReport, taxActivityReport, valuationQuery, type ValuationQuery } from './reports.js';
+import { csvCell, inventoryValuation, invoiceReceivablesReport, liabilityBalancesReport, taxActivityReport, taxFilingForms, valuationQuery, type ValuationQuery } from './reports.js';
 import { reportPdf, type PdfSection } from './report-pdf.js';
 
 type Row = Record<string, unknown>;
@@ -94,21 +94,105 @@ export const vendorBillPaymentVoidInput = z.object({
 }).strict();
 export type VendorBillPaymentVoidInput = z.infer<typeof vendorBillPaymentVoidInput>;
 
-// Manager-only: record a fixed asset at cost for a location.
+// Manager-only: record a fixed asset at cost for a location, with optional straight-line depreciation terms.
 export const fixedAssetInput = z.object({
   name: z.string().trim().min(1).max(200),
   asset_tag: z.string().trim().max(100).optional(),
   acquired_date: isoDate,
   cost: moneyInput(false).refine(value => Number(value) > 0, 'Cost must be more than zero'),
+  salvage_value: moneyInput(false).optional(),
+  useful_life_months: z.number().int().min(1).max(600).optional(),
   note: z.string().trim().max(400).optional(),
-}).strict();
+}).strict().refine(input => !input.salvage_value || Number(input.salvage_value) < Number(input.cost), {
+  message: 'salvage_value must be less than cost', path: ['salvage_value'],
+});
 export type FixedAssetInput = z.infer<typeof fixedAssetInput>;
+
+// Manager-only: record the disposal of a fixed asset.
+export const fixedAssetDisposalInput = z.object({
+  disposal_date: isoDate,
+  proceeds: moneyInput(false).optional(),
+  reason: z.string().trim().min(1).max(400),
+}).strict();
+export type FixedAssetDisposalInput = z.infer<typeof fixedAssetDisposalInput>;
 
 // Manager-only: void a fixed asset with a reason.
 export const fixedAssetVoidInput = z.object({
   reason: z.string().trim().min(1).max(400),
 }).strict();
 export type FixedAssetVoidInput = z.infer<typeof fixedAssetVoidInput>;
+
+// Manager-only: record one bank statement line for a bank account.
+export const bankStatementLineInput = z.object({
+  account_id: uuid,
+  line_date: isoDate,
+  description: z.string().trim().min(1).max(400),
+  amount: moneyInput(true).refine(value => Number(value) !== 0, 'Amount must not be zero'),
+  reference: z.string().trim().max(100).optional(),
+  note: z.string().trim().max(400).optional(),
+}).strict();
+export type BankStatementLineInput = z.infer<typeof bankStatementLineInput>;
+
+// Manager-only: match a bank statement line to one journal entry that touches the bank account.
+export const bankStatementLineMatchInput = z.object({ journal_entry_id: uuid }).strict();
+export type BankStatementLineMatchInput = z.infer<typeof bankStatementLineMatchInput>;
+
+// Manager-only: set the base currency for one location.
+export const currencySettingInput = z.object({
+  base_currency: z.string().trim().regex(/^[A-Z]{3}$/, 'Use a 3-letter uppercase currency code'),
+}).strict();
+export type CurrencySettingInput = z.infer<typeof currencySettingInput>;
+
+// Manager-only: record a manual exchange rate to the base currency.
+export const exchangeRateInput = z.object({
+  currency_code: z.string().trim().regex(/^[A-Z]{3}$/, 'Use a 3-letter uppercase currency code'),
+  rate_to_base: z.union([z.string(), z.number().finite()]).transform(String)
+    .refine(value => /^\d{1,10}(?:\.\d{1,10})?$/.test(value) && Number(value) > 0, 'Use a rate more than zero with at most 10 places'),
+  effective_date: isoDate,
+}).strict();
+export type ExchangeRateInput = z.infer<typeof exchangeRateInput>;
+
+export const filingFieldSources = [
+  'jurisdiction_name', 'jurisdiction_level', 'rate', 'filing_period',
+  'invoice_taxable_base', 'invoice_tax_collected', 'invoice_count',
+  'pos_taxable_base', 'pos_tax_collected', 'pos_sale_count',
+  'taxable_base', 'tax_collected',
+] as const;
+export type FilingFieldSource = (typeof filingFieldSources)[number];
+
+// Manager-only: save a filing form layout for one jurisdiction at a location.
+export const taxFormLayoutInput = z.object({
+  jurisdiction_level: z.enum(['state', 'county', 'city']),
+  jurisdiction_name: z.string().trim().min(1).max(200),
+  form_title: z.string().trim().min(1).max(200),
+  form_number: z.string().trim().max(100).optional(),
+  account_reference: z.string().trim().max(100).optional(),
+  fields: z.array(z.object({
+    label: z.string().trim().min(1).max(100),
+    source: z.enum(filingFieldSources),
+  }).strict()).min(1).max(20).refine(fields => new Set(fields.map(field => field.source)).size === fields.length, 'Use each field source only once'),
+  footer_text: z.string().trim().max(400).optional(),
+}).strict();
+export type TaxFormLayoutInput = z.infer<typeof taxFormLayoutInput>;
+
+// Manager-only: create an e-filing submission record for one filing form and period.
+export const taxFilingSubmissionInput = z.object({
+  from: isoDate,
+  to: isoDate,
+  jurisdiction_level: z.enum(['state', 'county', 'city']),
+  jurisdiction_name: z.string().trim().min(1).max(200),
+  rate: z.union([z.string(), z.number().finite()]).transform(String)
+    .refine(value => /^\d(?:\.\d{1,6})?$/.test(value) && Number(value) <= 1, 'Use a tax rate from 0 to 1 with at most 6 places'),
+}).strict().refine(input => input.from <= input.to, { message: 'from must not be after to', path: ['from'] });
+export type TaxFilingSubmissionInput = z.infer<typeof taxFilingSubmissionInput>;
+
+// Manager-only: add a status event to an e-filing submission.
+export const taxFilingSubmissionEventInput = z.object({
+  status: z.enum(['submitted', 'accepted', 'rejected']),
+  reference: z.string().trim().max(200).optional(),
+  note: z.string().trim().max(400).optional(),
+}).strict();
+export type TaxFilingSubmissionEventInput = z.infer<typeof taxFilingSubmissionEventInput>;
 
 // Manager-only: record a bank account for a location.
 export const bankAccountInput = z.object({
@@ -170,9 +254,10 @@ const BILL_PAYMENT_NOTES = [
 ];
 
 const FIXED_ASSET_NOTES = [
-  'Fixed assets add to assets on the balance sheet at cost from the acquired date.',
-  'Voided assets stay in the list and are skipped by the balance sheet.',
-  'Depreciation and disposal are not tracked; a sold or retired asset is voided with a reason.',
+  'Fixed assets add to assets on the balance sheet at cost from the acquired date. Assets with no useful life are not depreciated.',
+  'Voided assets stay in the list and are skipped by the balance sheet. A disposed asset cannot be voided.',
+  'Straight-line depreciation counts full calendar months from the acquired month through the as-of date, capped at cost minus salvage value.',
+  'An asset disposed on or before the as-of date is skipped by the balance sheet from the disposal date. Disposal proceeds do not change the cash line.',
 ];
 
 const BANK_NOTES = [
@@ -206,7 +291,10 @@ const PAYMENT_COLUMNS = sql`p.id, p.location_id, p.bill_id, b.bill_date::text AS
   p.payment_date::text AS payment_date, p.amount::text AS amount, p.note, p.entered_by, p.entered_at,
   pv.id IS NOT NULL AS voided, pv.reason AS void_reason`;
 const ASSET_COLUMNS = sql`a.id, a.location_id, a.name, a.asset_tag, a.acquired_date::text AS acquired_date,
-  a.cost::text AS cost, a.note, a.entered_by, a.entered_at, v.id IS NOT NULL AS voided, v.reason AS void_reason`;
+  a.cost::text AS cost, a.useful_life_months, a.salvage_value::text AS salvage_value,
+  d.disposal_date::text AS disposal_date, d.proceeds::text AS disposal_proceeds, d.reason AS disposal_reason,
+  a.note, a.entered_by, a.entered_at, v.id IS NOT NULL AS voided, v.reason AS void_reason`;
+const ASSET_DISPOSAL_JOIN = sql`LEFT JOIN fixed_asset_disposals d ON d.asset_id=a.id`;
 const BANK_ACCOUNT_COLUMNS = sql`a.id, a.location_id, a.name, a.account_reference, a.note, a.entered_by, a.entered_at,
   av.id IS NOT NULL AS voided, av.reason AS void_reason,
   (SELECT r.statement_balance::text FROM bank_reconciliations r
@@ -515,6 +603,7 @@ export async function fixedAssetsReport(db: Kysely<unknown>, p: Principal | null
   const actor = await access(db, p, 'reports.read', q.location_id);
   const assets = (await sql<Row>`SELECT ${ASSET_COLUMNS}
     FROM fixed_assets a
+    ${ASSET_DISPOSAL_JOIN}
     LEFT JOIN fixed_asset_voids v ON v.asset_id=a.id
     WHERE a.organization_id=${actor.orgId} AND a.location_id=${q.location_id}
     ORDER BY a.acquired_date, a.entered_at, a.id`.execute(db)).rows;
@@ -526,12 +615,41 @@ export async function createFixedAsset(db: Kysely<unknown>, p: Principal | null,
   return db.transaction().execute(async trx => {
     const assetTag = input.asset_tag ? input.asset_tag : null;
     const note = input.note ? input.note : null;
-    const row = (await sql<Row>`INSERT INTO fixed_assets(organization_id, location_id, name, asset_tag, acquired_date, cost, note, entered_by, entered_at)
-      VALUES (${actor.orgId}, ${location}, ${input.name}, ${assetTag}, ${input.acquired_date}::date, ${input.cost}::numeric, ${note}, ${actor.userId}, now())
-      RETURNING id, location_id, name, asset_tag, acquired_date::text AS acquired_date, cost::text AS cost, note, entered_by, entered_at`.execute(trx)).rows[0];
+    const salvage = input.salvage_value ?? '0';
+    const life = input.useful_life_months ?? null;
+    const row = (await sql<Row>`INSERT INTO fixed_assets(organization_id, location_id, name, asset_tag, acquired_date, cost, salvage_value, useful_life_months, note, entered_by, entered_at)
+      VALUES (${actor.orgId}, ${location}, ${input.name}, ${assetTag}, ${input.acquired_date}::date, ${input.cost}::numeric, ${salvage}::numeric, ${life}, ${note}, ${actor.userId}, now())
+      RETURNING id, location_id, name, asset_tag, acquired_date::text AS acquired_date, cost::text AS cost,
+        useful_life_months, salvage_value::text AS salvage_value, note, entered_by, entered_at`.execute(trx)).rows[0];
     if (!row || typeof row.id !== 'string') throw new Error('Fixed asset save failed');
-    const saved: Row = { ...row, voided: false, void_reason: null };
+    const saved: Row = { ...row, disposal_date: null, disposal_proceeds: null, disposal_reason: null, voided: false, void_reason: null };
     await auditAuth(trx, actor, 'fixed_asset.create', 'fixed_asset', row.id, location, saved);
+    return saved;
+  });
+}
+
+export async function disposeFixedAsset(db: Kysely<unknown>, p: Principal | null, id: string, input: FixedAssetDisposalInput): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const asset = (await sql<Row>`SELECT ${ASSET_COLUMNS}
+      FROM fixed_assets a
+      ${ASSET_DISPOSAL_JOIN}
+      LEFT JOIN fixed_asset_voids v ON v.asset_id=a.id
+      WHERE a.organization_id=${actor.orgId} AND a.id=${id} FOR UPDATE OF a`.execute(trx)).rows[0];
+    if (!asset || typeof asset.location_id !== 'string') throw new PlatformError('Fixed asset not found', 404);
+    const location = asset.location_id;
+    await access(trx, actor, 'reports.manage', location);
+    if (asset.voided) throw new PlatformError('Fixed asset is voided', 409);
+    if (asset.disposal_date) throw new PlatformError('Fixed asset is already disposed', 409);
+    if (input.disposal_date < String(asset.acquired_date)) throw new PlatformError('disposal_date must not be before the acquired date', 400);
+    const proceeds = input.proceeds ?? '0';
+    const row = (await sql<Row>`INSERT INTO fixed_asset_disposals(organization_id, location_id, asset_id, disposal_date, proceeds, reason, entered_by, entered_at)
+      VALUES (${actor.orgId}, ${location}, ${id}, ${input.disposal_date}::date, ${proceeds}::numeric, ${input.reason}, ${actor.userId}, now())
+      RETURNING id, disposal_date::text AS disposal_date, proceeds::text AS proceeds, reason, entered_by, entered_at`.execute(trx)).rows[0];
+    if (!row) throw new Error('Fixed asset disposal save failed');
+    const saved: Row = { ...asset, disposal_date: row.disposal_date, disposal_proceeds: row.proceeds, disposal_reason: row.reason };
+    await auditAuth(trx, actor, 'fixed_asset.dispose', 'fixed_asset', id, location, saved);
     return saved;
   });
 }
@@ -542,12 +660,14 @@ export async function voidFixedAsset(db: Kysely<unknown>, p: Principal | null, i
   return db.transaction().execute(async trx => {
     const asset = (await sql<Row>`SELECT ${ASSET_COLUMNS}
       FROM fixed_assets a
+      ${ASSET_DISPOSAL_JOIN}
       LEFT JOIN fixed_asset_voids v ON v.asset_id=a.id
       WHERE a.organization_id=${actor.orgId} AND a.id=${id} FOR UPDATE OF a`.execute(trx)).rows[0];
     if (!asset || typeof asset.location_id !== 'string') throw new PlatformError('Fixed asset not found', 404);
     const location = asset.location_id;
     await access(trx, actor, 'reports.manage', location);
     if (asset.voided) throw new PlatformError('Fixed asset is already voided', 409);
+    if (asset.disposal_date) throw new PlatformError('A disposed fixed asset cannot be voided', 409);
     const row = (await sql<Row>`INSERT INTO fixed_asset_voids(organization_id, location_id, asset_id, reason, voided_by)
       VALUES (${actor.orgId}, ${location}, ${id}, ${reason}, ${actor.userId}) RETURNING id, reason, voided_by, created_at`.execute(trx)).rows[0];
     if (!row) throw new Error('Fixed asset void failed');
@@ -710,11 +830,19 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
           AND NOT EXISTS (SELECT 1 FROM vendor_bill_payment_voids pv WHERE pv.payment_id=p.id)
           AND NOT EXISTS (SELECT 1 FROM vendor_bill_voids bv WHERE bv.bill_id=b.id)), 0)::numeric(30,2)::text AS payments`.execute(db)).rows[0];
   if (!payable) throw new Error('Vendor bill totals not returned');
-  const fixed = (await sql<{ cost: string }>`SELECT COALESCE(sum(a.cost), 0)::numeric(30,2)::text AS cost
+  const fixed = (await sql<{ cost: string; accumulated_depreciation: string }>`SELECT COALESCE(sum(a.cost), 0)::numeric(30,2)::text AS cost,
+      COALESCE(sum(CASE WHEN a.useful_life_months IS NULL THEN 0 ELSE
+        LEAST(a.cost - a.salvage_value,
+          ROUND((a.cost - a.salvage_value) * LEAST(a.useful_life_months,
+            GREATEST(0, (EXTRACT(YEAR FROM ${asOf}::date) - EXTRACT(YEAR FROM a.acquired_date)) * 12
+              + (EXTRACT(MONTH FROM ${asOf}::date) - EXTRACT(MONTH FROM a.acquired_date)))) / a.useful_life_months, 2))
+      END), 0)::numeric(30,2)::text AS accumulated_depreciation
     FROM fixed_assets a
+    LEFT JOIN fixed_asset_disposals d ON d.asset_id=a.id
+    LEFT JOIN fixed_asset_voids v ON v.asset_id=a.id
     WHERE a.organization_id=${actor.orgId} AND a.location_id=${q.location_id}
-      AND a.acquired_date <= ${asOf}::date
-      AND NOT EXISTS (SELECT 1 FROM fixed_asset_voids v WHERE v.asset_id=a.id)`.execute(db)).rows[0];
+      AND a.acquired_date <= ${asOf}::date AND v.id IS NULL
+      AND (d.disposal_date IS NULL OR d.disposal_date > ${asOf}::date)`.execute(db)).rows[0];
   if (!fixed) throw new Error('Fixed asset totals not returned');
   const bank = (await sql<{ balance: string }>`SELECT COALESCE(sum(latest.statement_balance), 0)::numeric(30,2)::text AS balance
     FROM (SELECT DISTINCT ON (r.account_id) r.statement_balance
@@ -743,8 +871,10 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
   const invoiceReceivables = cents(receivables.outstanding_balance);
   const inventory = cents(valuation.total_value);
   const fixedAssets = cents(fixed.cost);
+  const accumulatedDepreciation = cents(fixed.accumulated_depreciation);
+  const netFixedAssets = fixedAssets - accumulatedDepreciation;
   const bankBalances = cents(bank.balance);
-  const totalAssets = cash + invoiceReceivables + inventory + fixedAssets + bankBalances;
+  const totalAssets = cash + invoiceReceivables + inventory + netFixedAssets + bankBalances;
   const storeCredit = cents(liabilities.store_credit_balance);
   const customerDeposits = cents(liabilities.deposit_balance);
   const salesTaxCollected = cents(taxActivity.total_net_tax);
@@ -762,6 +892,7 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
     opening_cash: money(openingCash), pos_cash_sales: money(cashSales), pos_cash_refunds: money(cashRefunds),
     owner_contributions: money(contributions), owner_draws: money(draws), cash: money(cash),
     invoice_receivables: money(invoiceReceivables), inventory: money(inventory), fixed_assets: money(fixedAssets),
+    accumulated_depreciation: money(accumulatedDepreciation), fixed_assets_net: money(netFixedAssets),
     bank_balances: money(bankBalances), total_assets: money(totalAssets),
     store_credit: money(storeCredit), customer_deposits: money(customerDeposits),
     sales_tax_collected: money(salesTaxCollected), sales_tax_remitted: money(salesTaxRemitted), sales_tax_owed: money(salesTaxOwed),
@@ -769,13 +900,13 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
     total_liabilities: money(totalLiabilities),
     opening_owner_equity: money(openingEquity), owner_equity: money(ownerEquity), check: money(check),
     notes: [
-      'Assets are cash, invoice receivables, inventory at weighted average cost, fixed assets at cost, and bank balances. Liabilities are store credit, customer deposits, sales tax owed, and accounts payable.',
+      'Assets are cash, invoice receivables, inventory at weighted average cost, fixed assets at cost less accumulated depreciation, and bank balances. Liabilities are store credit, customer deposits, sales tax owed, and accounts payable.',
       'Sales tax owed is net tax activity through the as-of date (issued invoice tax less voided invoice tax, plus POS sale tax less POS refund tax) minus recorded sales tax remittances through that date. It can be negative when remittances are more than recorded tax activity. Remittances do not change the cash line and are not posted to bank accounts.',
       opening
         ? `Cash is the opening cash at ${opening.as_of} plus POS cash sales less POS cash refunds, owner contributions, and owner draws after that date through the as-of date. POS session opening floats are not added again.`
         : 'No opening amounts are saved, so opening cash and owner equity are zero and all recorded POS cash activity and owner movements through the as-of date are included.',
       'Accounts payable is non-voided vendor bills dated on or before the as-of date minus non-voided bill payments dated on or before that date. Bill payments do not change the cash line and are not posted to bank accounts.',
-      'Fixed assets are non-voided assets acquired on or before the as-of date, at cost. Depreciation is not tracked; a sold or retired asset is voided with a reason.',
+      'Fixed assets are non-voided assets acquired on or before the as-of date and not disposed on or before that date, at cost. Straight-line depreciation counts full calendar months from the acquired month through the as-of date and stops at cost minus salvage value; assets with no useful life are not depreciated. Disposal proceeds do not change the cash line.',
       'Bank balances are the latest non-voided reconciliation on or before the as-of date for each non-voided bank account. An account with no reconciliation on or before that date counts as zero. Reconciliations are statement balances typed in by hand; they do not match individual transactions and do not change the cash line.',
       'Owner equity is the opening amount plus owner contributions minus owner draws after the opening date. Earnings are not included, so the check line (assets minus liabilities minus equity) is not expected to be zero.',
       'This is not a complete balance sheet. Full accrual accounting remains open. Bank reconciliations record statement balances by hand and do not match individual transactions. Dates use the database session time zone and timestamps use transaction-start time, not commit time.',
@@ -791,7 +922,7 @@ export async function balanceSheetCsv(db: Kysely<unknown>, p: Principal | null, 
   add('report', 'as_of', report.as_of);
   add('report', 'opening_as_of', report.opening_as_of ?? '');
   for (const key of ['opening_cash', 'pos_cash_sales', 'pos_cash_refunds', 'owner_contributions', 'owner_draws', 'cash']) add('assets', key, report[key]);
-  for (const key of ['invoice_receivables', 'inventory', 'fixed_assets', 'bank_balances']) add('assets', key, report[key]);
+  for (const key of ['invoice_receivables', 'inventory', 'fixed_assets', 'accumulated_depreciation', 'fixed_assets_net', 'bank_balances']) add('assets', key, report[key]);
   add('assets', 'total_assets', report.total_assets);
   for (const key of ['sales_tax_collected', 'sales_tax_remitted', 'sales_tax_owed']) add('tax', key, report[key]);
   for (const key of ['store_credit', 'customer_deposits', 'sales_tax_owed', 'vendor_bills_total', 'vendor_bill_payments', 'accounts_payable']) add('liabilities', key, report[key]);
@@ -828,6 +959,8 @@ export async function balanceSheetPdf(db: Kysely<unknown>, p: Principal | null, 
       { label: 'Invoice receivables', value: text(report.invoice_receivables) },
       { label: 'Inventory at cost', value: text(report.inventory) },
       { label: 'Fixed assets at cost', value: text(report.fixed_assets) },
+      { label: 'Accumulated depreciation', value: text(report.accumulated_depreciation) },
+      { label: 'Fixed assets, net', value: text(report.fixed_assets_net) },
       { label: 'Bank balances', value: text(report.bank_balances) },
       { label: 'Total assets', value: text(report.total_assets), strong: true },
     ] },
@@ -857,4 +990,388 @@ export async function balanceSheetPdf(db: Kysely<unknown>, p: Principal | null, 
     pdf: reportPdf({ title: 'Balance Sheet', subtitle: `As of ${asOf}`, sections }, branding, location),
     filename: `balance-sheet-${asOf}.pdf`,
   };
+}
+
+const BANK_LINE_NOTES = [
+  'Bank statement lines are entered by hand and stay unchanged. Void a line with a reason; a matched line must be unmatched first.',
+  'A match links one statement line to one journal entry in the same location whose bank line equals the statement amount. Positive statement amounts are deposits (debit bank) and negative amounts are withdrawals (credit bank).',
+  'Matching and unmatching are manual and do not change any report, cash balance, or journal entry.',
+];
+
+const CURRENCY_NOTES = [
+  'The base currency is the currency used for converted totals. It does not change stored amounts or add conversion to invoices or other reports.',
+  'Exchange rates are entered by hand and stay unchanged. The latest rate on or before a date is used.',
+  'Converted e-commerce totals are shown in the base currency and leave the original per-currency rows unchanged.',
+];
+
+const RATE_NOTES = [
+  'An exchange rate says how many base currency units equal one unit of the currency on the effective date. Rates are manual snapshots and are not fetched from a bank or service.',
+  'Rates are append-only. Add a newer rate with the same currency and a later effective date to change future conversions.',
+  'No rate on or before an order date leaves that order out of converted totals.',
+];
+
+const TAX_LAYOUT_NOTES = [
+  'A layout changes the title, reference fields, ordered rows, and footer of the printable filing form for one jurisdiction at this location.',
+  'Rows use the filing worksheet values at print time. A jurisdiction with no layout keeps the standard form.',
+  'Layouts are a presentation choice only. They do not change tax amounts or create an official government form.',
+];
+
+const TAX_SUBMISSION_NOTES = [
+  'Submissions are recorded for your records only. ShopBear does not send anything to a tax authority, and the export is a plain JSON file, not an official government e-filing format.',
+  'Submission amounts come from the filing worksheet at creation time and stay unchanged. Status events are append-only and cannot be changed or deleted.',
+  'Status moves from draft to submitted, then to accepted or rejected. A rejected submission can be followed by a new submission.',
+];
+
+export type BankStatementLineQuery = BalanceSheetOpeningQuery;
+
+export async function bankStatementLinesReport(db: Kysely<unknown>, p: Principal | null, q: BankStatementLineQuery): Promise<Row> {
+  const actor = await access(db, p, 'reports.read', q.location_id);
+  const raw = (await sql<Row>`SELECT l.id, l.location_id, l.account_id, a.name AS account_name, l.line_date::text AS line_date,
+      l.description, l.amount::text AS amount, l.reference, l.note, l.entered_by, l.entered_at,
+      v.id IS NOT NULL AS voided, v.reason AS void_reason,
+      m.id AS match_id, m.journal_entry_id, m.matched_by, m.matched_at, e.entry_date::text AS entry_date, e.note AS entry_note
+    FROM bank_statement_lines l
+    JOIN bank_accounts a ON a.location_id=l.location_id AND a.id=l.account_id
+    LEFT JOIN bank_statement_line_voids v ON v.line_id=l.id
+    LEFT JOIN LATERAL (
+      SELECT mm.id, mm.journal_entry_id, mm.matched_by, mm.matched_at FROM bank_statement_line_matches mm
+      WHERE mm.line_id=l.id AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=mm.id)
+      ORDER BY mm.matched_at DESC, mm.id DESC LIMIT 1
+    ) m ON true
+    LEFT JOIN journal_entries e ON e.id=m.journal_entry_id AND e.location_id=l.location_id
+    WHERE l.organization_id=${actor.orgId} AND l.location_id=${q.location_id}
+    ORDER BY l.line_date, l.entered_at, l.id`.execute(db)).rows;
+  const lines = raw.map(row => ({
+    ...row,
+    matched: row.match_id !== null && row.match_id !== undefined,
+    match_id: row.match_id ?? null,
+    journal_entry_id: row.journal_entry_id ?? null,
+    matched_by: row.matched_by ?? null,
+    matched_at: row.matched_at ?? null,
+    entry_date: row.entry_date ?? null,
+    entry_note: row.entry_note ?? null,
+  }));
+  const openEntries = (await sql<Row>`SELECT e.id AS journal_entry_id, e.entry_date::text AS entry_date, e.note,
+      sum(l.debit - l.credit)::numeric(30,2)::text AS bank_amount
+    FROM journal_entries e
+    JOIN journal_lines l ON l.location_id=e.location_id AND l.entry_id=e.id AND l.account_code='bank'
+    WHERE e.organization_id=${actor.orgId} AND e.location_id=${q.location_id}
+      AND NOT EXISTS (SELECT 1 FROM bank_statement_line_matches m WHERE m.journal_entry_id=e.id
+        AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id))
+    GROUP BY e.id, e.entry_date, e.note, e.entered_at
+    HAVING sum(l.debit - l.credit) <> 0
+    ORDER BY e.entry_date, e.entered_at, e.id`.execute(db)).rows;
+  return { location_id: q.location_id, lines, open_entries: openEntries, notes: BANK_LINE_NOTES };
+}
+
+export async function createBankStatementLine(db: Kysely<unknown>, p: Principal | null, location: string, input: BankStatementLineInput): Promise<Row> {
+  const actor = await access(db, p, 'reports.manage', location);
+  return db.transaction().execute(async trx => {
+    const account = (await sql<{ id: string; name: string; void_id: string | null }>`SELECT a.id, a.name,
+        (SELECT av.id FROM bank_account_voids av WHERE av.account_id=a.id) AS void_id
+      FROM bank_accounts a WHERE a.organization_id=${actor.orgId} AND a.location_id=${location} AND a.id=${input.account_id} FOR UPDATE`.execute(trx)).rows[0];
+    if (!account) throw new PlatformError('Bank account not found', 404);
+    if (account.void_id) throw new PlatformError('Bank account is voided', 409);
+    const reference = input.reference ? input.reference : null;
+    const note = input.note ? input.note : null;
+    const row = (await sql<Row>`INSERT INTO bank_statement_lines(organization_id, location_id, account_id, line_date, description, amount, reference, note, entered_by, entered_at)
+      VALUES (${actor.orgId}, ${location}, ${account.id}, ${input.line_date}::date, ${input.description}, ${input.amount}::numeric, ${reference}, ${note}, ${actor.userId}, now())
+      RETURNING id, location_id, account_id, line_date::text AS line_date, description, amount::text AS amount, reference, note, entered_by, entered_at`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Bank statement line save failed');
+    const saved: Row = { ...row, account_name: account.name, voided: false, void_reason: null, matched: false,
+      match_id: null, journal_entry_id: null, entry_date: null, entry_note: null, matched_by: null, matched_at: null };
+    await auditAuth(trx, actor, 'bank_statement_line.create', 'bank_statement_line', row.id, location, saved);
+    return saved;
+  });
+}
+
+export async function voidBankStatementLine(db: Kysely<unknown>, p: Principal | null, id: string, reason: string): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const line = (await sql<Row>`SELECT l.id, l.location_id, l.account_id, a.name AS account_name, l.line_date::text AS line_date,
+        l.description, l.amount::text AS amount, l.reference, l.note, l.entered_by, l.entered_at,
+        v.id IS NOT NULL AS voided, v.reason AS void_reason
+      FROM bank_statement_lines l
+      JOIN bank_accounts a ON a.location_id=l.location_id AND a.id=l.account_id
+      LEFT JOIN bank_statement_line_voids v ON v.line_id=l.id
+      WHERE l.organization_id=${actor.orgId} AND l.id=${id} FOR UPDATE OF l`.execute(trx)).rows[0];
+    if (!line || typeof line.location_id !== 'string') throw new PlatformError('Bank statement line not found', 404);
+    const location = line.location_id;
+    await access(trx, actor, 'reports.manage', location);
+    if (line.voided) throw new PlatformError('Bank statement line is already voided', 409);
+    const activeMatch = (await sql<{ id: string }>`SELECT m.id FROM bank_statement_line_matches m
+      WHERE m.line_id=${id} AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id)`.execute(trx)).rows[0];
+    if (activeMatch) throw new PlatformError('Unmatch the statement line first', 409);
+    const row = (await sql<Row>`INSERT INTO bank_statement_line_voids(organization_id, location_id, line_id, reason, voided_by)
+      VALUES (${actor.orgId}, ${location}, ${id}, ${reason}, ${actor.userId}) RETURNING id, reason, voided_by, created_at`.execute(trx)).rows[0];
+    if (!row) throw new Error('Bank statement line void failed');
+    await auditAuth(trx, actor, 'bank_statement_line.void', 'bank_statement_line', id, location, row);
+    return { ...line, voided: true, void_reason: row.reason, matched: false, match_id: null, journal_entry_id: null,
+      entry_date: null, entry_note: null, matched_by: null, matched_at: null };
+  });
+}
+
+const MATCH_COLUMNS = sql`m.id, m.location_id, m.line_id, m.journal_entry_id, m.matched_by, m.matched_at,
+  mv.id IS NOT NULL AS voided, mv.reason AS void_reason`;
+
+async function activeMatchIdForLine(db: Kysely<unknown>, lineId: string): Promise<string | null> {
+  const row = (await sql<{ id: string }>`SELECT m.id FROM bank_statement_line_matches m
+    WHERE m.line_id=${lineId} AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id)
+    LIMIT 1`.execute(db)).rows[0];
+  return row?.id ?? null;
+}
+
+export async function matchBankStatementLine(db: Kysely<unknown>, p: Principal | null, lineId: string, input: BankStatementLineMatchInput): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const line = (await sql<{ id: string; location_id: string; amount: string; void_id: string | null }>`SELECT l.id, l.location_id,
+        l.amount::text AS amount,
+        (SELECT v.id FROM bank_statement_line_voids v WHERE v.line_id=l.id) AS void_id
+      FROM bank_statement_lines l WHERE l.organization_id=${actor.orgId} AND l.id=${lineId} FOR UPDATE OF l`.execute(trx)).rows[0];
+    if (!line || typeof line.location_id !== 'string') throw new PlatformError('Bank statement line not found', 404);
+    const location = line.location_id;
+    await access(trx, actor, 'reports.manage', location);
+    if (line.void_id) throw new PlatformError('Bank statement line is voided', 409);
+    if (await activeMatchIdForLine(trx, lineId)) throw new PlatformError('Bank statement line is already matched', 409);
+    const entry = (await sql<{ id: string; entry_date: string; note: string | null }>`SELECT e.id, e.entry_date::text AS entry_date, e.note
+      FROM journal_entries e WHERE e.organization_id=${actor.orgId} AND e.location_id=${location} AND e.id=${input.journal_entry_id}
+      FOR UPDATE`.execute(trx)).rows[0];
+    if (!entry) throw new PlatformError('Journal entry not found', 404);
+    const entryMatch = (await sql<{ id: string }>`SELECT m.id FROM bank_statement_line_matches m
+      WHERE m.journal_entry_id=${entry.id} AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id)
+      LIMIT 1`.execute(trx)).rows[0];
+    if (entryMatch) throw new PlatformError('Journal entry is already matched', 409);
+    const bank = (await sql<{ bank_amount: string }>`SELECT COALESCE(sum(debit - credit), 0)::numeric(30,2)::text AS bank_amount
+      FROM journal_lines WHERE entry_id=${entry.id} AND location_id=${location} AND account_code='bank'`.execute(trx)).rows[0];
+    if (!bank || bank.bank_amount === '0.00' || bank.bank_amount !== line.amount) {
+      throw new PlatformError('The statement amount must equal the bank line amount on the journal entry', 400);
+    }
+    const row = (await sql<Row>`INSERT INTO bank_statement_line_matches(organization_id, location_id, line_id, journal_entry_id, matched_by, matched_at)
+      VALUES (${actor.orgId}, ${location}, ${lineId}, ${entry.id}, ${actor.userId}, now())
+      RETURNING id, location_id, line_id, journal_entry_id, matched_by, matched_at`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Bank statement line match save failed');
+    const saved: Row = { ...row, voided: false, void_reason: null, entry_date: entry.entry_date, entry_note: entry.note };
+    await auditAuth(trx, actor, 'bank_statement_line.match', 'bank_statement_line_match', row.id, location, saved);
+    return saved;
+  });
+}
+
+export async function voidBankStatementLineMatch(db: Kysely<unknown>, p: Principal | null, id: string, reason: string): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const match = (await sql<Row>`SELECT ${MATCH_COLUMNS}, e.entry_date::text AS entry_date, e.note AS entry_note
+      FROM bank_statement_line_matches m
+      LEFT JOIN bank_statement_line_match_voids mv ON mv.match_id=m.id
+      JOIN journal_entries e ON e.id=m.journal_entry_id AND e.location_id=m.location_id
+      WHERE m.organization_id=${actor.orgId} AND m.id=${id} FOR UPDATE OF m`.execute(trx)).rows[0];
+    if (!match || typeof match.location_id !== 'string') throw new PlatformError('Bank statement line match not found', 404);
+    const location = match.location_id;
+    await access(trx, actor, 'reports.manage', location);
+    if (match.voided) throw new PlatformError('Bank statement line match is already voided', 409);
+    const row = (await sql<Row>`INSERT INTO bank_statement_line_match_voids(organization_id, location_id, match_id, reason, voided_by)
+      VALUES (${actor.orgId}, ${location}, ${id}, ${reason}, ${actor.userId}) RETURNING id, reason, voided_by, created_at`.execute(trx)).rows[0];
+    if (!row) throw new Error('Bank statement line unmatch failed');
+    await auditAuth(trx, actor, 'bank_statement_line.unmatch', 'bank_statement_line_match', id, location, row);
+    return { ...match, voided: true, void_reason: row.reason };
+  });
+}
+
+export async function locationBaseCurrency(db: Kysely<unknown>, orgId: string, location: string): Promise<string> {
+  const row = (await sql<{ base_currency: string }>`SELECT base_currency FROM location_currency_settings
+    WHERE organization_id=${orgId} AND location_id=${location}`.execute(db)).rows[0];
+  return row?.base_currency ?? 'USD';
+}
+
+export async function currencySettingsReport(db: Kysely<unknown>, p: Principal | null, location: string): Promise<Row> {
+  const actor = await access(db, p, 'reports.read', location);
+  const row = (await sql<Row>`SELECT location_id, base_currency, updated_by, updated_at FROM location_currency_settings
+    WHERE organization_id=${actor.orgId} AND location_id=${location}`.execute(db)).rows[0];
+  return {
+    location_id: location,
+    base_currency: row?.base_currency ?? 'USD',
+    updated_by: row?.updated_by ?? null,
+    updated_at: row?.updated_at ?? null,
+    notes: CURRENCY_NOTES,
+  };
+}
+
+export async function saveCurrencySetting(db: Kysely<unknown>, p: Principal | null, location: string, input: CurrencySettingInput): Promise<Row> {
+  const actor = await access(db, p, 'reports.manage', location);
+  return db.transaction().execute(async trx => {
+    const before = (await sql<{ base_currency: string }>`SELECT base_currency FROM location_currency_settings
+      WHERE organization_id=${actor.orgId} AND location_id=${location} FOR UPDATE`.execute(trx)).rows[0] ?? null;
+    if (before && before.base_currency === input.base_currency) {
+      const current = (await sql<Row>`SELECT location_id, base_currency, updated_by, updated_at FROM location_currency_settings
+        WHERE organization_id=${actor.orgId} AND location_id=${location}`.execute(trx)).rows[0];
+      return { location_id: location, base_currency: input.base_currency, updated_by: current?.updated_by ?? null,
+        updated_at: current?.updated_at ?? null, notes: CURRENCY_NOTES };
+    }
+    const row = (await sql<Row>`INSERT INTO location_currency_settings(organization_id, location_id, base_currency, updated_by, updated_at)
+      VALUES (${actor.orgId}, ${location}, ${input.base_currency}, ${actor.userId}, now())
+      ON CONFLICT (location_id) DO UPDATE SET base_currency=EXCLUDED.base_currency, updated_by=EXCLUDED.updated_by, updated_at=now()
+      RETURNING location_id, base_currency, updated_by, updated_at`.execute(trx)).rows[0];
+    if (!row) throw new Error('Currency setting save failed');
+    await auditAuth(trx, actor, 'currency_setting.update', 'location_currency_setting', location, location, { before, after: row });
+    return { ...row, notes: CURRENCY_NOTES };
+  });
+}
+
+export async function exchangeRatesReport(db: Kysely<unknown>, p: Principal | null, location: string): Promise<Row> {
+  const actor = await access(db, p, 'reports.read', location);
+  const baseCurrency = await locationBaseCurrency(db, actor.orgId, location);
+  const rates = (await sql<Row>`SELECT id, location_id, currency_code, rate_to_base::text AS rate_to_base,
+      effective_date::text AS effective_date, entered_by, entered_at
+    FROM currency_exchange_rates
+    WHERE organization_id=${actor.orgId} AND location_id=${location}
+    ORDER BY currency_code, effective_date, sequence`.execute(db)).rows;
+  return { location_id: location, base_currency: baseCurrency, rates, notes: RATE_NOTES };
+}
+
+export async function createExchangeRate(db: Kysely<unknown>, p: Principal | null, location: string, input: ExchangeRateInput): Promise<Row> {
+  const actor = await access(db, p, 'reports.manage', location);
+  return db.transaction().execute(async trx => {
+    const baseCurrency = await locationBaseCurrency(trx, actor.orgId, location);
+    if (input.currency_code === baseCurrency) throw new PlatformError('The base currency does not need an exchange rate', 400);
+    const row = (await sql<Row>`INSERT INTO currency_exchange_rates(organization_id, location_id, currency_code, rate_to_base, effective_date, entered_by, entered_at)
+      VALUES (${actor.orgId}, ${location}, ${input.currency_code}, ${input.rate_to_base}::numeric, ${input.effective_date}::date, ${actor.userId}, now())
+      RETURNING id, location_id, currency_code, rate_to_base::text AS rate_to_base, effective_date::text AS effective_date, entered_by, entered_at`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Exchange rate save failed');
+    await auditAuth(trx, actor, 'currency_exchange_rate.create', 'currency_exchange_rate', row.id, location, row);
+    return row;
+  });
+}
+
+export async function taxFormLayoutsReport(db: Kysely<unknown>, p: Principal | null, location: string): Promise<Row> {
+  const actor = await access(db, p, 'reports.read', location);
+  const layouts = (await sql<Row>`SELECT id, location_id, jurisdiction_level, jurisdiction_name, form_title, form_number,
+      account_reference, fields, footer_text, updated_by, updated_at
+    FROM tax_form_layouts
+    WHERE organization_id=${actor.orgId} AND location_id=${location}
+    ORDER BY jurisdiction_level, jurisdiction_name`.execute(db)).rows;
+  return { location_id: location, layouts, field_sources: [...filingFieldSources], notes: TAX_LAYOUT_NOTES };
+}
+
+export async function saveTaxFormLayout(db: Kysely<unknown>, p: Principal | null, location: string, input: TaxFormLayoutInput): Promise<Row> {
+  const actor = await access(db, p, 'reports.manage', location);
+  return db.transaction().execute(async trx => {
+    const before = (await sql<Row>`SELECT id, location_id, jurisdiction_level, jurisdiction_name, form_title, form_number,
+        account_reference, fields, footer_text, updated_by, updated_at
+      FROM tax_form_layouts WHERE organization_id=${actor.orgId} AND location_id=${location}
+        AND jurisdiction_level=${input.jurisdiction_level} AND jurisdiction_name=${input.jurisdiction_name} FOR UPDATE`.execute(trx)).rows[0] ?? null;
+    const formNumber = input.form_number ? input.form_number : null;
+    const accountReference = input.account_reference ? input.account_reference : null;
+    const footerText = input.footer_text ? input.footer_text : null;
+    const fieldsJson = JSON.stringify(input.fields);
+    const row = (await sql<Row>`INSERT INTO tax_form_layouts(organization_id, location_id, jurisdiction_level, jurisdiction_name,
+        form_title, form_number, account_reference, fields, footer_text, updated_by, updated_at)
+      VALUES (${actor.orgId}, ${location}, ${input.jurisdiction_level}, ${input.jurisdiction_name}, ${input.form_title},
+        ${formNumber}, ${accountReference}, ${fieldsJson}::jsonb, ${footerText}, ${actor.userId}, now())
+      ON CONFLICT (location_id, jurisdiction_level, jurisdiction_name) DO UPDATE SET
+        form_title=EXCLUDED.form_title, form_number=EXCLUDED.form_number, account_reference=EXCLUDED.account_reference,
+        fields=EXCLUDED.fields, footer_text=EXCLUDED.footer_text, updated_by=EXCLUDED.updated_by, updated_at=now()
+      RETURNING id, location_id, jurisdiction_level, jurisdiction_name, form_title, form_number, account_reference,
+        fields, footer_text, updated_by, updated_at`.execute(trx)).rows[0];
+    if (!row) throw new Error('Tax form layout save failed');
+    await auditAuth(trx, actor, 'tax_form_layout.update', 'tax_form_layout', String(row.id), location, { before, after: row });
+    return row;
+  });
+}
+
+async function submissionWithEvents(db: Kysely<unknown>, orgId: string, id: string): Promise<Row> {
+  const submission = (await sql<Row>`SELECT id, location_id, jurisdiction_level, jurisdiction_name, rate::text AS rate,
+      filing_from::text AS filing_from, filing_to::text AS filing_to, entered_by, entered_at
+    FROM tax_filing_submissions WHERE organization_id=${orgId} AND id=${id}`.execute(db)).rows[0];
+  if (!submission) throw new PlatformError('Tax filing submission not found', 404);
+  const events = (await sql<Row>`SELECT id, submission_id, status, reference, note, entered_by, entered_at
+    FROM tax_filing_submission_events WHERE organization_id=${orgId} AND submission_id=${id} ORDER BY sequence`.execute(db)).rows;
+  const latest = events.at(-1);
+  return { ...submission, status: latest?.status ?? 'draft', reference: latest?.reference ?? null, events };
+}
+
+export async function taxFilingSubmissionsReport(db: Kysely<unknown>, p: Principal | null, location: string): Promise<Row> {
+  const actor = await access(db, p, 'reports.read', location);
+  const submissions = (await sql<{ id: string }>`SELECT id FROM tax_filing_submissions
+    WHERE organization_id=${actor.orgId} AND location_id=${location}
+    ORDER BY entered_at, sequence`.execute(db)).rows;
+  const rows: Row[] = [];
+  for (const item of submissions) rows.push(await submissionWithEvents(db, actor.orgId, item.id));
+  return { location_id: location, submissions: rows, notes: TAX_SUBMISSION_NOTES };
+}
+
+export async function createTaxFilingSubmission(db: Kysely<unknown>, p: Principal | null, location: string, input: TaxFilingSubmissionInput): Promise<Row> {
+  const actor = await access(db, p, 'reports.manage', location);
+  const worksheet = await taxFilingForms(db, actor, { location_id: location, from: input.from, to: input.to });
+  const forms = Array.isArray(worksheet.forms) ? worksheet.forms as Row[] : [];
+  const rateKey = Math.round(Number(input.rate) * 1e6);
+  const form = forms.find(item => item.jurisdiction_level === input.jurisdiction_level
+    && item.jurisdiction_name === input.jurisdiction_name && Math.round(Number(item.rate) * 1e6) === rateKey);
+  if (!form) throw new PlatformError('No tax form matches this jurisdiction, rate, and period', 404);
+  const formRate = String(form.rate);
+  const payload = {
+    kind: 'shopbear_tax_filing_submission',
+    disclaimer: 'Generated by ShopBear from frozen invoice and POS tax snapshots. This is not an official government e-filing format. Confirm the amounts and format with the tax authority before filing.',
+    generated_at: new Date().toISOString(),
+    location_id: location,
+    location_name: worksheet.location_name ?? '',
+    filing_from: input.from,
+    filing_to: input.to,
+    jurisdiction_level: form.jurisdiction_level,
+    jurisdiction_name: form.jurisdiction_name,
+    rate: formRate,
+    form,
+    layout: form.layout ?? null,
+  };
+  return db.transaction().execute(async trx => {
+    const saved = (await sql<{ id: string }>`INSERT INTO tax_filing_submissions(organization_id, location_id, jurisdiction_level,
+        jurisdiction_name, rate, filing_from, filing_to, payload, entered_by, entered_at)
+      VALUES (${actor.orgId}, ${location}, ${input.jurisdiction_level}, ${input.jurisdiction_name}, ${formRate}::numeric,
+        ${input.from}::date, ${input.to}::date, ${JSON.stringify(payload)}::jsonb, ${actor.userId}, now())
+      RETURNING id`.execute(trx)).rows[0];
+    if (!saved) throw new Error('Tax filing submission save failed');
+    await sql`INSERT INTO tax_filing_submission_events(organization_id, location_id, submission_id, status, note, entered_by)
+      VALUES (${actor.orgId}, ${location}, ${saved.id}, 'draft', 'Draft created', ${actor.userId})`.execute(trx);
+    const result = await submissionWithEvents(trx, actor.orgId, saved.id);
+    await auditAuth(trx, actor, 'tax_filing_submission.create', 'tax_filing_submission', saved.id, location, result);
+    return result;
+  });
+}
+
+export async function exportTaxFilingSubmission(db: Kysely<unknown>, p: Principal | null, id: string): Promise<{ filename: string; body: string }> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const submission = (await sql<{ location_id: string; payload: unknown }>`SELECT location_id, payload
+    FROM tax_filing_submissions WHERE organization_id=${p.orgId} AND id=${id}`.execute(db)).rows[0];
+  if (!submission) throw new PlatformError('Tax filing submission not found', 404);
+  await access(db, p, 'reports.read', submission.location_id);
+  const summary = await submissionWithEvents(db, p.orgId, id);
+  const body = JSON.stringify({ ...summary, export: submission.payload }, null, 2);
+  return { filename: `tax-filing-submission-${id}.json`, body };
+}
+
+export async function addTaxFilingSubmissionEvent(db: Kysely<unknown>, p: Principal | null, id: string, input: TaxFilingSubmissionEventInput): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const submission = (await sql<{ id: string; location_id: string }>`SELECT id, location_id FROM tax_filing_submissions
+      WHERE organization_id=${actor.orgId} AND id=${id} FOR UPDATE`.execute(trx)).rows[0];
+    if (!submission) throw new PlatformError('Tax filing submission not found', 404);
+    const location = submission.location_id;
+    await access(trx, actor, 'reports.manage', location);
+    const current = await submissionWithEvents(trx, actor.orgId, id);
+    const currentStatus = String(current.status);
+    const allowed = currentStatus === 'draft' ? ['submitted']
+      : currentStatus === 'submitted' ? ['accepted', 'rejected'] : [];
+    if (!allowed.includes(input.status)) {
+      throw new PlatformError(`Cannot change a ${currentStatus} tax filing submission to ${input.status}`, 409);
+    }
+    const reference = input.reference ? input.reference : null;
+    const note = input.note ? input.note : null;
+    await sql`INSERT INTO tax_filing_submission_events(organization_id, location_id, submission_id, status, reference, note, entered_by)
+      VALUES (${actor.orgId}, ${location}, ${id}, ${input.status}, ${reference}, ${note}, ${actor.userId})`.execute(trx);
+    const result = await submissionWithEvents(trx, actor.orgId, id);
+    await auditAuth(trx, actor, 'tax_filing_submission.event', 'tax_filing_submission', id, location, { status: input.status, reference, note });
+    return result;
+  });
 }

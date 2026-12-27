@@ -45,7 +45,15 @@ type EcommerceRevenueRow = {
   source?: string; currency_code: string; order_count: number; gross_revenue: string;
   returned_count: number; returned_revenue: string; net_revenue: string;
 };
-type EcommerceRevenue = { rows: EcommerceRevenueRow[]; by_currency: EcommerceRevenueRow[]; notes: string[] };
+type EcommerceConvertedRow = {
+  currency_code: string; converted_order_count: number; gross_revenue_base: string;
+  converted_returned_count: number; returned_revenue_base: string; net_revenue_base: string; missing_rate_count: number;
+};
+type EcommerceRevenue = {
+  rows: EcommerceRevenueRow[]; by_currency: EcommerceRevenueRow[]; base_currency: string;
+  converted_by_currency: EcommerceConvertedRow[]; converted_net_revenue_base: string;
+  missing_rate_count: number; warnings: string[]; notes: string[];
+};
 type StoreCredit = {
   opening_balance: string; issued: string; redeemed: string; closing_balance: string;
   issued_count: number; redeemed_count: number; notes: string[];
@@ -91,7 +99,8 @@ type BalanceSheet = {
   location_id: string; as_of: string; opening_as_of: string | null;
   opening_cash: string; pos_cash_sales: string; pos_cash_refunds: string;
   owner_contributions: string; owner_draws: string; cash: string;
-  invoice_receivables: string; inventory: string; fixed_assets: string; bank_balances: string; total_assets: string;
+  invoice_receivables: string; inventory: string; fixed_assets: string; accumulated_depreciation: string; fixed_assets_net: string;
+  bank_balances: string; total_assets: string;
   store_credit: string; customer_deposits: string;
   sales_tax_collected: string; sales_tax_remitted: string; sales_tax_owed: string;
   vendor_bills_total: string; vendor_bill_payments: string; accounts_payable: string; total_liabilities: string;
@@ -116,9 +125,42 @@ type VendorBillPayment = {
 type VendorBillPayments = { location_id: string; payments: VendorBillPayment[]; notes: string[] };
 type FixedAsset = {
   id: string; location_id: string; name: string; asset_tag: string | null; acquired_date: string; cost: string;
-  note: string | null; entered_by: string | null; entered_at: string; voided: boolean; void_reason: string | null;
+  useful_life_months: number | null; salvage_value: string; disposal_date: string | null; disposal_proceeds: string | null;
+  disposal_reason: string | null; note: string | null; entered_by: string | null; entered_at: string;
+  voided: boolean; void_reason: string | null;
 };
 type FixedAssets = { location_id: string; assets: FixedAsset[]; notes: string[] };
+type BankStatementLine = {
+  id: string; location_id: string; account_id: string; account_name: string; line_date: string; description: string;
+  amount: string; reference: string | null; note: string | null; entered_by: string | null; entered_at: string;
+  voided: boolean; void_reason: string | null; matched: boolean; match_id: string | null;
+  journal_entry_id: string | null; entry_date: string | null; entry_note: string | null;
+  matched_by: string | null; matched_at: string | null;
+};
+type BankStatementLines = {
+  location_id: string; lines: BankStatementLine[];
+  open_entries: { journal_entry_id: string; entry_date: string; note: string | null; bank_amount: string }[];
+  notes: string[];
+};
+type CurrencySettings = { location_id: string; base_currency: string; updated_by: string | null; updated_at: string | null; notes: string[] };
+type CurrencyRate = { id: string; location_id: string; currency_code: string; rate_to_base: string; effective_date: string; entered_by: string | null; entered_at: string };
+type ExchangeRates = { location_id: string; base_currency: string; rates: CurrencyRate[]; notes: string[] };
+type TaxFormLayout = {
+  id: string; location_id: string; jurisdiction_level: 'state' | 'county' | 'city'; jurisdiction_name: string;
+  form_title: string; form_number: string | null; account_reference: string | null;
+  fields: { label: string; source: string }[]; footer_text: string | null; updated_by: string | null; updated_at: string;
+};
+type TaxFormLayouts = { location_id: string; layouts: TaxFormLayout[]; field_sources: string[]; notes: string[] };
+type TaxFilingEvent = {
+  id: string; submission_id: string; status: 'draft' | 'submitted' | 'accepted' | 'rejected';
+  reference: string | null; note: string | null; entered_by: string | null; entered_at: string;
+};
+type TaxFilingSubmission = {
+  id: string; location_id: string; jurisdiction_level: string; jurisdiction_name: string; rate: string;
+  filing_from: string; filing_to: string; status: 'draft' | 'submitted' | 'accepted' | 'rejected';
+  reference: string | null; entered_by: string | null; entered_at: string; events: TaxFilingEvent[];
+};
+type TaxFilingSubmissions = { location_id: string; submissions: TaxFilingSubmission[]; notes: string[] };
 type BankAccount = {
   id: string; location_id: string; name: string; account_reference: string | null; note: string | null;
   entered_by: string | null; entered_at: string; voided: boolean; void_reason: string | null;
@@ -144,6 +186,22 @@ type ManualPeriodEvent = {
   note: string | null; reason: string | null; entered_by: string | null; entered_at: string;
 };
 type ManualPeriod = { location_id: string; closed_through: string | null; events: ManualPeriodEvent[]; notes: string[] };
+type LedgerAccount = {
+  code: string; name: string; type: string; debits: string; credits: string;
+  debit_balance: string; credit_balance: string; balance: string;
+};
+type LedgerTrialBalance = {
+  location_id: string; as_of: string; accounts: LedgerAccount[]; total_debits: string; total_credits: string;
+  balanced: boolean; entry_count: number; automatic_entry_count: number; manual_entry_count: number; notes: string[];
+};
+type LedgerPostingResult = {
+  location_id: string; through_date: string; posted_count: number; skipped_locked: number; skipped_existing: number;
+  entries: { id: string; entry_date: string; source_type: string; source_id: string }[]; notes: string[];
+};
+type LedgerOpeningResult = {
+  id: string; location_id: string; entry_date: string; opening: { as_of: string; cash_amount: string; owner_equity_amount: string };
+  difference: string; notes: string[];
+};
 type TaxRemittance = {
   id: string; location_id: string; remittance_date: string; jurisdiction_level: 'state' | 'county' | 'city';
   jurisdiction_name: string; amount: string; note: string | null; entered_by: string | null; entered_at: string;
@@ -160,6 +218,13 @@ type RecurringExpense = {
   frequency: string; next_due_date: string; is_active: boolean;
 };
 
+const fieldSourceLabels: Record<string, string> = {
+  jurisdiction_name: 'Jurisdiction name', jurisdiction_level: 'Jurisdiction level', rate: 'Rate', filing_period: 'Filing period',
+  invoice_taxable_base: 'Invoice taxable sales', invoice_tax_collected: 'Invoice tax collected', invoice_count: 'Invoice count',
+  pos_taxable_base: 'POS taxable sales', pos_tax_collected: 'POS tax collected', pos_sale_count: 'POS sale count',
+  taxable_base: 'Total taxable sales', tax_collected: 'Total tax due',
+};
+const defaultLayoutSources = ['invoice_taxable_base', 'invoice_tax_collected', 'pos_taxable_base', 'pos_tax_collected', 'taxable_base', 'tax_collected'];
 const cashFlowLabels: Record<string, string> = {
   pos_sales: 'POS sales', invoice_payments: 'Invoice payments', deposits_received: 'Customer deposits received',
   pos_refunds: 'POS refunds', deposit_refunds: 'Deposit refunds', expenses: 'Expenses',
@@ -347,14 +412,14 @@ function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyCh
   async function closePeriod(event: React.FormEvent) {
     event.preventDefault();
     if (closedThrough && (!closeDate || closeDate <= closedThrough)) {
-      setError(`Manual accounting is already closed through ${closedThrough}. Choose a later date or reopen it first.`); return;
+      setError(`Accounting is already closed through ${closedThrough}. Choose a later date or reopen it first.`); return;
     }
     setWorking(true); onBusyChange(true); setError(null); setMessage(null);
     try {
       await request('/api/v1/reports/manual-period-closes', json('POST', {
         location_id: locationId, closed_through: closeDate, ...(closeNote.trim() ? { note: closeNote.trim() } : {}),
       }));
-      setCloseNote(''); setMessage('Manual accounting period closed.'); setRevision(value => value + 1);
+      setCloseNote(''); setMessage('Accounting period closed.'); setRevision(value => value + 1);
     } catch (caught) { setError(msg(caught)); } finally { setWorking(false); onBusyChange(false); }
   }
 
@@ -366,14 +431,14 @@ function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyCh
       await request('/api/v1/reports/manual-period-closes/reopen', json('POST', {
         location_id: locationId, reason: reopenReason.trim(),
       }));
-      setReopenReason(''); setMessage('Manual accounting period reopened.'); setRevision(value => value + 1);
+      setReopenReason(''); setMessage('Accounting period reopened.'); setRevision(value => value + 1);
     } catch (caught) { setError(msg(caught)); } finally { setWorking(false); onBusyChange(false); }
   }
 
   const disabled = busy || working;
   return <section aria-label="Manual accounting entries">
     <h3>Manual accounting entries</h3>
-    <p>These entries are separate from the existing balance sheet and P&amp;L. Existing transactions are not posted here automatically.</p>
+    <p>Manual entries are separate from automatic ledger postings and from the existing balance sheet and P&amp;L. Automatic postings are run in the ledger section below.</p>
     <p>Each entry needs at least two lines. Debit and credit totals must be equal. A reversing entry swaps the two sides to correct an earlier entry.</p>
     {loading && <p role="status">Loading accounting entries…</p>}
     {error && <p className="alert error" role="alert">{error}</p>}
@@ -390,8 +455,8 @@ function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyCh
       {period && period.location_id === locationId && <>
         <h4>Period close</h4>
         {period.closed_through
-          ? <p>Manual entries dated on or before {period.closed_through} are locked. Later dates are open.</p>
-          : <p>No period close is saved for this location. Manual accounting is open.</p>}
+          ? <p>All accounting entries (manual and automatic) dated on or before {period.closed_through} are locked. Later dates are open.</p>
+          : <p>No period close is saved for this location. Accounting is open.</p>}
         {canManage && <>
           <form onSubmit={event => void closePeriod(event)} aria-label="Close manual accounting period">
             <h5>{period.closed_through ? 'Close through a later date' : 'Close the period'}</h5>
@@ -466,6 +531,83 @@ function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyCh
   </section>;
 }
 
+function LedgerAccounting({ locationId, asOf, canManage, busy, request, onBusyChange }: {
+  locationId: string; asOf: string; canManage: boolean; busy: boolean; request: Request; onBusyChange: (busy: boolean) => void;
+}) {
+  const [trial, setTrial] = useState<LedgerTrialBalance | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  const [throughDate, setThroughDate] = useState(today());
+  const [revision, setRevision] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true); setError(null); setTrial(null);
+    const query = `location_id=${encodeURIComponent(locationId)}${asOf ? `&as_of=${encodeURIComponent(asOf)}` : ''}`;
+    void request<LedgerTrialBalance>(`/api/v1/reports/ledger-trial-balance?${query}`, { signal: controller.signal })
+      .then(rows => { if (!controller.signal.aborted) setTrial(rows); })
+      .catch((caught: unknown) => { if (!controller.signal.aborted) setError(msg(caught)); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [locationId, asOf, request, revision]);
+
+  async function runPostings(event: React.FormEvent) {
+    event.preventDefault();
+    if (!throughDate) return;
+    setWorking(true); onBusyChange(true); setError(null); setMessage(null);
+    try {
+      const result = await request<LedgerPostingResult>('/api/v1/reports/ledger/postings', json('POST', { location_id: locationId, through_date: throughDate }));
+      setMessage(`Posted ${result.posted_count} automatic entries through ${result.through_date}. Skipped ${result.skipped_locked} locked and ${result.skipped_existing} already posted.`);
+      setRevision(value => value + 1);
+    } catch (caught) { setError(msg(caught)); } finally { setWorking(false); onBusyChange(false); }
+  }
+
+  async function importOpening(event: React.FormEvent) {
+    event.preventDefault();
+    setWorking(true); onBusyChange(true); setError(null); setMessage(null);
+    try {
+      const result = await request<LedgerOpeningResult>('/api/v1/reports/ledger/opening', json('POST', { location_id: locationId }));
+      setMessage(`Opening balances imported from ${result.opening.as_of}. Difference from the saved owner equity: ${result.difference}.`);
+      setRevision(value => value + 1);
+    } catch (caught) { setError(msg(caught)); } finally { setWorking(false); onBusyChange(false); }
+  }
+
+  const disabled = busy || working;
+  const query = `location_id=${encodeURIComponent(locationId)}${asOf ? `&as_of=${encodeURIComponent(asOf)}` : ''}`;
+  return <section aria-label="Ledger and trial balance">
+    <h3>Ledger and trial balance</h3>
+    <p>Automatic postings record system transactions as journal entries. Manual entries and automatic postings share the same accounts. The trial balance includes both through the report as-of date.</p>
+    {loading && <p role="status">Loading ledger trial balance…</p>}
+    {error && <p className="alert error" role="alert">{error}</p>}
+    {message && <p role="status">{message}</p>}
+    {canManage && <form onSubmit={event => void runPostings(event)} aria-label="Run automatic ledger postings">
+      <h4>Post automatic entries</h4>
+      <p>Posts recorded sales, refunds, invoices, payments, deposits, expenses, bills, owner movements, and tax remittances through the chosen date. Already posted records are skipped. Entries dated on or before a period close are locked and skipped.</p>
+      <label className="field">Through date<input type="date" required value={throughDate} disabled={disabled} onChange={event => setThroughDate(event.target.value)} /></label>
+      <button type="submit" disabled={disabled || !throughDate}>Post automatic entries</button>
+    </form>}
+    {canManage && <form onSubmit={event => void importOpening(event)} aria-label="Import opening balances">
+      <h4>Import opening balances</h4>
+      <p>Posts the saved balance sheet opening cash and owner equity once as an opening journal entry.</p>
+      <button type="submit" disabled={disabled}>Import opening balances</button>
+    </form>}
+    {trial && trial.location_id === locationId && <>
+      <h4>Trial balance as of {trial.as_of}</h4>
+      <p>{trial.entry_count} entries: {trial.manual_entry_count} manual and {trial.automatic_entry_count} automatic. {trial.balanced ? 'Debits and credits are equal.' : 'Debits and credits are not equal.'}</p>
+      <div className="table-wrap" role="region" aria-label="Ledger trial balance table" tabIndex={0}><table>
+        <thead><tr><th>Code</th><th>Account</th><th>Type</th><th>Debits</th><th>Credits</th><th>Debit balance</th><th>Credit balance</th><th>Balance</th></tr></thead>
+        <tbody>{trial.accounts.map(account => <tr key={account.code}><td>{account.code}</td><td>{account.name}</td><td>{account.type}</td>
+          <td>{account.debits}</td><td>{account.credits}</td><td>{account.debit_balance}</td><td>{account.credit_balance}</td><td>{account.balance}</td></tr>)}</tbody>
+      </table></div>
+      <p><strong>Total debits:</strong> {trial.total_debits} · <strong>Total credits:</strong> {trial.total_credits}</p>
+      <p><a href={`/api/v1/reports/ledger-trial-balance.csv?${query}`}>Download trial balance CSV</a> · <a href={`/api/v1/reports/ledger-trial-balance.pdf?${query}`}>Download trial balance PDF</a></p>
+      <p>{trial.notes.join(' ')}</p>
+    </>}
+  </section>;
+}
+
 export function Reports({ locationId, canExpenseWrite, canExpenseManage, canReportsManage, canReports, request, onBusyChange }: {
   locationId: string | null; canExpenseWrite: boolean; canExpenseManage: boolean; canReportsManage: boolean; canReports: boolean; request: Request; onBusyChange: (busy: boolean) => void;
 }) {
@@ -527,10 +669,12 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [fixedAssets, setFixedAssets] = useState<FixedAssets | null>(null);
   const [assetsLoading, setAssetsLoading] = useState(false);
   const [assetsError, setAssetsError] = useState<string | null>(null);
-  const [assetDraft, setAssetDraft] = useState({ acquired_date: today(), name: '', asset_tag: '', cost: '', note: '' });
+  const [assetDraft, setAssetDraft] = useState({ acquired_date: today(), name: '', asset_tag: '', cost: '', salvage_value: '', useful_life_months: '', note: '' });
   const [assetMessage, setAssetMessage] = useState<string | null>(null);
   const [voidingAssetId, setVoidingAssetId] = useState<string | null>(null);
   const [assetVoidReason, setAssetVoidReason] = useState('');
+  const [disposingAssetId, setDisposingAssetId] = useState<string | null>(null);
+  const [disposeDraft, setDisposeDraft] = useState({ disposal_date: today(), proceeds: '', reason: '' });
   const [bankAccounts, setBankAccounts] = useState<BankAccounts | null>(null);
   const [bankAccountsLoading, setBankAccountsLoading] = useState(false);
   const [bankAccountsError, setBankAccountsError] = useState<string | null>(null);
@@ -545,6 +689,39 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [reconciliationMessage, setReconciliationMessage] = useState<string | null>(null);
   const [voidingReconciliationId, setVoidingReconciliationId] = useState<string | null>(null);
   const [reconciliationVoidReason, setReconciliationVoidReason] = useState('');
+  const [bankLines, setBankLines] = useState<BankStatementLines | null>(null);
+  const [bankLinesLoading, setBankLinesLoading] = useState(false);
+  const [bankLinesError, setBankLinesError] = useState<string | null>(null);
+  const [bankLineDraft, setBankLineDraft] = useState({ account_id: '', line_date: today(), description: '', amount: '', reference: '', note: '' });
+  const [bankLineMessage, setBankLineMessage] = useState<string | null>(null);
+  const [voidingBankLineId, setVoidingBankLineId] = useState<string | null>(null);
+  const [bankLineVoidReason, setBankLineVoidReason] = useState('');
+  const [matchingLineId, setMatchingLineId] = useState<string | null>(null);
+  const [matchEntryId, setMatchEntryId] = useState('');
+  const [voidingMatchLineId, setVoidingMatchLineId] = useState<string | null>(null);
+  const [unmatchReason, setUnmatchReason] = useState('');
+  const [currencySettings, setCurrencySettings] = useState<CurrencySettings | null>(null);
+  const [currencyLoading, setCurrencyLoading] = useState(false);
+  const [currencyError, setCurrencyError] = useState<string | null>(null);
+  const [currencyDraft, setCurrencyDraft] = useState('');
+  const [currencyMessage, setCurrencyMessage] = useState<string | null>(null);
+  const [exchangeRates, setExchangeRates] = useState<ExchangeRates | null>(null);
+  const [ratesLoading, setRatesLoading] = useState(false);
+  const [ratesError, setRatesError] = useState<string | null>(null);
+  const [rateDraft, setRateDraft] = useState({ currency_code: '', rate_to_base: '', effective_date: today() });
+  const [rateMessage, setRateMessage] = useState<string | null>(null);
+  const [taxLayouts, setTaxLayouts] = useState<TaxFormLayouts | null>(null);
+  const [layoutsLoading, setLayoutsLoading] = useState(false);
+  const [layoutsError, setLayoutsError] = useState<string | null>(null);
+  const [layoutDraft, setLayoutDraft] = useState({ jurisdiction_level: 'state', jurisdiction_name: '', form_title: '', form_number: '', account_reference: '', footer_text: '' });
+  const [layoutSources, setLayoutSources] = useState<string[]>(defaultLayoutSources);
+  const [layoutMessage, setLayoutMessage] = useState<string | null>(null);
+  const [submissions, setSubmissions] = useState<TaxFilingSubmissions | null>(null);
+  const [submissionsLoading, setSubmissionsLoading] = useState(false);
+  const [submissionsError, setSubmissionsError] = useState<string | null>(null);
+  const [submissionMessage, setSubmissionMessage] = useState<string | null>(null);
+  const [eventSubmissionId, setEventSubmissionId] = useState<string | null>(null);
+  const [eventDraft, setEventDraft] = useState<{ status: 'submitted' | 'accepted' | 'rejected'; reference: string; note: string }>({ status: 'submitted', reference: '', note: '' });
   const [asOf, setAsOf] = useState(today());
   const [asOfError, setAsOfError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -772,10 +949,12 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
       const note = assetDraft.note.trim();
       await request(`/api/v1/reports/fixed-assets?location_id=${encodeURIComponent(locationId)}`, json('POST', {
         acquired_date: assetDraft.acquired_date, name: assetDraft.name, cost: assetDraft.cost,
+        ...(assetDraft.salvage_value.trim() ? { salvage_value: assetDraft.salvage_value.trim() } : {}),
+        ...(assetDraft.useful_life_months.trim() ? { useful_life_months: Number(assetDraft.useful_life_months) } : {}),
         ...(assetTag ? { asset_tag: assetTag } : {}),
         ...(note ? { note } : {}),
       }));
-      setAssetDraft({ ...assetDraft, name: '', asset_tag: '', cost: '', note: '' });
+      setAssetDraft({ ...assetDraft, name: '', asset_tag: '', cost: '', salvage_value: '', useful_life_months: '', note: '' });
       setAssetMessage('Fixed asset saved.');
       await loadFixedAssets();
     });
@@ -790,6 +969,198 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
       setVoidingAssetId(null); setAssetVoidReason('');
       setAssetMessage('Fixed asset voided.');
       await loadFixedAssets();
+    });
+  }
+
+  async function disposeFixedAsset(event: React.FormEvent, asset: FixedAsset) {
+    event.preventDefault();
+    const reason = disposeDraft.reason.trim();
+    if (!reason) return;
+    await run(async () => {
+      setAssetMessage(null);
+      await request(`/api/v1/reports/fixed-assets/${encodeURIComponent(asset.id)}/dispose`, json('POST', {
+        disposal_date: disposeDraft.disposal_date, reason,
+        ...(disposeDraft.proceeds.trim() ? { proceeds: disposeDraft.proceeds.trim() } : {}),
+      }));
+      setDisposingAssetId(null); setDisposeDraft({ disposal_date: today(), proceeds: '', reason: '' });
+      setAssetMessage('Fixed asset disposed.');
+      await loadFixedAssets();
+    });
+  }
+
+  async function loadBankLines() {
+    if (!locationId) return;
+    setBankLinesLoading(true); setBankLinesError(null);
+    try {
+      setBankLines(await request<BankStatementLines>(`/api/v1/reports/bank-statement-lines?location_id=${encodeURIComponent(locationId)}`));
+    } catch (caught) {
+      setBankLines(null); setBankLinesError(msg(caught));
+    } finally { setBankLinesLoading(false); }
+  }
+
+  async function addBankLine(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      setBankLineMessage(null);
+      await request(`/api/v1/reports/bank-statement-lines?location_id=${encodeURIComponent(locationId)}`, json('POST', {
+        account_id: bankLineDraft.account_id, line_date: bankLineDraft.line_date,
+        description: bankLineDraft.description, amount: bankLineDraft.amount,
+        ...(bankLineDraft.reference.trim() ? { reference: bankLineDraft.reference.trim() } : {}),
+        ...(bankLineDraft.note.trim() ? { note: bankLineDraft.note.trim() } : {}),
+      }));
+      setBankLineDraft({ ...bankLineDraft, description: '', amount: '', reference: '', note: '' });
+      setBankLineMessage('Bank statement line saved.');
+      await loadBankLines();
+    });
+  }
+
+  async function voidBankLine(event: React.FormEvent, line: BankStatementLine) {
+    event.preventDefault();
+    const reason = bankLineVoidReason.trim();
+    if (!reason) return;
+    await run(async () => {
+      await request(`/api/v1/reports/bank-statement-lines/${encodeURIComponent(line.id)}/void`, json('POST', { reason }));
+      setVoidingBankLineId(null); setBankLineVoidReason('');
+      setBankLineMessage('Bank statement line voided.');
+      await loadBankLines();
+    });
+  }
+
+  async function matchBankLine(event: React.FormEvent, line: BankStatementLine) {
+    event.preventDefault();
+    if (!matchEntryId) return;
+    await run(async () => {
+      setBankLineMessage(null);
+      await request(`/api/v1/reports/bank-statement-lines/${encodeURIComponent(line.id)}/match`, json('POST', { journal_entry_id: matchEntryId }));
+      setMatchingLineId(null); setMatchEntryId('');
+      setBankLineMessage('Bank statement line matched.');
+      await loadBankLines();
+    });
+  }
+
+  async function unmatchBankLine(event: React.FormEvent, line: BankStatementLine) {
+    event.preventDefault();
+    const reason = unmatchReason.trim();
+    if (!reason || !line.match_id) return;
+    await run(async () => {
+      await request(`/api/v1/reports/bank-statement-line-matches/${encodeURIComponent(line.match_id ?? '')}/void`, json('POST', { reason }));
+      setVoidingMatchLineId(null); setUnmatchReason('');
+      setBankLineMessage('Bank statement line unmatched.');
+      await loadBankLines();
+    });
+  }
+
+  async function loadCurrency() {
+    if (!locationId) return;
+    setCurrencyLoading(true); setCurrencyError(null);
+    try {
+      const settings = await request<CurrencySettings>(`/api/v1/reports/currency-settings?location_id=${encodeURIComponent(locationId)}`);
+      setCurrencySettings(settings); setCurrencyDraft(settings.base_currency);
+    } catch (caught) {
+      setCurrencySettings(null); setCurrencyError(msg(caught));
+    } finally { setCurrencyLoading(false); }
+  }
+
+  async function saveCurrency(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      setCurrencyMessage(null);
+      const saved = await request<CurrencySettings>(`/api/v1/reports/currency-settings?location_id=${encodeURIComponent(locationId)}`,
+        json('PUT', { base_currency: currencyDraft.trim().toUpperCase() }));
+      setCurrencySettings(saved); setCurrencyDraft(saved.base_currency);
+      setCurrencyMessage('Base currency saved.');
+    });
+  }
+
+  async function loadRates() {
+    if (!locationId) return;
+    setRatesLoading(true); setRatesError(null);
+    try {
+      setExchangeRates(await request<ExchangeRates>(`/api/v1/reports/exchange-rates?location_id=${encodeURIComponent(locationId)}`));
+    } catch (caught) {
+      setExchangeRates(null); setRatesError(msg(caught));
+    } finally { setRatesLoading(false); }
+  }
+
+  async function addRate(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      setRateMessage(null);
+      await request(`/api/v1/reports/exchange-rates?location_id=${encodeURIComponent(locationId)}`, json('POST', {
+        currency_code: rateDraft.currency_code.trim().toUpperCase(), rate_to_base: rateDraft.rate_to_base, effective_date: rateDraft.effective_date,
+      }));
+      setRateDraft({ ...rateDraft, currency_code: '', rate_to_base: '' });
+      setRateMessage('Exchange rate saved.');
+      await loadRates();
+    });
+  }
+
+  async function loadTaxLayouts() {
+    if (!locationId) return;
+    setLayoutsLoading(true); setLayoutsError(null);
+    try {
+      setTaxLayouts(await request<TaxFormLayouts>(`/api/v1/reports/tax-form-layouts?location_id=${encodeURIComponent(locationId)}`));
+    } catch (caught) {
+      setTaxLayouts(null); setLayoutsError(msg(caught));
+    } finally { setLayoutsLoading(false); }
+  }
+
+  async function saveLayout(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      setLayoutMessage(null);
+      const fields = layoutSources.map(source => ({ label: fieldSourceLabels[source] ?? source, source }));
+      await request(`/api/v1/reports/tax-form-layouts?location_id=${encodeURIComponent(locationId)}`, json('PUT', {
+        jurisdiction_level: layoutDraft.jurisdiction_level, jurisdiction_name: layoutDraft.jurisdiction_name,
+        form_title: layoutDraft.form_title, fields,
+        ...(layoutDraft.form_number.trim() ? { form_number: layoutDraft.form_number.trim() } : {}),
+        ...(layoutDraft.account_reference.trim() ? { account_reference: layoutDraft.account_reference.trim() } : {}),
+        ...(layoutDraft.footer_text.trim() ? { footer_text: layoutDraft.footer_text.trim() } : {}),
+      }));
+      setLayoutMessage('Filing form layout saved.');
+      await loadTaxLayouts();
+    });
+  }
+
+  async function loadSubmissions() {
+    if (!locationId) return;
+    setSubmissionsLoading(true); setSubmissionsError(null);
+    try {
+      setSubmissions(await request<TaxFilingSubmissions>(`/api/v1/reports/tax-filings/submissions?location_id=${encodeURIComponent(locationId)}`));
+    } catch (caught) {
+      setSubmissions(null); setSubmissionsError(msg(caught));
+    } finally { setSubmissionsLoading(false); }
+  }
+
+  async function createSubmission(form: TaxRow) {
+    if (!locationId || !filings) return;
+    await run(async () => {
+      setSubmissionMessage(null);
+      await request(`/api/v1/reports/tax-filings/submissions?location_id=${encodeURIComponent(locationId)}`, json('POST', {
+        from: filings.from, to: filings.to, jurisdiction_level: form.jurisdiction_level,
+        jurisdiction_name: form.jurisdiction_name, rate: form.rate,
+      }));
+      setSubmissionMessage('E-filing submission record created.');
+      await loadSubmissions();
+    });
+  }
+
+  async function addSubmissionEvent(event: React.FormEvent, submission: TaxFilingSubmission) {
+    event.preventDefault();
+    await run(async () => {
+      setSubmissionMessage(null);
+      await request(`/api/v1/reports/tax-filings/submissions/${encodeURIComponent(submission.id)}/events`, json('POST', {
+        status: eventDraft.status,
+        ...(eventDraft.reference.trim() ? { reference: eventDraft.reference.trim() } : {}),
+        ...(eventDraft.note.trim() ? { note: eventDraft.note.trim() } : {}),
+      }));
+      setEventSubmissionId(null); setEventDraft({ status: 'submitted', reference: '', note: '' });
+      setSubmissionMessage('E-filing submission status updated.');
+      await loadSubmissions();
     });
   }
 
@@ -882,6 +1253,11 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     void loadFixedAssets();
     void loadBankAccounts();
     void loadBankReconciliations();
+    void loadBankLines();
+    void loadCurrency();
+    void loadRates();
+    void loadTaxLayouts();
+    void loadSubmissions();
     if (canReportsManage) void request<Vendor[]>(`/api/v1/procurement/vendors?location_id=${encodeURIComponent(locationId)}`).then(setVendors).catch(() => setVendors([]));
   }, [locationId, canReports]);
 
@@ -1117,7 +1493,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
       {canReports && <>
         <h2>Reports</h2>
         <div className="toolbar">
-          <button type="button" onClick={() => { void loadOpening(); void loadOwnerMovements(); void loadTaxRemittances(); void loadVendorBills(); void loadBillPayments(); void loadFixedAssets(); void loadBankAccounts(); void loadBankReconciliations(); void loadReports(); }} disabled={busy}>Run reports</button>
+          <button type="button" onClick={() => { void loadOpening(); void loadOwnerMovements(); void loadTaxRemittances(); void loadVendorBills(); void loadBillPayments(); void loadFixedAssets(); void loadBankAccounts(); void loadBankReconciliations(); void loadBankLines(); void loadCurrency(); void loadRates(); void loadTaxLayouts(); void loadSubmissions(); void loadReports(); }} disabled={busy}>Run reports</button>
           {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download payment-based invoice P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/accrual-pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
@@ -1362,6 +1738,10 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
               onChange={event => setAssetDraft({ ...assetDraft, acquired_date: event.target.value })} /></label>
             <label className="field">Cost<input required inputMode="decimal" value={assetDraft.cost} disabled={busy}
               onChange={event => setAssetDraft({ ...assetDraft, cost: event.target.value })} /></label>
+            <label className="field">Salvage value (optional)<input inputMode="decimal" value={assetDraft.salvage_value} disabled={busy}
+              onChange={event => setAssetDraft({ ...assetDraft, salvage_value: event.target.value })} /></label>
+            <label className="field">Useful life in months (optional)<input inputMode="numeric" value={assetDraft.useful_life_months} disabled={busy}
+              onChange={event => setAssetDraft({ ...assetDraft, useful_life_months: event.target.value.replace(/[^0-9]/g, '') })} /></label>
             <label className="field">Note (optional)<input maxLength={400} value={assetDraft.note} disabled={busy}
               onChange={event => setAssetDraft({ ...assetDraft, note: event.target.value })} /></label>
             <button type="submit" disabled={busy}>Add fixed asset</button>
@@ -1369,24 +1749,146 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {fixedAssets && fixedAssets.location_id === locationId && <>
             {fixedAssets.assets.length === 0 ? <p>No fixed assets are saved for this location.</p> :
               <div className="table-wrap" role="region" aria-label="Fixed assets table" tabIndex={0}><table>
-                <thead><tr><th>Acquired date</th><th>Name</th><th>Asset tag</th><th>Cost</th><th>Note</th><th>Entered by user ID</th><th>Entered at</th><th>Status</th><th></th></tr></thead>
+                <thead><tr><th>Acquired date</th><th>Name</th><th>Asset tag</th><th>Cost</th><th>Salvage value</th><th>Useful life (months)</th><th>Note</th><th>Entered by user ID</th><th>Entered at</th><th>Status</th><th></th></tr></thead>
                 <tbody>{fixedAssets.assets.map(asset => <tr key={asset.id}>
                   <td>{asset.acquired_date}</td><td>{asset.name}</td><td>{asset.asset_tag ?? '-'}</td><td>{asset.cost}</td>
+                  <td>{asset.salvage_value}</td><td>{asset.useful_life_months ?? '-'}</td>
                   <td>{asset.note ?? '-'}</td><td>{asset.entered_by ?? 'Not recorded'}</td><td>{asset.entered_at}</td>
-                  <td>{asset.voided ? `Voided: ${asset.void_reason ?? ''}` : 'Active'}</td>
-                  <td>{canReportsManage && !asset.voided && (voidingAssetId === asset.id
-                    ? <form onSubmit={event => void voidFixedAsset(event, asset)} aria-label={`Void fixed asset ${asset.name}`} className="row-actions">
-                      <label className="field">Reason for voiding<input required maxLength={400} value={assetVoidReason} disabled={busy}
-                        onChange={event => setAssetVoidReason(event.target.value)} /></label>
-                      <button disabled={busy || !assetVoidReason.trim()}>Confirm void</button>
+                  <td>{asset.voided ? `Voided: ${asset.void_reason ?? ''}` : asset.disposal_date ? `Disposed ${asset.disposal_date}: ${asset.disposal_reason ?? ''}` : 'Active'}</td>
+                  <td>{canReportsManage && !asset.voided && !asset.disposal_date && (disposingAssetId === asset.id
+                    ? <form onSubmit={event => void disposeFixedAsset(event, asset)} aria-label={`Dispose fixed asset ${asset.name}`} className="row-actions">
+                      <label className="field">Disposal date<input type="date" required value={disposeDraft.disposal_date} disabled={busy}
+                        onChange={event => setDisposeDraft({ ...disposeDraft, disposal_date: event.target.value })} /></label>
+                      <label className="field">Proceeds (optional)<input inputMode="decimal" value={disposeDraft.proceeds} disabled={busy}
+                        onChange={event => setDisposeDraft({ ...disposeDraft, proceeds: event.target.value })} /></label>
+                      <label className="field">Reason<input required maxLength={400} value={disposeDraft.reason} disabled={busy}
+                        onChange={event => setDisposeDraft({ ...disposeDraft, reason: event.target.value })} /></label>
+                      <button disabled={busy || !disposeDraft.reason.trim()}>Confirm disposal</button>
                       <button type="button" className="secondary" disabled={busy}
-                        onClick={() => { setVoidingAssetId(null); setAssetVoidReason(''); }}>Cancel</button>
+                        onClick={() => { setDisposingAssetId(null); setDisposeDraft({ disposal_date: today(), proceeds: '', reason: '' }); }}>Cancel</button>
                     </form>
-                    : <button type="button" className="secondary" disabled={busy}
-                      onClick={() => { setVoidingAssetId(asset.id); setAssetVoidReason(''); }}>Void</button>)}</td>
+                    : <div className="row-actions">
+                      <button type="button" className="secondary" disabled={busy}
+                        onClick={() => { setDisposingAssetId(asset.id); setDisposeDraft({ disposal_date: today(), proceeds: '', reason: '' }); }}>Dispose</button>
+                      {voidingAssetId === asset.id
+                        ? <form onSubmit={event => void voidFixedAsset(event, asset)} aria-label={`Void fixed asset ${asset.name}`} className="row-actions">
+                          <label className="field">Reason for voiding<input required maxLength={400} value={assetVoidReason} disabled={busy}
+                            onChange={event => setAssetVoidReason(event.target.value)} /></label>
+                          <button disabled={busy || !assetVoidReason.trim()}>Confirm void</button>
+                          <button type="button" className="secondary" disabled={busy}
+                            onClick={() => { setVoidingAssetId(null); setAssetVoidReason(''); }}>Cancel</button>
+                        </form>
+                        : <button type="button" className="secondary" disabled={busy}
+                          onClick={() => { setVoidingAssetId(asset.id); setAssetVoidReason(''); }}>Void</button>}
+                    </div>)}</td>
                 </tr>)}</tbody>
               </table></div>}
             <p>{fixedAssets.notes.join(' ')}</p>
+          </>}
+        </section>}
+        {(bankLinesLoading || bankLinesError || bankLines) && <section aria-label="Bank statement lines">
+          <h3>Bank statement lines</h3>
+          {bankLinesLoading && <p role="status">Loading bank statement lines…</p>}
+          {bankLinesError && <p className="alert error" role="alert">{bankLinesError}</p>}
+          {bankLineMessage && <p role="status">{bankLineMessage}</p>}
+          {canReportsManage && <form onSubmit={event => void addBankLine(event)} aria-label="Add bank statement line">
+            <label className="field">Bank account<select required value={bankLineDraft.account_id} disabled={busy}
+              onChange={event => setBankLineDraft({ ...bankLineDraft, account_id: event.target.value })}>
+              <option value="">Choose an account</option>{(bankAccounts?.accounts ?? []).filter(account => !account.voided).map(account =>
+                <option key={account.id} value={account.id}>{account.name}{account.account_reference ? ` (${account.account_reference})` : ''}</option>)}
+            </select></label>
+            <label className="field">Date<input type="date" required value={bankLineDraft.line_date} disabled={busy}
+              onChange={event => setBankLineDraft({ ...bankLineDraft, line_date: event.target.value })} /></label>
+            <label className="field">Description<input required maxLength={400} value={bankLineDraft.description} disabled={busy}
+              onChange={event => setBankLineDraft({ ...bankLineDraft, description: event.target.value })} /></label>
+            <label className="field">Amount<input required inputMode="decimal" value={bankLineDraft.amount} disabled={busy}
+              onChange={event => setBankLineDraft({ ...bankLineDraft, amount: event.target.value })} /></label>
+            <label className="field">Reference (optional)<input maxLength={100} value={bankLineDraft.reference} disabled={busy}
+              onChange={event => setBankLineDraft({ ...bankLineDraft, reference: event.target.value })} /></label>
+            <label className="field">Note (optional)<input maxLength={400} value={bankLineDraft.note} disabled={busy}
+              onChange={event => setBankLineDraft({ ...bankLineDraft, note: event.target.value })} /></label>
+            <button type="submit" disabled={busy || !bankLineDraft.account_id}>Add bank statement line</button>
+          </form>}
+          {bankLines && bankLines.location_id === locationId && <>
+            {bankLines.lines.length === 0 ? <p>No bank statement lines are saved for this location.</p> :
+              <div className="table-wrap" role="region" aria-label="Bank statement lines table" tabIndex={0}><table>
+                <thead><tr><th>Date</th><th>Account</th><th>Description</th><th>Amount</th><th>Reference</th><th>Status</th><th>Match</th><th></th></tr></thead>
+                <tbody>{bankLines.lines.map(line => <tr key={line.id}>
+                  <td>{line.line_date}</td><td>{line.account_name}</td><td>{line.description}</td><td>{line.amount}</td><td>{line.reference ?? '-'}</td>
+                  <td>{line.voided ? `Voided: ${line.void_reason ?? ''}` : line.matched ? `Matched to entry on ${line.entry_date ?? ''}` : 'Unmatched'}</td>
+                  <td>{line.matched && line.match_id && canReportsManage && !line.voided && (voidingMatchLineId === line.id
+                    ? <form onSubmit={event => void unmatchBankLine(event, line)} aria-label={`Unmatch statement line ${line.description}`} className="row-actions">
+                      <label className="field">Reason<input required maxLength={400} value={unmatchReason} disabled={busy}
+                        onChange={event => setUnmatchReason(event.target.value)} /></label>
+                      <button disabled={busy || !unmatchReason.trim()}>Confirm unmatch</button>
+                      <button type="button" className="secondary" disabled={busy}
+                        onClick={() => { setVoidingMatchLineId(null); setUnmatchReason(''); }}>Cancel</button>
+                    </form>
+                    : <button type="button" className="secondary" disabled={busy}
+                      onClick={() => { setVoidingMatchLineId(line.id); setUnmatchReason(''); }}>Unmatch</button>)}
+                    {!line.matched && !line.voided && canReportsManage && (matchingLineId === line.id
+                      ? <form onSubmit={event => void matchBankLine(event, line)} aria-label={`Match statement line ${line.description}`} className="row-actions">
+                        <label className="field">Journal entry<select required value={matchEntryId} disabled={busy}
+                          onChange={event => setMatchEntryId(event.target.value)}>
+                          <option value="">Choose an entry</option>{bankLines.open_entries.map(entry =>
+                            <option key={entry.journal_entry_id} value={entry.journal_entry_id}>{entry.entry_date} · {entry.bank_amount}{entry.note ? ` · ${entry.note}` : ''}</option>)}
+                        </select></label>
+                        <button disabled={busy || !matchEntryId}>Confirm match</button>
+                        <button type="button" className="secondary" disabled={busy}
+                          onClick={() => { setMatchingLineId(null); setMatchEntryId(''); }}>Cancel</button>
+                      </form>
+                      : <button type="button" className="secondary" disabled={busy}
+                        onClick={() => { setMatchingLineId(line.id); setMatchEntryId(''); }}>Match</button>)}</td>
+                  <td>{canReportsManage && !line.voided && !line.matched && (voidingBankLineId === line.id
+                    ? <form onSubmit={event => void voidBankLine(event, line)} aria-label={`Void bank statement line ${line.description}`} className="row-actions">
+                      <label className="field">Reason for voiding<input required maxLength={400} value={bankLineVoidReason} disabled={busy}
+                        onChange={event => setBankLineVoidReason(event.target.value)} /></label>
+                      <button disabled={busy || !bankLineVoidReason.trim()}>Confirm void</button>
+                      <button type="button" className="secondary" disabled={busy}
+                        onClick={() => { setVoidingBankLineId(null); setBankLineVoidReason(''); }}>Cancel</button>
+                    </form>
+                    : <button type="button" className="secondary" disabled={busy}
+                      onClick={() => { setVoidingBankLineId(line.id); setBankLineVoidReason(''); }}>Void</button>)}</td>
+                </tr>)}</tbody>
+              </table></div>}
+            <p>{bankLines.notes.join(' ')}</p>
+          </>}
+        </section>}
+        {(currencyLoading || currencyError || currencySettings || ratesLoading || ratesError || exchangeRates) && <section aria-label="Currency settings and exchange rates">
+          <h3>Currency settings and exchange rates</h3>
+          {currencyLoading && <p role="status">Loading currency settings…</p>}
+          {currencyError && <p className="alert error" role="alert">{currencyError}</p>}
+          {currencyMessage && <p role="status">{currencyMessage}</p>}
+          {currencySettings && currencySettings.location_id === locationId && <>
+            <p>Base currency: {currencySettings.base_currency}</p>
+            {canReportsManage && <form onSubmit={event => void saveCurrency(event)} aria-label="Save base currency">
+              <label className="field">Base currency<input required maxLength={3} value={currencyDraft} disabled={busy}
+                onChange={event => setCurrencyDraft(event.target.value.toUpperCase())} /></label>
+              <button type="submit" disabled={busy || !currencyDraft.trim()}>Save base currency</button>
+            </form>}
+            <p>{currencySettings.notes.join(' ')}</p>
+          </>}
+          {ratesLoading && <p role="status">Loading exchange rates…</p>}
+          {ratesError && <p className="alert error" role="alert">{ratesError}</p>}
+          {rateMessage && <p role="status">{rateMessage}</p>}
+          {canReportsManage && <form onSubmit={event => void addRate(event)} aria-label="Add exchange rate">
+            <label className="field">Currency<input required maxLength={3} value={rateDraft.currency_code} disabled={busy}
+              onChange={event => setRateDraft({ ...rateDraft, currency_code: event.target.value.toUpperCase() })} /></label>
+            <label className="field">Rate to base<input required inputMode="decimal" value={rateDraft.rate_to_base} disabled={busy}
+              onChange={event => setRateDraft({ ...rateDraft, rate_to_base: event.target.value })} /></label>
+            <label className="field">Effective date<input type="date" required value={rateDraft.effective_date} disabled={busy}
+              onChange={event => setRateDraft({ ...rateDraft, effective_date: event.target.value })} /></label>
+            <button type="submit" disabled={busy}>Add exchange rate</button>
+          </form>}
+          {exchangeRates && exchangeRates.location_id === locationId && <>
+            {exchangeRates.rates.length === 0 ? <p>No exchange rates are saved for this location.</p> :
+              <div className="table-wrap" role="region" aria-label="Exchange rates table" tabIndex={0}><table>
+                <thead><tr><th>Currency</th><th>Rate to {exchangeRates.base_currency}</th><th>Effective date</th><th>Entered at</th></tr></thead>
+                <tbody>{exchangeRates.rates.map(rate => <tr key={rate.id}>
+                  <td>{rate.currency_code}</td><td>{rate.rate_to_base}</td><td>{rate.effective_date}</td><td>{rate.entered_at}</td>
+                </tr>)}</tbody>
+              </table></div>}
+            <p>{exchangeRates.notes.join(' ')}</p>
           </>}
         </section>}
         {(bankAccountsLoading || bankAccountsError || bankAccounts) && <section aria-label="Bank accounts">
@@ -1471,6 +1973,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           </>}
         </section>}
         {locationId && <ManualAccounting key={locationId} locationId={locationId} asOf={asOf} canManage={canReportsManage} busy={busy} request={request} onBusyChange={onBusyChange} />}
+        {locationId && <LedgerAccounting key={`ledger-${locationId}`} locationId={locationId} asOf={asOf} canManage={canReportsManage} busy={busy} request={request} onBusyChange={onBusyChange} />}
         {pnl && <section aria-label="Payment-based invoice P and L summary">
           <h3>P&amp;L summary: invoice payments</h3>
           <dl>
@@ -1556,6 +2059,17 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {ecommerce.by_currency.map(row => <p key={row.currency_code}>
             {row.currency_code} total: gross {row.gross_revenue}, returned {row.returned_revenue}, net {row.net_revenue}.
           </p>)}
+          <h4>Converted totals ({ecommerce.base_currency})</h4>
+          {ecommerce.converted_by_currency.length === 0 ? <p>No orders converted to {ecommerce.base_currency}.</p> :
+            <div className="table-wrap" role="region" aria-label="Converted e-commerce revenue table" tabIndex={0}><table>
+              <thead><tr><th>Currency</th><th>Converted orders</th><th>Gross ({ecommerce.base_currency})</th><th>Returned orders</th><th>Returned ({ecommerce.base_currency})</th><th>Net ({ecommerce.base_currency})</th><th>No rate</th></tr></thead>
+              <tbody>{ecommerce.converted_by_currency.map(row => <tr key={row.currency_code}>
+                <td>{row.currency_code}</td><td>{row.converted_order_count}</td><td>{row.gross_revenue_base}</td>
+                <td>{row.converted_returned_count}</td><td>{row.returned_revenue_base}</td><td>{row.net_revenue_base}</td><td>{row.missing_rate_count}</td>
+              </tr>)}</tbody>
+            </table></div>}
+          <p>Net converted revenue ({ecommerce.base_currency}): {ecommerce.converted_net_revenue_base}. Orders with no exchange rate: {ecommerce.missing_rate_count}.</p>
+          {ecommerce.warnings.map(warning => <p key={warning} className="alert error" role="status">{warning}</p>)}
           <p>{ecommerce.notes.join(' ')}</p>
         </section>}
         {taxActivity && taxActivity.location_id === locationId && <section aria-label="Tax activity">
@@ -1584,15 +2098,105 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           <h3>Sales tax filing forms</h3>
           {filings.forms.length === 0 ? <p>No tax collected in this period.</p> :
             <div className="table-wrap" role="region" aria-label="Sales tax filing forms table" tabIndex={0}><table>
-              <thead><tr><th>Level</th><th>Jurisdiction</th><th>Rate</th><th>Invoice taxable sales</th><th>Invoice tax</th><th>POS taxable sales (net)</th><th>POS tax (net)</th><th>Total taxable sales</th><th>Total tax due</th></tr></thead>
+              <thead><tr><th>Level</th><th>Jurisdiction</th><th>Rate</th><th>Invoice taxable sales</th><th>Invoice tax</th><th>POS taxable sales (net)</th><th>POS tax (net)</th><th>Total taxable sales</th><th>Total tax due</th><th></th></tr></thead>
               <tbody>{filings.forms.map(form => <tr key={`${form.jurisdiction_level}-${form.jurisdiction_name}-${form.rate}`}>
                 <td>{form.jurisdiction_level}</td><td>{form.jurisdiction_name}</td><td>{form.rate}</td>
                 <td>{form.invoice_taxable_base}</td><td>{form.invoice_tax_collected}</td>
                 <td>{form.pos_taxable_base}</td><td>{form.pos_tax_collected}</td>
                 <td>{form.taxable_base}</td><td>{form.tax_collected}</td>
+                <td>{canReportsManage && <button type="button" className="secondary" disabled={busy}
+                  onClick={() => void createSubmission(form)}>Create submission record</button>}</td>
               </tr>)}</tbody>
             </table></div>}
           <p>{filings.form_count} filing form(s). Total tax due: {filings.total_tax_collected}. {filings.note}</p>
+        </section>}
+        {(layoutsLoading || layoutsError || taxLayouts) && <section aria-label="Tax form layouts">
+          <h3>Tax form layouts</h3>
+          {layoutsLoading && <p role="status">Loading tax form layouts…</p>}
+          {layoutsError && <p className="alert error" role="alert">{layoutsError}</p>}
+          {layoutMessage && <p role="status">{layoutMessage}</p>}
+          {canReportsManage && <form onSubmit={event => void saveLayout(event)} aria-label="Save tax form layout">
+            <label className="field">Level<select value={layoutDraft.jurisdiction_level} disabled={busy}
+              onChange={event => setLayoutDraft({ ...layoutDraft, jurisdiction_level: event.target.value })}>
+              {(['state', 'county', 'city'] as const).map(level => <option key={level} value={level}>{level}</option>)}
+            </select></label>
+            <label className="field">Jurisdiction<input required maxLength={200} value={layoutDraft.jurisdiction_name} disabled={busy}
+              onChange={event => setLayoutDraft({ ...layoutDraft, jurisdiction_name: event.target.value })} /></label>
+            <label className="field">Form title<input required maxLength={200} value={layoutDraft.form_title} disabled={busy}
+              onChange={event => setLayoutDraft({ ...layoutDraft, form_title: event.target.value })} /></label>
+            <label className="field">Form number (optional)<input maxLength={100} value={layoutDraft.form_number} disabled={busy}
+              onChange={event => setLayoutDraft({ ...layoutDraft, form_number: event.target.value })} /></label>
+            <label className="field">Account reference (optional)<input maxLength={100} value={layoutDraft.account_reference} disabled={busy}
+              onChange={event => setLayoutDraft({ ...layoutDraft, account_reference: event.target.value })} /></label>
+            <label className="field">Footer (optional)<input maxLength={400} value={layoutDraft.footer_text} disabled={busy}
+              onChange={event => setLayoutDraft({ ...layoutDraft, footer_text: event.target.value })} /></label>
+            <fieldset><legend>Rows in form</legend>
+              {Object.entries(fieldSourceLabels).map(([source, label]) => <label key={source} className="field">
+                <input type="checkbox" checked={layoutSources.includes(source)} disabled={busy}
+                  onChange={event => setLayoutSources(event.target.checked ? [...layoutSources, source] : layoutSources.filter(item => item !== source))} /> {label}
+              </label>)}
+            </fieldset>
+            <button type="submit" disabled={busy || layoutSources.length === 0}>Save layout</button>
+          </form>}
+          {taxLayouts && taxLayouts.location_id === locationId && <>
+            {taxLayouts.layouts.length === 0 ? <p>No tax form layouts are saved for this location.</p> :
+              <div className="table-wrap" role="region" aria-label="Tax form layouts table" tabIndex={0}><table>
+                <thead><tr><th>Level</th><th>Jurisdiction</th><th>Title</th><th>Form number</th><th>Account reference</th><th>Rows</th><th>Footer</th></tr></thead>
+                <tbody>{taxLayouts.layouts.map(layout => <tr key={layout.id}>
+                  <td>{layout.jurisdiction_level}</td><td>{layout.jurisdiction_name}</td><td>{layout.form_title}</td>
+                  <td>{layout.form_number ?? '-'}</td><td>{layout.account_reference ?? '-'}</td>
+                  <td>{layout.fields.map(field => field.label).join(', ')}</td><td>{layout.footer_text ?? '-'}</td>
+                </tr>)}</tbody>
+              </table></div>}
+            <p>{taxLayouts.notes.join(' ')}</p>
+          </>}
+        </section>}
+        {(submissionsLoading || submissionsError || submissions) && <section aria-label="E-filing submissions">
+          <h3>E-filing submissions</h3>
+          {submissionsLoading && <p role="status">Loading e-filing submissions…</p>}
+          {submissionsError && <p className="alert error" role="alert">{submissionsError}</p>}
+          {submissionMessage && <p role="status">{submissionMessage}</p>}
+          {submissions && submissions.location_id === locationId && <>
+            {submissions.submissions.length === 0 ? <p>No e-filing submissions are recorded for this location.</p> :
+              <div className="table-wrap" role="region" aria-label="E-filing submissions table" tabIndex={0}><table>
+                <thead><tr><th>Period</th><th>Level</th><th>Jurisdiction</th><th>Rate</th><th>Status</th><th>Reference</th><th>Events</th><th></th></tr></thead>
+                <tbody>{submissions.submissions.map(submission => <tr key={submission.id}>
+                  <td>{submission.filing_from} to {submission.filing_to}</td><td>{submission.jurisdiction_level}</td>
+                  <td>{submission.jurisdiction_name}</td><td>{submission.rate}</td><td>{submission.status}</td>
+                  <td>{submission.reference ?? '-'}</td><td>{submission.events.length}</td>
+                  <td><div className="row-actions">
+                    <a href={`/api/v1/reports/tax-filings/submissions/${encodeURIComponent(submission.id)}/export`}>Download JSON export</a>
+                    {canReportsManage && submission.status === 'draft' && (eventSubmissionId === submission.id
+                      ? <form onSubmit={event => void addSubmissionEvent(event, submission)} aria-label="Mark submission submitted" className="row-actions">
+                        <label className="field">Reference (optional)<input maxLength={200} value={eventDraft.reference} disabled={busy}
+                          onChange={event => setEventDraft({ ...eventDraft, reference: event.target.value })} /></label>
+                        <button disabled={busy}>Confirm submitted</button>
+                        <button type="button" className="secondary" disabled={busy}
+                          onClick={() => { setEventSubmissionId(null); setEventDraft({ status: 'submitted', reference: '', note: '' }); }}>Cancel</button>
+                      </form>
+                      : <button type="button" className="secondary" disabled={busy}
+                        onClick={() => { setEventSubmissionId(submission.id); setEventDraft({ status: 'submitted', reference: '', note: '' }); }}>Mark submitted</button>)}
+                    {canReportsManage && submission.status === 'submitted' && (eventSubmissionId === submission.id
+                      ? <form onSubmit={event => void addSubmissionEvent(event, submission)} aria-label="Set submission outcome" className="row-actions">
+                        <label className="field">Outcome<select value={eventDraft.status} disabled={busy}
+                          onChange={event => setEventDraft({ ...eventDraft, status: event.target.value === 'rejected' ? 'rejected' : 'accepted' })}>
+                          <option value="accepted">Accepted</option><option value="rejected">Rejected</option>
+                        </select></label>
+                        <label className="field">Reference (optional)<input maxLength={200} value={eventDraft.reference} disabled={busy}
+                          onChange={event => setEventDraft({ ...eventDraft, reference: event.target.value })} /></label>
+                        <label className="field">Note (optional)<input maxLength={400} value={eventDraft.note} disabled={busy}
+                          onChange={event => setEventDraft({ ...eventDraft, note: event.target.value })} /></label>
+                        <button disabled={busy}>Confirm outcome</button>
+                        <button type="button" className="secondary" disabled={busy}
+                          onClick={() => { setEventSubmissionId(null); setEventDraft({ status: 'submitted', reference: '', note: '' }); }}>Cancel</button>
+                      </form>
+                      : <button type="button" className="secondary" disabled={busy}
+                        onClick={() => { setEventSubmissionId(submission.id); setEventDraft({ status: 'accepted', reference: '', note: '' }); }}>Record outcome</button>)}
+                  </div></td>
+                </tr>)}</tbody>
+              </table></div>}
+            <p>{submissions.notes.join(' ')}</p>
+          </>}
         </section>}
         <h3>Reports as of a date</h3>
         <label className="field">As of<input type="date" required value={asOf} aria-invalid={!!asOfError} aria-describedby={asOfError ? 'reports-as-of-error' : undefined} onChange={event => { setAsOf(event.target.value); setAsOfError(null); }} /></label>
@@ -1612,6 +2216,8 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <dt>Invoice receivables</dt><dd>{balanceSheet.invoice_receivables}</dd>
             <dt>Inventory at cost</dt><dd>{balanceSheet.inventory}</dd>
             <dt>Fixed assets at cost</dt><dd>{balanceSheet.fixed_assets}</dd>
+            <dt>Accumulated depreciation</dt><dd>{balanceSheet.accumulated_depreciation}</dd>
+            <dt>Fixed assets, net</dt><dd>{balanceSheet.fixed_assets_net}</dd>
             <dt>Bank balances</dt><dd>{balanceSheet.bank_balances}</dd>
             <dt>Total assets</dt><dd>{balanceSheet.total_assets}</dd>
             <dt>Store credit</dt><dd>{balanceSheet.store_credit}</dd>

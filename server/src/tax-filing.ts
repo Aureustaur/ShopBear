@@ -68,6 +68,61 @@ export function taxFilingHtml(packet: Row, branding: Row, location: Row): string
   const formHtml = forms.map(form => {
     const jurisdictionName = oneLine(form.jurisdiction_name);
     const level = levelLabel(form.jurisdiction_level);
+    const layout = form.layout && typeof form.layout === 'object' ? form.layout as Row : null;
+    if (layout) {
+      const fieldValue = (source: unknown): string => {
+        switch (oneLine(source)) {
+          case 'jurisdiction_name': return jurisdictionName;
+          case 'jurisdiction_level': return level;
+          case 'rate': return percent(form.rate);
+          case 'filing_period': return `${from} to ${to}`;
+          case 'invoice_taxable_base': return oneLine(form.invoice_taxable_base);
+          case 'invoice_tax_collected': return oneLine(form.invoice_tax_collected);
+          case 'invoice_count': return oneLine(form.invoice_count ?? 0);
+          case 'pos_taxable_base': return oneLine(form.pos_taxable_base);
+          case 'pos_tax_collected': return oneLine(form.pos_tax_collected);
+          case 'pos_sale_count': return oneLine(form.pos_sale_count ?? 0);
+          case 'taxable_base': return oneLine(form.taxable_base);
+          case 'tax_collected': return oneLine(form.tax_collected);
+          default: return '';
+        }
+      };
+      const fields = Array.isArray(layout.fields) ? layout.fields as Row[] : [];
+      const rows = fields.map(field => {
+        const label = oneLine(field.label) || oneLine(field.source);
+        const value = fieldValue(field.source);
+        const total = oneLine(field.source) === 'tax_collected';
+        return `<tr${total ? ' class="strong total"' : ''}><th>${esc(label)}</th><td class="num">${esc(value)}</td></tr>`;
+      }).join('\n      ');
+      const formNumber = oneLine(layout.form_number);
+      const accountReference = oneLine(layout.account_reference);
+      const footerText = oneLine(layout.footer_text);
+      return `<article class="filing">
+  <header class="filing-head">
+    <div>
+      <div class="eyebrow">${esc(oneLine(layout.form_title))}</div>
+      <h2>${esc(jurisdictionName)}</h2>
+      <div class="muted">${esc(level)} jurisdiction${formNumber ? ` &middot; Form ${esc(formNumber)}` : ''}${accountReference ? ` &middot; Account ${esc(accountReference)}` : ''}</div>
+    </div>
+    <div class="right">
+      <div><span class="muted">Rate</span> <strong>${esc(percent(form.rate))}</strong></div>
+      <div><span class="muted">Period</span> ${esc(from)} to ${esc(to)}</div>
+    </div>
+  </header>
+  <table class="filing-table">
+    <tbody>
+      ${rows}
+    </tbody>
+  </table>
+  ${footerText ? `<p class="muted small">${esc(footerText)}</p>` : ''}
+  <p class="muted small">POS amounts are net of refunds. Voided invoices are excluded. Confirm amounts and format with the tax authority before filing.</p>
+  <div class="signoff">
+    <div>Prepared by: ______________________________</div>
+    <div>Date filed: ______________________________</div>
+    <div>Filing reference: ______________________________</div>
+  </div>
+</article>`;
+    }
     return `<article class="filing">
   <header class="filing-head">
     <div>

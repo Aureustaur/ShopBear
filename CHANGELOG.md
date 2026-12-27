@@ -4,6 +4,8 @@ All notable changes to ShopBear are documented in this file.
 
 ## Unreleased
 
+* **Historical report date selection:** Refreshing reports with a blank or year-zero as-of date now shows a message beside the date field instead of a technical error. Select a date and refresh to update the displayed results.
+
 * **Historical vendor bill balances:** A separate, read-only `GET /api/v1/reports/historical-vendor-bills` report requires `reports.read` and shows bill details, included payments, remaining balances, and the total owed for a location as of a selected date. The Reports page shows the results. A bill or payment is included only if both its bill or payment date and its `entered_at` date are on or before that date. A bill or payment is excluded if its void's `created_at` date is on or before that date. Dates use the database session time zone; timestamps use transaction-start time, not commit time, so late commits can change historical results. A bill entered late does not appear for earlier dates even when its bill date is earlier. Vendor names are current, not historical. The unchanged balance sheet uses currently non-voided records, so its accounts payable can differ. Manual accounting entries stay unchanged. This is not a complete balance sheet or full accrual accounting.
 
 * **Manual accounting review:** Migration `0041_journal_transaction_guard.ts` replaces the transaction ID check with a saved-entry guard. It accepts entries inside nested database operations, keeps saved lines unchanged, and checks each entry once. The database also rejects reversing a reversal. Manual entry dates reject year zero. The Reports form shows its notes once and uses the server's amount limit.

@@ -459,6 +459,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [voidingReconciliationId, setVoidingReconciliationId] = useState<string | null>(null);
   const [reconciliationVoidReason, setReconciliationVoidReason] = useState('');
   const [asOf, setAsOf] = useState(today());
+  const [asOfError, setAsOfError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [voidingId, setVoidingId] = useState<string | null>(null);
@@ -894,6 +895,11 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
 
   async function loadReports() {
     if (!locationId) return;
+    if (!/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(asOf)) {
+      setAsOfError('Enter a valid as-of date before refreshing reports.');
+      return;
+    }
+    setAsOfError(null);
     await run(async () => {
       const [p, a, t, f, c, e, s, d, r, activity, age, liability, balance, history, historicalBills] = await Promise.all([
         request<Pnl>(`/api/v1/reports/pnl?location_id=${locationId}&from=${from}&to=${to}`),
@@ -1495,7 +1501,8 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           <p>{filings.form_count} filing form(s). Total tax due: {filings.total_tax_collected}. {filings.note}</p>
         </section>}
         <h3>Reports as of a date</h3>
-        <label className="field">As of<input type="date" value={asOf} onChange={event => setAsOf(event.target.value)} /></label>
+        <label className="field">As of<input type="date" required value={asOf} aria-invalid={!!asOfError} aria-describedby={asOfError ? 'reports-as-of-error' : undefined} onChange={event => { setAsOf(event.target.value); setAsOfError(null); }} /></label>
+        {asOfError && <p id="reports-as-of-error" role="alert">{asOfError}</p>}
         <button type="button" onClick={() => void loadReports()} disabled={busy}>Refresh reports</button>
         {balanceSheet && balanceSheet.location_id === locationId && <section aria-label="Balance sheet">
           <h3>Balance sheet</h3>

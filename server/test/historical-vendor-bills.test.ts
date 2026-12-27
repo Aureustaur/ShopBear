@@ -83,6 +83,7 @@ describe('historical vendor bill balances', () => {
     expect((await server.inject({ method: 'GET', url: url('2026-01-10') })).statusCode).toBe(401);
     expect((await counter.inject({ method: 'GET', url: url('2026-01-10') })).statusCode).toBe(403);
     expect((await branchManager.inject({ method: 'GET', url: url('2026-01-10') })).statusCode).toBe(403);
+    expect((await manager.inject({ method: 'GET', url: url('') })).statusCode).toBe(400);
     expect((await manager.inject({ method: 'GET', url: url('2026-02-30') })).statusCode).toBe(400);
     expect((await manager.inject({ method: 'GET', url: url('0000-01-01') })).statusCode).toBe(400);
 

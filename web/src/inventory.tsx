@@ -8,6 +8,15 @@ type Bin = { id: string; code: string; name: string | null; is_active?: boolean 
 type Stock = { product_id: string; bin_id: string | null; quantity_on_hand: string | number; reserved: string | number; available: string | number };
 type Movement = { id: string; movement_type: string; quantity_delta: string | number; unit_cost: string | number | null; reason: string | null; bin_id: string | null; created_at: string };
 type Unit = { id: string; serial_number: string; status: string; bin_id: string | null };
+type LocationOption = { id: string; name: string; code: string; is_active: boolean };
+type TransferLine = { id: string; product_id: string; product_sku: string; product_name: string; quantity: string; dispatched_unit_cost: string | null };
+type TransferEvent = { id: string; event_type: string; note: string | null; actor_name: string | null; created_at: string };
+type Transfer = {
+  id: string; from_location_id: string; to_location_id: string; from_location_name: string; to_location_name: string;
+  status: string; note: string | null; requested_at: string; sent_at: string | null; received_at: string | null; cancelled_at: string | null;
+  line_count: number; lines?: TransferLine[]; events?: TransferEvent[];
+};
+type TransferDraft = { to_location_id: string; note: string; lines: { product_id: string; quantity: string }[] };
 type Draft = { sku: string; name: string; product_type: ProductType; default_sale_price: string; default_cost: string };
 const emptyProduct: Draft = { sku: '', name: '', product_type: 'part_bulk', default_sale_price: '0', default_cost: '0' };
 const json = (method: string, body?: unknown): RequestInit => ({ method, ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
@@ -43,6 +52,13 @@ export function Inventory({ locationId, canWrite, canCatalogWrite, canAdjust, re
   const [reason, setReason] = useState('');
   const [binId, setBinId] = useState('');
   const [serial, setSerial] = useState('');
+  const [locations, setLocations] = useState<LocationOption[]>([]);
+  const [transfers, setTransfers] = useState<Transfer[]>([]);
+  const [transferDraft, setTransferDraft] = useState<TransferDraft | null>(null);
+  const [transferProductId, setTransferProductId] = useState('');
+  const [transferQuantity, setTransferQuantity] = useState('1');
+  const [openTransferId, setOpenTransferId] = useState('');
+  const [receiveBinId, setReceiveBinId] = useState('');
   const [revision, setRevision] = useState(0);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -50,7 +66,7 @@ export function Inventory({ locationId, canWrite, canCatalogWrite, canAdjust, re
   const [loading, setLoading] = useState(false);
   const locationQuery = `location_id=${encodeURIComponent(locationId ?? '')}`;
 
-  useEffect(() => { onDraftChange(!!draft || !!binDraft || !!operation || !!barcode); }, [draft, binDraft, operation, barcode, onDraftChange]);
+  useEffect(() => { onDraftChange(!!draft || !!binDraft || !!operation || !!barcode || !!transferDraft); }, [draft, binDraft, operation, barcode, transferDraft, onDraftChange]);
   useEffect(() => { onBusyChange(busy); }, [busy, onBusyChange]);
   useEffect(() => () => { onDraftChange(false); onBusyChange(false); }, [onDraftChange, onBusyChange]);
   useEffect(() => {
@@ -68,6 +84,21 @@ export function Inventory({ locationId, canWrite, canCatalogWrite, canAdjust, re
     return () => controller.abort();
   }, [locationId, locationQuery, search, revision, request]);
   useEffect(() => {
+    const controller = new AbortController();
+    void request<LocationOption[]>('/api/v1/locations', { signal: controller.signal })
+      .then(items => { if (!controller.signal.aborted) setLocations(items); })
+      .catch(() => { /* Location choices load with the page. */ });
+    return () => controller.abort();
+  }, [request]);
+  useEffect(() => {
+    if (!locationId) { setTransfers([]); return; }
+    const controller = new AbortController();
+    void request<Transfer[]>(`/api/v1/transfers?location_id=${encodeURIComponent(locationId)}`, { signal: controller.signal })
+      .then(items => { if (!controller.signal.aborted) setTransfers(items); })
+      .catch((e: unknown) => { if (!controller.signal.aborted) setError(msg(e)); });
+    return () => controller.abort();
+  }, [locationId, revision, request]);
+  useEffect(() => {
     if (!selectedId || !locationId) { setSelected(null); setMovements([]); setUnits([]); return; }
     const controller = new AbortController();
     void Promise.all([
@@ -78,7 +109,7 @@ export function Inventory({ locationId, canWrite, canCatalogWrite, canAdjust, re
       .catch((e: unknown) => { if (!controller.signal.aborted) { setSelected(null); setMovements([]); setUnits([]); setError(msg(e)); } });
     return () => controller.abort();
   }, [selectedId, locationId, locationQuery, revision, request]);
-  const discard = () => !(draft || binDraft || operation || barcode) || window.confirm('Discard unsaved changes?');
+  const discard = () => !(draft || binDraft || operation || barcode || transferDraft) || window.confirm('Discard unsaved changes?');
   function clearStockForm() {
     setOperation(null); setQuantity(''); setCost(''); setReason(''); setBinId(''); setSerial('');
   }
@@ -120,6 +151,45 @@ export function Inventory({ locationId, canWrite, canCatalogWrite, canAdjust, re
       setSelectedId(result.id); setSelected(result); setDraft(null); setBinDraft(null); clearStockForm(); clearBarcode(); setScan('');
     }, 'Barcode found.');
   }
+  function openTransfer() {
+    if (busy || !discard()) return;
+    setTransferDraft({ to_location_id: '', note: '', lines: [] }); setTransferProductId(''); setTransferQuantity('1'); setError(''); setNotice('');
+  }
+  function addTransferLine() {
+    if (!transferDraft || !transferProductId || !transferQuantity.trim()) return;
+    if (transferDraft.lines.some(line => line.product_id === transferProductId)) { setError('Each product can appear only once on a transfer.'); return; }
+    setTransferDraft({ ...transferDraft, lines: [...transferDraft.lines, { product_id: transferProductId, quantity: transferQuantity.trim() }] });
+    setTransferProductId(''); setTransferQuantity('1'); setError('');
+  }
+  async function saveTransfer(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); if (!locationId || !transferDraft || !transferDraft.to_location_id || !transferDraft.lines.length) return;
+    await act(async () => {
+      await request('/api/v1/transfers', json('POST', {
+        from_location_id: locationId, to_location_id: transferDraft.to_location_id,
+        ...(transferDraft.note.trim() ? { note: transferDraft.note.trim() } : {}), lines: transferDraft.lines,
+      }));
+      setTransferDraft(null);
+    }, 'Transfer requested.');
+  }
+  async function transferAction(id: string, action: 'send' | 'cancel') {
+    if (action === 'cancel' && !window.confirm('Cancel this transfer request?')) return;
+    await act(async () => { await request(`/api/v1/transfers/${encodeURIComponent(id)}/${action}`, json('POST')); }, action === 'send' ? 'Transfer sent.' : 'Transfer cancelled.');
+  }
+  async function receiveTransfer(id: string) {
+    await act(async () => {
+      await request(`/api/v1/transfers/${encodeURIComponent(id)}/receive`, json('POST', receiveBinId ? { bin_id: receiveBinId } : {}));
+      setReceiveBinId('');
+    }, 'Transfer received.');
+  }
+  async function toggleTransfer(id: string) {
+    if (busy) return;
+    if (openTransferId === id) { setOpenTransferId(''); return; }
+    try {
+      const detail = await request<Transfer>(`/api/v1/transfers/${encodeURIComponent(id)}`);
+      setOpenTransferId(id); setTransfers(current => current.map(item => item.id === id ? { ...item, ...detail } : item));
+    } catch (e) { setError(msg(e)); }
+  }
+  const productName = (productId: string) => { const item = products.find(product => product.id === productId); return item ? `${item.name} (${item.sku})` : productId; };
   function totals(id: string) {
     const sums = stock.filter(item => item.product_id === id).reduce((sum, item) => ({ onHand: sum.onHand + thousandths(item.quantity_on_hand), reserved: sum.reserved + thousandths(item.reserved), available: sum.available + thousandths(item.available) }), { onHand: 0n, reserved: 0n, available: 0n });
     return { onHand: formatQuantity(sums.onHand), reserved: formatQuantity(sums.reserved), available: formatQuantity(sums.available) };
@@ -149,5 +219,29 @@ export function Inventory({ locationId, canWrite, canCatalogWrite, canAdjust, re
         {selected.product_type === 'part_serialized' && <><h3>Serialized units</h3>{units.length ? <ul className="location-list">{units.map(unit => <li key={unit.id}><span>{unit.serial_number} · {unit.status} · {binName(unit.bin_id)}</span>{canAdjust && unit.status !== 'reserved' && <label className="compact-field">Change status<select disabled={busy} value={unit.status} onChange={event => { const status = event.target.value; void act(async () => { await request(`/api/v1/inventory/units/${encodeURIComponent(unit.id)}/status`, json('PUT', { status })); }, 'Unit status saved.'); }}>{['in_stock', 'sold', 'defective', 'quarantine', 'in_transit', 'returned'].map(value => <option key={value} value={value}>{value.replaceAll('_', ' ')}</option>)}</select></label>}</li>)}</ul> : <p>No serialized units.</p>}</>}
         <h3>Stock movements</h3>{movements.length ? <div className="table-wrap"><table><thead><tr><th>Date</th><th>Type</th><th>Bin</th><th>Change</th><th>Reason</th></tr></thead><tbody>{movements.map(item => <tr key={item.id}><td>{new Date(item.created_at).toLocaleString()}</td><td>{item.movement_type}</td><td>{binName(item.bin_id)}</td><td>{item.quantity_delta}</td><td>{item.reason || '—'}</td></tr>)}</tbody></table></div> : <p>No stock movements.</p>}
       </>}
-    </section></div></main>;
+    </section></div>
+    <section className="panel" aria-label="Location transfers">
+      <div className="section-heading"><div><h2>Location transfers</h2><p>Move bulk stock between locations. Requested transfers do not change stock until sent.</p></div>{canWrite && <button type="button" disabled={busy} onClick={openTransfer}>New transfer</button>}</div>
+      {transferDraft && <form className="location-form" onSubmit={event => void saveTransfer(event)}><h3>New transfer</h3>
+        <fieldset disabled={busy} style={{ display: 'contents' }}>
+          <label className="field">Destination location<select required value={transferDraft.to_location_id} onChange={event => setTransferDraft({ ...transferDraft, to_location_id: event.target.value })}><option value="">Choose a location</option>{locations.filter(item => item.is_active && item.id !== locationId).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+          <label className="field">Note<input maxLength={2000} value={transferDraft.note} onChange={event => setTransferDraft({ ...transferDraft, note: event.target.value })} /></label>
+          <label className="field">Product<select value={transferProductId} onChange={event => setTransferProductId(event.target.value)}><option value="">Choose a bulk product</option>{products.filter(product => product.product_type === 'part_bulk').map(product => <option key={product.id} value={product.id}>{product.name} ({product.sku})</option>)}</select></label>
+          <label className="field">Quantity<input type="number" min="0.001" step="0.001" value={transferQuantity} onChange={event => setTransferQuantity(event.target.value)} /></label>
+        </fieldset>
+        <ul className="location-list">{transferDraft.lines.map((line, index) => <li key={`${line.product_id}-${index}`}><span>{productName(line.product_id)} · {line.quantity}</span><button type="button" className="text-button" disabled={busy} onClick={() => setTransferDraft({ ...transferDraft, lines: transferDraft.lines.filter((_, position) => position !== index) })}>Remove</button></li>)}</ul>
+        <div className="row-actions"><button type="button" className="secondary" disabled={busy || !transferProductId || !transferQuantity.trim()} onClick={addTransferLine}>Add line</button><button disabled={busy || !transferDraft.to_location_id || !transferDraft.lines.length}>Request transfer</button><button type="button" className="secondary" disabled={busy} onClick={() => setTransferDraft(null)}>Cancel</button></div>
+        <p>Serialized products are not supported for transfers yet. Sending deducts source stock; receiving adds it at the dispatched average cost.</p>
+      </form>}
+      {!transfers.length ? <p>No transfers involve this location.</p> : <ul className="location-list">{transfers.map(transfer => <li key={transfer.id}><div>
+        <button type="button" className="text-button customer-name" disabled={busy} aria-pressed={openTransferId === transfer.id} onClick={() => void toggleTransfer(transfer.id)}>{transfer.from_location_name} → {transfer.to_location_name}</button>
+        <p>{transfer.status.replaceAll('_', ' ')} · {transfer.line_count} line{transfer.line_count === 1 ? '' : 's'} · requested {new Date(transfer.requested_at).toLocaleString()}</p>
+        {transfer.note && <p>{transfer.note}</p>}
+        {openTransferId === transfer.id && transfer.lines && <div className="table-wrap"><table><thead><tr><th>Product</th><th>Quantity</th><th>Dispatched unit cost</th></tr></thead><tbody>{transfer.lines.map(line => <tr key={line.id}><td>{line.product_name} ({line.product_sku})</td><td>{line.quantity}</td><td>{line.dispatched_unit_cost ?? '—'}</td></tr>)}</tbody></table></div>}
+        {openTransferId === transfer.id && transfer.events && <p>History: {transfer.events.map(event => `${event.event_type.replaceAll('_', ' ')}${event.actor_name ? ` by ${event.actor_name}` : ''}`).join(' · ')}</p>}
+      </div>{canWrite && transfer.status === 'requested' && transfer.from_location_id === locationId && <div className="row-actions"><button type="button" disabled={busy} onClick={() => void transferAction(transfer.id, 'send')}>Send</button><button type="button" className="secondary" disabled={busy} onClick={() => void transferAction(transfer.id, 'cancel')}>Cancel</button></div>}
+      {canWrite && transfer.status === 'in_transit' && transfer.to_location_id === locationId && <div className="row-actions"><label className="compact-field">Destination bin<select value={receiveBinId} onChange={event => setReceiveBinId(event.target.value)}><option value="">No bin</option>{bins.map(bin => <option key={bin.id} value={bin.id}>{bin.code} {bin.name}</option>)}</select></label><button type="button" disabled={busy} onClick={() => void receiveTransfer(transfer.id)}>Receive</button></div>}
+      </li>)}</ul>}
+      <p>Transfers move bulk stock only. Serialized products are not supported yet. Requesting a transfer does not move stock; sending deducts source stock and receiving adds it at the dispatched average cost.</p>
+    </section></main>;
 }

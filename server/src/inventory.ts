@@ -228,6 +228,52 @@ export async function receivePurchaseStock(trx:Transaction<unknown>,p:Principal,
   }
   throw new PlatformError('Product does not track stock');
 }
+export type StockTransferMoveInput = {transferId:string;locationId:string;productId:string;quantity:string};
+// Deducts bulk stock from the source location across bins with available stock, in bin code order.
+// Returns the source average cost recorded on the transfer dispatch.
+export async function sendStockTransferStock(trx:Transaction<unknown>,p:Principal,input:StockTransferMoveInput):Promise<{unitCost:string}> {
+  const prod=await product(trx,p,input.productId,true);
+  if(prod.product_type!=='part_bulk') throw new PlatformError('Only bulk products are supported for transfers',409);
+  await stockLock(trx,p,input.locationId,input.productId);
+  const levels=(await sql<{id:string;bin_id:string|null;available:string}>`SELECT s.id,s.bin_id,
+    (s.quantity_on_hand-COALESCE((SELECT sum(r.quantity) FROM stock_reservations r WHERE r.location_id=s.location_id AND r.product_id=s.product_id AND r.bin_id IS NOT DISTINCT FROM s.bin_id AND inventory_unit_id IS NULL AND status='active'),0))::text AS available
+    FROM stock_levels s LEFT JOIN bins b ON b.id=s.bin_id AND b.location_id=s.location_id
+    WHERE s.organization_id=${p.orgId} AND s.location_id=${input.locationId} AND s.product_id=${input.productId}
+    ORDER BY b.code NULLS LAST,s.bin_id NULLS LAST`.execute(trx)).rows;
+  const plan:{id:string;binId:string|null;take:string}[]=[];
+  let remaining=Number(input.quantity);
+  for(const level of levels) {
+    if(remaining<=0) break;
+    const available=Number(level.available);
+    if(available<=0) continue;
+    const take=Math.min(available,remaining);
+    plan.push({id:level.id,binId:level.bin_id,take:String(Number(take.toFixed(3)))});
+    remaining=Number((remaining-take).toFixed(3));
+  }
+  if(remaining>0) throw new PlatformError('Insufficient available stock',409);
+  const avg=await cost(trx,p,input.locationId,input.productId);
+  for(const item of plan) {
+    const updated=await sql`UPDATE stock_levels SET quantity_on_hand=quantity_on_hand-${item.take}::numeric,updated_at=now()
+      WHERE id=${item.id} AND quantity_on_hand>=${item.take}::numeric RETURNING id`.execute(trx);
+    if(!updated.rows.length) throw new PlatformError('Insufficient available stock',409);
+    await movement(trx,p,input.locationId,input.productId,item.binId,null,'transfer_out',`-${item.take}`,avg,null,'stock_transfer',input.transferId,null);
+  }
+  return {unitCost:avg};
+}
+export type StockTransferReceiveInput = {transferId:string;locationId:string;productId:string;quantity:string;unitCost:string;binId:string|null};
+// Adds received transfer stock at the destination at the dispatched cost.
+export async function receiveStockTransferStock(trx:Transaction<unknown>,p:Principal,input:StockTransferReceiveInput):Promise<Row> {
+  const prod=await product(trx,p,input.productId,true);
+  if(prod.product_type!=='part_bulk') throw new PlatformError('Only bulk products are supported for transfers',409);
+  await bin(trx,p,input.locationId,input.binId); await stockLock(trx,p,input.locationId,input.productId);
+  const average=await receiveCost(trx,p,input.locationId,input.productId,input.quantity,input.unitCost);
+  await sql`INSERT INTO stock_levels(organization_id,location_id,product_id,bin_id) VALUES (${p.orgId},${input.locationId},${input.productId},${input.binId}) ON CONFLICT(location_id,product_id,bin_id) DO NOTHING`.execute(trx);
+  const level=(await sql<Row>`UPDATE stock_levels SET quantity_on_hand=quantity_on_hand+${input.quantity}::numeric,updated_at=now()
+    WHERE location_id=${input.locationId} AND product_id=${input.productId} AND bin_id IS NOT DISTINCT FROM ${input.binId}::uuid RETURNING *`.execute(trx)).rows[0];
+  if(!level) throw new Error('Transfer stock update failed');
+  const move=await movement(trx,p,input.locationId,input.productId,input.binId,null,'transfer_in',input.quantity,average,null,'stock_transfer',input.transferId,input.unitCost);
+  return {...level,movement:move};
+}
 export async function listUnits(db:DB,p:Principal,location:string,productId:string|undefined):Promise<Row[]> {
   return (await sql<Row>`SELECT * FROM inventory_units WHERE organization_id=${p.orgId} AND location_id=${location} AND (${productId ?? null}::uuid IS NULL OR product_id=${productId ?? null}::uuid) ORDER BY received_at,id`.execute(db)).rows;
 }

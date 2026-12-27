@@ -9,6 +9,8 @@ import {
   listVendors, createVendor, updateVendor, listVendorProducts, createVendorProduct, updateVendorProduct,
   listPurchaseOrders, getPurchaseOrder, createPurchaseOrder, updatePurchaseOrder, orderPurchaseOrder, cancelPurchaseOrder,
   receivePurchaseOrder, reorderQueue, createReorderOrders, receivingLookup,
+  supplierAdapterInput, supplierQuoteRefreshInput, supplierQuotesQuery,
+  getSupplierAdapter, saveSupplierAdapter, refreshSupplierQuote, listSupplierQuotes,
 } from './procurement.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
@@ -22,7 +24,7 @@ const numericString = { type: 'string', description: 'Decimal value returned as 
 const quantitySchema = { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,3})?$' }, { type: 'number', exclusiveMinimum: 0 }], description: 'Positive decimal quantity, up to three decimal places' };
 const costSchema = { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,4})?$' }, { type: 'number', minimum: 0 }], description: 'Non-negative cost, up to four decimal places' };
 const error = obj({ error: str }, ['error']);
-const errors = { 400: error, 401: error, 403: error, 404: error, 409: error, 503: error };
+const errors = { 400: error, 401: error, 403: error, 404: error, 409: error, 502: error, 503: error };
 const result = (schema: object, status = 200): Record<number, object> => ({ ...errors, [status]: schema });
 const arrayOf = (items: object) => ({ type: 'array', items });
 const params = obj({ id }, ['id']);
@@ -106,6 +108,24 @@ const reorderBody = obj({
   items: { type: 'array', minItems: 1, maxItems: 200, items: obj({ product_id: id, vendor_id: id, quantity: quantitySchema }, ['product_id', 'vendor_id', 'quantity']) },
 }, ['location_id', 'items']);
 const lookupQuery = obj({ location_id: id, barcode: { type: 'string', minLength: 1, maxLength: 200 } }, ['location_id', 'barcode']);
+const nullableAdapterResponse = { anyOf: [obj({
+  id, organization_id: id, vendor_id: id, adapter_type: { type: 'string', enum: ['json_http'] }, endpoint_url: str,
+  is_enabled: { type: 'boolean' }, note: nullableString, updated_by: nullableId, created_at: timestamp, updated_at: timestamp,
+}, ['id', 'organization_id', 'vendor_id', 'adapter_type', 'endpoint_url', 'is_enabled', 'note', 'updated_by', 'created_at', 'updated_at'], true), { type: 'null' }] };
+const adapterResponse = nullableAdapterResponse.anyOf[0] as object;
+const adapterEnvelopeResponse = obj({ location_id: id, vendor_id: id, adapter: nullableAdapterResponse, notes: arrayOf(str) }, ['location_id', 'vendor_id', 'adapter', 'notes'], true);
+const adapterBody = obj({
+  location_id: id, adapter_type: { type: 'string', enum: ['json_http'] },
+  endpoint_url: { type: 'string', minLength: 1, maxLength: 2000, pattern: '^https?://' }, is_enabled: { type: 'boolean' }, note: nullableString,
+}, ['location_id', 'endpoint_url']);
+const quoteResponse = obj({
+  id, organization_id: id, vendor_id: id, product_id: id, adapter_id: nullableId,
+  unit_cost: numericString, available_quantity: { type: ['string', 'null'] }, currency: nullableString, source: str, fetched_at: timestamp, fetched_by: nullableId,
+  product_sku: str, product_name: str,
+}, ['id', 'organization_id', 'vendor_id', 'product_id', 'adapter_id', 'unit_cost', 'available_quantity', 'currency', 'source', 'fetched_at', 'fetched_by', 'product_sku', 'product_name'], true);
+const refreshQuoteBody = obj({ location_id: id, product_id: id }, ['location_id', 'product_id']);
+const quotesQuerySchema = obj({ location_id: id, vendor_id: id, product_id: id }, ['location_id']);
+const adapterQuery = z.object({ location_id: uuid }).strict();
 
 const parsedId = (request: FastifyRequest) => z.object({ id: uuid }).parse(request.params).id;
 const poQuery = z.object({ location_id: uuid, status: poStatus.optional() }).strict();
@@ -172,4 +192,16 @@ export async function registerProcurementRoutes(app: FastifyInstance, db: Kysely
     const q = lookupInput.parse(request.query);
     return receivingLookup(db, actorOf(request), q.location_id, q.barcode);
   });
+
+  // Supplier adapter settings and live quote snapshots.
+  app.get('/api/v1/procurement/vendors/:id/supplier-adapter', { schema: { summary: 'Get the supplier price and stock adapter for a vendor', params, querystring: locationQuery, response: result(adapterEnvelopeResponse) } }, async request => {
+    const q = adapterQuery.parse(request.query);
+    return getSupplierAdapter(db, actorOf(request), parsedId(request), q.location_id);
+  });
+  app.put('/api/v1/procurement/vendors/:id/supplier-adapter', { schema: { summary: 'Set the supplier adapter for a vendor (global session required)', params, body: adapterBody, response: result(adapterResponse) } }, async request =>
+    saveSupplierAdapter(db, actorOf(request), parsedId(request), supplierAdapterInput.parse(request.body)));
+  app.post('/api/v1/procurement/vendors/:id/supplier-quotes/refresh', { schema: { summary: 'Fetch a live supplier price and stock quote and save a snapshot', params, body: refreshQuoteBody, response: result(quoteResponse, 201) } }, async (request, reply) =>
+    reply.code(201).send(await refreshSupplierQuote(db, actorOf(request), parsedId(request), supplierQuoteRefreshInput.parse(request.body))));
+  app.get('/api/v1/procurement/supplier-quotes', { schema: { summary: 'List saved supplier quote snapshots', querystring: quotesQuerySchema, response: result(arrayOf(quoteResponse)) } }, async request =>
+    listSupplierQuotes(db, actorOf(request), supplierQuotesQuery.parse(request.query)));
 }

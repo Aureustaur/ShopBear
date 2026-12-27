@@ -433,3 +433,125 @@ export async function receivingLookup(db: DB, p: Principal, location: string, ba
       AND po.status IN ('ordered','partial') AND l.quantity_received+l.quantity_damaged+l.quantity_quarantine<l.quantity_ordered
     ORDER BY po.expected_at NULLS LAST, po.created_at, l.id`.execute(db)).rows;
 }
+
+// Supplier price and stock adapters
+export const supplierAdapterInput = z.object({
+  location_id: uuid,
+  adapter_type: z.literal('json_http').optional(),
+  endpoint_url: z.string().trim().min(1).max(2000).refine(value => {
+    try { const url = new URL(value); return url.protocol === 'http:' || url.protocol === 'https:'; }
+    catch { return false; }
+  }, 'Use an http or https URL'),
+  is_enabled: z.boolean().optional(), note: optionalText,
+}).strict();
+export const supplierQuoteRefreshInput = z.object({ location_id: uuid, product_id: uuid }).strict();
+export const supplierQuotesQuery = z.object({ location_id: uuid, vendor_id: uuid.optional(), product_id: uuid.optional() }).strict();
+
+const SUPPLIER_ADAPTER_NOTES = [
+  'The adapter calls the vendor endpoint over HTTP with a short timeout and does not block shop operations.',
+  'The JSON contract is a POST request with sku, vendor_sku, product_sku, product_id, and vendor_id. The response must be JSON with unit_cost, optional available_quantity, and optional 3-letter currency.',
+  'The generic HTTP JSON adapter is built. Supplier-specific auth for DigiKey, Mouser, or LCSC is not built unless the supplier matches this contract.',
+];
+const supplierQuoteSchema = z.object({
+  unit_cost: decimal(4),
+  available_quantity: z.union([decimal(3), z.null()]).optional(),
+  currency: z.string().regex(/^[A-Z]{3}$/).nullable().optional(),
+}).strict();
+
+function supplierTimeoutMs(): number {
+  const raw = process.env.SUPPLIER_ADAPTER_TIMEOUT_MS;
+  const value = raw ? Number(raw) : NaN;
+  return Number.isInteger(value) && value >= 100 && value <= 30000 ? value : 5000;
+}
+
+export async function getSupplierAdapter(db: DB, p: Principal, vendorId: string, location: string): Promise<Row> {
+  await access(db, p, 'procurement.read', location);
+  await validVendor(db, p, vendorId);
+  const adapter = (await sql<Row>`SELECT id, organization_id, vendor_id, adapter_type, endpoint_url, is_enabled, note,
+    updated_by, created_at, updated_at FROM supplier_adapters
+    WHERE organization_id=${p.orgId} AND vendor_id=${vendorId}`.execute(db)).rows[0] ?? null;
+  return { location_id: location, vendor_id: vendorId, adapter, notes: SUPPLIER_ADAPTER_NOTES };
+}
+
+export async function saveSupplierAdapter(db: Kysely<unknown>, p: Principal, vendorId: string, input: z.infer<typeof supplierAdapterInput>): Promise<Row> {
+  return db.transaction().execute(async trx => {
+    const location = await catalogAccess(trx, p, input.location_id);
+    const vendor = await validVendor(trx, p, vendorId, true);
+    if (vendor.archived_at) throw new PlatformError('Vendor is archived', 409);
+    const row = (await sql<Row>`INSERT INTO supplier_adapters(organization_id, vendor_id, adapter_type, endpoint_url, is_enabled, note, updated_by)
+      VALUES (${p.orgId}, ${vendorId}, ${input.adapter_type ?? 'json_http'}, ${input.endpoint_url}, ${input.is_enabled ?? true},
+        ${input.note || null}, ${userIdOf(p)})
+      ON CONFLICT(organization_id, vendor_id) DO UPDATE SET adapter_type=EXCLUDED.adapter_type, endpoint_url=EXCLUDED.endpoint_url,
+        is_enabled=EXCLUDED.is_enabled, note=EXCLUDED.note, updated_by=EXCLUDED.updated_by, updated_at=now()
+      RETURNING id, organization_id, vendor_id, adapter_type, endpoint_url, is_enabled, note, updated_by, created_at, updated_at`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Supplier adapter save failed');
+    await audit(trx, p, 'procurement.supplier_adapter.update', 'supplier_adapter', row.id, location, row);
+    return row;
+  });
+}
+
+export async function refreshSupplierQuote(db: Kysely<unknown>, p: Principal, vendorId: string, input: z.infer<typeof supplierQuoteRefreshInput>): Promise<Row> {
+  const link = await db.transaction().execute(async trx => {
+    const location = await catalogAccess(trx, p, input.location_id);
+    const vendor = await validVendor(trx, p, vendorId);
+    if (vendor.archived_at) throw new PlatformError('Vendor is archived', 409);
+    const adapter = (await sql<{ id: string; endpoint_url: string; is_enabled: boolean }>`SELECT id, endpoint_url, is_enabled
+      FROM supplier_adapters WHERE organization_id=${p.orgId} AND vendor_id=${vendorId}`.execute(trx)).rows[0];
+    if (!adapter || !adapter.is_enabled) throw new PlatformError('Supplier adapter is not configured or is disabled', 409);
+    const product = (await sql<{ sku: string; name: string; vendor_sku: string | null; archived_at: string | null }>`SELECT pr.sku, pr.name, vp.vendor_sku, pr.archived_at
+      FROM vendor_products vp JOIN products pr ON pr.organization_id=vp.organization_id AND pr.id=vp.product_id
+      WHERE vp.organization_id=${p.orgId} AND vp.vendor_id=${vendorId} AND vp.product_id=${input.product_id}`.execute(trx)).rows[0];
+    if (!product) throw new PlatformError('Vendor product not found', 404);
+    if (product.archived_at) throw new PlatformError('Product is archived', 409);
+    return { location, adapter, product };
+  });
+
+  const timeout = AbortSignal.timeout(supplierTimeoutMs());
+  let response: Response;
+  try {
+    response = await fetch(link.adapter.endpoint_url, {
+      method: 'POST', redirect: 'error', signal: timeout,
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        sku: link.product.vendor_sku ?? link.product.sku, vendor_sku: link.product.vendor_sku,
+        product_sku: link.product.sku, product_id: input.product_id, vendor_id: vendorId,
+      }),
+    });
+  } catch (error) {
+    const timeoutHit = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+    throw new PlatformError(timeoutHit ? 'Supplier request timed out' : 'Supplier request failed', 502);
+  }
+  if (!response.ok) throw new PlatformError(`Supplier returned status ${response.status}`, 502);
+  let text: string;
+  try { text = await response.text(); } catch { throw new PlatformError('Supplier response could not be read', 502); }
+  if (text.length > 100000) throw new PlatformError('Supplier response is too large', 502);
+  let data: unknown;
+  try { data = JSON.parse(text); } catch { throw new PlatformError('Supplier response is not valid JSON', 502); }
+  const parsed = supplierQuoteSchema.safeParse(data);
+  if (!parsed.success) throw new PlatformError('Supplier response does not match the JSON contract', 502);
+
+  return db.transaction().execute(async trx => {
+    const row = (await sql<Row>`INSERT INTO supplier_quotes(organization_id, vendor_id, product_id, adapter_id, unit_cost,
+        available_quantity, currency, source, fetched_by)
+      VALUES (${p.orgId}, ${vendorId}, ${input.product_id}, ${link.adapter.id}, ${parsed.data.unit_cost}::numeric,
+        ${parsed.data.available_quantity ?? null}::numeric, ${parsed.data.currency ?? null}, ${link.adapter.endpoint_url}, ${userIdOf(p)})
+      RETURNING id, organization_id, vendor_id, product_id, adapter_id, unit_cost::text AS unit_cost,
+        available_quantity::text AS available_quantity, currency, source, fetched_at, fetched_by`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Supplier quote save failed');
+    const quote = { ...row, product_sku: link.product.sku, product_name: link.product.name };
+    await audit(trx, p, 'procurement.supplier_quote.fetch', 'supplier_quote', row.id, link.location, quote);
+    return quote;
+  });
+}
+
+export async function listSupplierQuotes(db: DB, p: Principal, query: z.infer<typeof supplierQuotesQuery>): Promise<Row[]> {
+  await access(db, p, 'procurement.read', query.location_id);
+  const vendorFilter = query.vendor_id ? sql`AND q.vendor_id=${query.vendor_id}` : sql``;
+  const productFilter = query.product_id ? sql`AND q.product_id=${query.product_id}` : sql``;
+  return (await sql<Row>`SELECT q.id, q.organization_id, q.vendor_id, q.product_id, q.adapter_id, q.unit_cost::text AS unit_cost,
+      q.available_quantity::text AS available_quantity, q.currency, q.source, q.fetched_at, q.fetched_by,
+      pr.sku AS product_sku, pr.name AS product_name
+    FROM supplier_quotes q JOIN products pr ON pr.organization_id=q.organization_id AND pr.id=q.product_id
+    WHERE q.organization_id=${p.orgId} ${vendorFilter} ${productFilter}
+    ORDER BY q.fetched_at DESC, q.id DESC LIMIT 200`.execute(db)).rows;
+}

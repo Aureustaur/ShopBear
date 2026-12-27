@@ -42,6 +42,13 @@ type LookupResult = {
   purchase_order_id: string; po_number: string; status: string; vendor_id: string; vendor_name: string; po_line_id: string;
   product_id: string; description: string; vendor_sku: string | null; unit_cost: string; bin_id: string | null; quantity_open: string;
 };
+type SupplierAdapter = { id: string; vendor_id: string; adapter_type: string; endpoint_url: string; is_enabled: boolean; note: string | null };
+type SupplierAdapterEnvelope = { location_id: string; vendor_id: string; adapter: SupplierAdapter | null; notes: string[] };
+type SupplierQuote = {
+  id: string; vendor_id: string; product_id: string; product_sku: string; product_name: string;
+  unit_cost: string; available_quantity: string | null; currency: string | null; source: string; fetched_at: string;
+};
+type AdapterDraft = { endpoint_url: string; is_enabled: boolean; note: string };
 
 const json = (method: string, body?: unknown): RequestInit => ({ method, ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
 const msg = (error: unknown) => error instanceof Error ? error.message : 'Request failed.';
@@ -74,6 +81,10 @@ export function Procurement({ locationId, canWrite, canReceive, isGlobal, reques
   const [receiveDrafts, setReceiveDrafts] = useState<Record<string, ReceiveOverride>>({});
   const [barcode, setBarcode] = useState('');
   const [lookupResults, setLookupResults] = useState<LookupResult[] | null>(null);
+  const [adapter, setAdapter] = useState<SupplierAdapterEnvelope | null>(null);
+  const [adapterDraft, setAdapterDraft] = useState<AdapterDraft | null>(null);
+  const [quotes, setQuotes] = useState<SupplierQuote[]>([]);
+  const [quoteProductId, setQuoteProductId] = useState('');
   const [revision, setRevision] = useState(0);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -83,7 +94,7 @@ export function Procurement({ locationId, canWrite, canReceive, isGlobal, reques
   const canManageVendors = canWrite && isGlobal;
   const stockedProducts = products.filter(stocked);
   const selectedVendor = vendors.find(vendor => vendor.id === selectedVendorId) ?? null;
-  const hasDraft = !!vendorDraft || !!vendorProductDraft || !!poDraft || poLines.length > 0 || Object.keys(receiveDrafts).length > 0;
+  const hasDraft = !!vendorDraft || !!vendorProductDraft || !!adapterDraft || !!poDraft || poLines.length > 0 || Object.keys(receiveDrafts).length > 0;
 
   useEffect(() => { onDraftChange(hasDraft); }, [hasDraft, onDraftChange]);
   useEffect(() => { onBusyChange(busy); }, [busy, onBusyChange]);
@@ -114,6 +125,20 @@ export function Procurement({ locationId, canWrite, canReceive, isGlobal, reques
     return () => controller.abort();
   }, [locationId, locationQuery, selectedVendorId, revision, request]);
   useEffect(() => {
+    if (!locationId || !selectedVendorId) { setAdapter(null); setAdapterDraft(null); setQuotes([]); setQuoteProductId(''); return; }
+    const controller = new AbortController();
+    void Promise.all([
+      request<SupplierAdapterEnvelope>(`/api/v1/procurement/vendors/${encodeURIComponent(selectedVendorId)}/supplier-adapter?${locationQuery}`, { signal: controller.signal }),
+      request<SupplierQuote[]>(`/api/v1/procurement/supplier-quotes?${locationQuery}&vendor_id=${encodeURIComponent(selectedVendorId)}`, { signal: controller.signal }),
+    ]).then(([adapterData, quoteList]) => {
+      if (controller.signal.aborted) return;
+      setAdapter(adapterData); setAdapterDraft(null); setQuotes(quoteList); setQuoteProductId('');
+    }).catch((e: unknown) => {
+      if (!controller.signal.aborted) { setAdapter(null); setQuotes([]); setError(msg(e)); }
+    });
+    return () => controller.abort();
+  }, [locationId, locationQuery, selectedVendorId, revision, request]);
+  useEffect(() => {
     if (!selectedPoId) { setSelectedPo(null); return; }
     const controller = new AbortController();
     void request<PoDetail>(`/api/v1/procurement/purchase-orders/${encodeURIComponent(selectedPoId)}`, { signal: controller.signal })
@@ -124,7 +149,7 @@ export function Procurement({ locationId, canWrite, canReceive, isGlobal, reques
 
   const discard = () => !hasDraft || window.confirm('Discard unsaved changes?');
   const clearDrafts = () => {
-    setVendorDraft(null); setVendorProductDraft(null); setPoDraft(null); setPoLines([]); setPoLineDraft(emptyPoLine());
+    setVendorDraft(null); setVendorProductDraft(null); setAdapterDraft(null); setPoDraft(null); setPoLines([]); setPoLineDraft(emptyPoLine());
     setReceiveDrafts({}); setSelectedReorder([]); setBarcode(''); setLookupResults(null);
   };
   const binLabel = (binId: string | null) => { const bin = bins.find(item => item.id === binId); return bin ? `${bin.code}${bin.name ? ` ${bin.name}` : ''}` : 'No bin'; };
@@ -215,6 +240,31 @@ export function Procurement({ locationId, canWrite, canReceive, isGlobal, reques
       await request(`/api/v1/procurement/vendor-products/${encodeURIComponent(item.id)}`, json('DELETE'));
       if (vendorProductDraft?.id === item.id) setVendorProductDraft(null);
     }, 'Vendor product removed.');
+  }
+  function openAdapter() {
+    if (!adapter) return;
+    setAdapterDraft(adapter.adapter
+      ? { endpoint_url: adapter.adapter.endpoint_url, is_enabled: adapter.adapter.is_enabled, note: adapter.adapter.note ?? '' }
+      : { endpoint_url: '', is_enabled: true, note: '' });
+    setError(''); setNotice('');
+  }
+  async function saveAdapter(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); if (!locationId || !selectedVendorId || !adapterDraft || !adapterDraft.endpoint_url.trim()) return;
+    await act(async () => {
+      await request(`/api/v1/procurement/vendors/${encodeURIComponent(selectedVendorId)}/supplier-adapter`, json('PUT', {
+        location_id: locationId, endpoint_url: adapterDraft.endpoint_url.trim(), is_enabled: adapterDraft.is_enabled,
+        ...(adapterDraft.note.trim() ? { note: adapterDraft.note.trim() } : {}),
+      }));
+      setAdapterDraft(null);
+    }, 'Supplier adapter saved.');
+  }
+  async function refreshQuote() {
+    if (!locationId || !selectedVendorId || !quoteProductId) return;
+    await act(async () => {
+      await request<SupplierQuote>(`/api/v1/procurement/vendors/${encodeURIComponent(selectedVendorId)}/supplier-quotes/refresh`, json('POST', {
+        location_id: locationId, product_id: quoteProductId,
+      }));
+    }, 'Supplier quote fetched.');
   }
   async function createReorderOrders() {
     if (!locationId || !selectedReorder.length) return;
@@ -365,6 +415,23 @@ export function Procurement({ locationId, canWrite, canReceive, isGlobal, reques
           </fieldset>
           <div className="row-actions"><button disabled={busy || (!vendorProductDraft.id && !vendorProductDraft.product_id) || !vendorProductDraft.unit_cost.trim()}>Save product</button><button type="button" className="secondary" disabled={busy} onClick={() => setVendorProductDraft(null)}>Cancel</button></div>
         </form>}
+        <div className="section-heading"><h3>Supplier adapter</h3>{canManageVendors && <button type="button" className="secondary" disabled={busy} onClick={openAdapter}>{adapter?.adapter ? 'Edit adapter' : 'Set up adapter'}</button>}</div>
+        {adapter?.adapter ? <p>{adapter.adapter.adapter_type} · {adapter.adapter.endpoint_url} · {adapter.adapter.is_enabled ? 'Enabled' : 'Disabled'}{adapter.adapter.note ? ` · ${adapter.adapter.note}` : ''}</p> : <p>No supplier adapter is set up for this vendor.</p>}
+        <p>Live price and stock checks use a generic HTTP JSON contract. Supplier-specific auth is not built unless it matches the contract.</p>
+        {adapterDraft && <form className="location-form" onSubmit={event => void saveAdapter(event)}><h4>{adapter?.adapter ? 'Edit supplier adapter' : 'Set up supplier adapter'}</h4>
+          <fieldset disabled={busy} style={{ display: 'contents' }}>
+            <label className="field">Endpoint URL<input required type="url" maxLength={2000} placeholder="https://supplier.example/api/quote" value={adapterDraft.endpoint_url} onChange={event => setAdapterDraft({ ...adapterDraft, endpoint_url: event.target.value })} /></label>
+            <label className="field">Note<input maxLength={4000} value={adapterDraft.note} onChange={event => setAdapterDraft({ ...adapterDraft, note: event.target.value })} /></label>
+            <label className="field">Enabled<input type="checkbox" checked={adapterDraft.is_enabled} onChange={event => setAdapterDraft({ ...adapterDraft, is_enabled: event.target.checked })} /></label>
+          </fieldset>
+          <div className="row-actions"><button disabled={busy || !adapterDraft.endpoint_url.trim()}>Save adapter</button><button type="button" className="secondary" disabled={busy} onClick={() => setAdapterDraft(null)}>Cancel</button></div>
+        </form>}
+        {canManageVendors && adapter?.adapter && adapter.adapter.is_enabled && vendorProducts.length > 0 && <form className="scan-form" onSubmit={event => { event.preventDefault(); void refreshQuote(); }}>
+          <label className="field">Refresh live quote for<select required value={quoteProductId} onChange={event => setQuoteProductId(event.target.value)}><option value="">Choose a linked product</option>{vendorProducts.map(item => <option key={item.product_id} value={item.product_id}>{item.product_name} ({item.product_sku})</option>)}</select></label>
+          <button disabled={busy || !quoteProductId}>Refresh quote</button>
+        </form>}
+        <h4>Supplier quotes</h4>
+        {quotes.length ? <div className="table-wrap"><table><thead><tr><th>Fetched</th><th>Product</th><th>Unit cost</th><th>Available</th><th>Currency</th></tr></thead><tbody>{quotes.map(quote => <tr key={quote.id}><td>{new Date(quote.fetched_at).toLocaleString()}</td><td>{quote.product_name} ({quote.product_sku})</td><td>{quote.unit_cost}</td><td>{quote.available_quantity ?? '—'}</td><td>{quote.currency || '—'}</td></tr>)}</tbody></table></div> : <p>No supplier quotes saved for this vendor.</p>}
       </>}
     </section></div>}
     {tab === 'reorder' && <div className="layout customer-layout"><section className="panel">

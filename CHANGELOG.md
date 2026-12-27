@@ -4,6 +4,8 @@ All notable changes to ShopBear are documented in this file.
 
 ## Unreleased
 
+* **Independent historical bill report loading:** The Reports page loads historical vendor bill balances independently from other reports. Another report error, such as a selected date before the balance sheet opening date, no longer prevents this section from showing. If the historical bill report fails, the page shows its error separately. Focused web tests cover both partial-failure cases.
+
 * **Historical report date selection:** Refreshing reports with a blank or year-zero as-of date now shows a message beside the date field instead of a technical error. Select a date and refresh to update the displayed results.
 
 * **Historical vendor bill balances:** A separate, read-only `GET /api/v1/reports/historical-vendor-bills` report requires `reports.read` and shows bill details, included payments, remaining balances, and the total owed for a location as of a selected date. The Reports page shows the results. A bill or payment is included only if both its bill or payment date and its `entered_at` date are on or before that date. A bill or payment is excluded if its void's `created_at` date is on or before that date. Dates use the database session time zone; timestamps use transaction-start time, not commit time, so late commits can change historical results. A bill entered late does not appear for earlier dates even when its bill date is earlier. Vendor names are current, not historical. The unchanged balance sheet uses currently non-voided records, so its accounts payable can differ. Manual accounting entries stay unchanged. This is not a complete balance sheet or full accrual accounting.

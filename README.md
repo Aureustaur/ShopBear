@@ -220,7 +220,7 @@ docker compose --profile test up -d --wait postgres-test
 npm run check
 ```
 
-`npm run check` runs ESLint, server type checking, the Vite web build, and the Vitest suite (inventory, procurement, auth, RBAC, location scoping, PIN lockout, API keys, branding, themes, audit logs, and document sequences).
+`npm run check` runs ESLint, server type checking, the Vite web build, and the Vitest suites. The server suite covers inventory, procurement, auth, RBAC, location scoping, PIN lockout, API keys, branding, themes, audit logs, and document sequences. The web suite covers report loading behavior.
 
 ```fish
 # Stop only the temporary test database

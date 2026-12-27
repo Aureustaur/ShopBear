@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useState } from 'react';
+import { loadIndependentReports } from './report-loading.js';
 
 type Request = <T>(url: string, init?: RequestInit) => Promise<T>;
 type Expense = {
@@ -404,6 +405,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [balanceSheet, setBalanceSheet] = useState<BalanceSheet | null>(null);
   const [historicalExpenses, setHistoricalExpenses] = useState<HistoricalExpenses | null>(null);
   const [historicalVendorBills, setHistoricalVendorBills] = useState<HistoricalVendorBills | null>(null);
+  const [historicalBillsError, setHistoricalBillsError] = useState<string | null>(null);
   const [opening, setOpening] = useState<BalanceSheetOpening | null>(null);
   const [openingLoading, setOpeningLoading] = useState(false);
   const [openingError, setOpeningError] = useState<string | null>(null);
@@ -900,25 +902,32 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
       return;
     }
     setAsOfError(null);
+    setHistoricalBillsError(null);
     await run(async () => {
-      const [p, a, t, f, c, e, s, d, r, activity, age, liability, balance, history, historicalBills] = await Promise.all([
-        request<Pnl>(`/api/v1/reports/pnl?location_id=${locationId}&from=${from}&to=${to}`),
-        request<Pnl>(`/api/v1/reports/accrual-pnl?location_id=${locationId}&from=${from}&to=${to}`),
-        request<TaxReport>(`/api/v1/reports/tax-liability?location_id=${locationId}&from=${from}&to=${to}`),
-        request<FilingForms>(`/api/v1/reports/tax-filings?location_id=${locationId}&from=${from}&to=${to}`),
-        request<CashFlow>(`/api/v1/reports/cash-flow?location_id=${locationId}&from=${from}&to=${to}`),
-        request<EcommerceRevenue>(`/api/v1/reports/ecommerce-revenue?location_id=${locationId}&from=${from}&to=${to}`),
-        request<StoreCredit>(`/api/v1/reports/store-credit?location_id=${locationId}&from=${from}&to=${to}`),
-        request<CustomerDeposits>(`/api/v1/reports/customer-deposits?location_id=${locationId}&from=${from}&to=${to}`),
-        request<InvoiceReceivables>(`/api/v1/reports/invoice-receivables?location_id=${locationId}&as_of=${asOf}`),
-        request<TaxActivity>(`/api/v1/reports/tax-activity?location_id=${locationId}&from=${from}&to=${to}`),
-        request<InvoiceAge>(`/api/v1/reports/invoice-age?location_id=${locationId}&as_of=${asOf}`),
-        request<LiabilityBalances>(`/api/v1/reports/liability-balances?location_id=${locationId}&as_of=${asOf}`),
-        request<BalanceSheet>(`/api/v1/reports/balance-sheet?location_id=${locationId}&as_of=${asOf}`),
-        request<HistoricalExpenses>(`/api/v1/reports/expense-history?location_id=${locationId}&from=${from}&to=${to}&as_of=${asOf}`),
+      const { reports, historicalVendorBills: bills } = await loadIndependentReports(
+        Promise.all([
+          request<Pnl>(`/api/v1/reports/pnl?location_id=${locationId}&from=${from}&to=${to}`),
+          request<Pnl>(`/api/v1/reports/accrual-pnl?location_id=${locationId}&from=${from}&to=${to}`),
+          request<TaxReport>(`/api/v1/reports/tax-liability?location_id=${locationId}&from=${from}&to=${to}`),
+          request<FilingForms>(`/api/v1/reports/tax-filings?location_id=${locationId}&from=${from}&to=${to}`),
+          request<CashFlow>(`/api/v1/reports/cash-flow?location_id=${locationId}&from=${from}&to=${to}`),
+          request<EcommerceRevenue>(`/api/v1/reports/ecommerce-revenue?location_id=${locationId}&from=${from}&to=${to}`),
+          request<StoreCredit>(`/api/v1/reports/store-credit?location_id=${locationId}&from=${from}&to=${to}`),
+          request<CustomerDeposits>(`/api/v1/reports/customer-deposits?location_id=${locationId}&from=${from}&to=${to}`),
+          request<InvoiceReceivables>(`/api/v1/reports/invoice-receivables?location_id=${locationId}&as_of=${asOf}`),
+          request<TaxActivity>(`/api/v1/reports/tax-activity?location_id=${locationId}&from=${from}&to=${to}`),
+          request<InvoiceAge>(`/api/v1/reports/invoice-age?location_id=${locationId}&as_of=${asOf}`),
+          request<LiabilityBalances>(`/api/v1/reports/liability-balances?location_id=${locationId}&as_of=${asOf}`),
+          request<BalanceSheet>(`/api/v1/reports/balance-sheet?location_id=${locationId}&as_of=${asOf}`),
+          request<HistoricalExpenses>(`/api/v1/reports/expense-history?location_id=${locationId}&from=${from}&to=${to}&as_of=${asOf}`),
+        ]),
         request<HistoricalVendorBills>(`/api/v1/reports/historical-vendor-bills?location_id=${encodeURIComponent(locationId)}&as_of=${encodeURIComponent(asOf)}`),
-      ]);
-      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e); setStoreCredit(s); setCustomerDeposits(d); setReceivables(r); setTaxActivity(activity); setInvoiceAge(age); setLiabilities(liability); setBalanceSheet(balance); setHistoricalExpenses(history); setHistoricalVendorBills(historicalBills);
+      );
+      if (bills.ok) setHistoricalVendorBills(bills.value);
+      else { setHistoricalVendorBills(null); setHistoricalBillsError(msg(bills.error)); }
+      if (!reports.ok) throw reports.error;
+      const [p, a, t, f, c, e, s, d, r, activity, age, liability, balance, history] = reports.value;
+      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e); setStoreCredit(s); setCustomerDeposits(d); setReceivables(r); setTaxActivity(activity); setInvoiceAge(age); setLiabilities(liability); setBalanceSheet(balance); setHistoricalExpenses(history);
       setValuation(await request<Valuation>(`/api/v1/reports/inventory-valuation?location_id=${locationId}&as_of=${asOf}`));
     });
   }
@@ -1504,6 +1513,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
         <label className="field">As of<input type="date" required value={asOf} aria-invalid={!!asOfError} aria-describedby={asOfError ? 'reports-as-of-error' : undefined} onChange={event => { setAsOf(event.target.value); setAsOfError(null); }} /></label>
         {asOfError && <p id="reports-as-of-error" role="alert">{asOfError}</p>}
         <button type="button" onClick={() => void loadReports()} disabled={busy}>Refresh reports</button>
+        {historicalBillsError && <p className="alert error" role="alert">Could not load historical vendor bill balances: {historicalBillsError}</p>}
         {balanceSheet && balanceSheet.location_id === locationId && <section aria-label="Balance sheet">
           <h3>Balance sheet</h3>
           <p>As of {balanceSheet.as_of}</p>

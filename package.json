@@ -17,7 +17,7 @@
     "dev:web": "npm run dev --workspace web",
     "build": "npm run typecheck --workspace server && npm run build --workspace web",
     "lint": "eslint server/src server/test db/migrations web/src web/vite.config.ts",
-    "test": "npm run test --workspace server",
+    "test": "npm run test --workspace web && npm run test --workspace server",
     "check": "npm run lint && npm run build && npm run test"
   },
   "devDependencies": {

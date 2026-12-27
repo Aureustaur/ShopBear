@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { for (let i = 0; i < 33; i++) await migrate(db, 'down'); }
+        if (migrated) { for (let i = 0; i < 39; i++) await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -685,6 +685,30 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
+    const bankAccounts = await sql<{ accounts: string | null; account_voids: string | null; reconciliations: string | null; reconciliation_voids: string | null }>`SELECT to_regclass('bank_accounts')::text AS accounts,
+      to_regclass('bank_account_voids')::text AS account_voids, to_regclass('bank_reconciliations')::text AS reconciliations,
+      to_regclass('bank_reconciliation_voids')::text AS reconciliation_voids`.execute(db);
+    expect(bankAccounts.rows[0]).toEqual({ accounts: null, account_voids: null, reconciliations: null, reconciliation_voids: null });
+    await migrate(db, 'down');
+    const fixedAssets = await sql<{ assets: string | null; voids: string | null }>`SELECT to_regclass('fixed_assets')::text AS assets, to_regclass('fixed_asset_voids')::text AS voids`.execute(db);
+    expect(fixedAssets.rows[0]).toEqual({ assets: null, voids: null });
+    await migrate(db, 'down');
+    const vendorBills = await sql<{ bills: string | null; bill_voids: string | null; payments: string | null; payment_voids: string | null }>`SELECT to_regclass('vendor_bills')::text AS bills,
+      to_regclass('vendor_bill_voids')::text AS bill_voids, to_regclass('vendor_bill_payments')::text AS payments,
+      to_regclass('vendor_bill_payment_voids')::text AS payment_voids`.execute(db);
+    expect(vendorBills.rows[0]).toEqual({ bills: null, bill_voids: null, payments: null, payment_voids: null });
+    await migrate(db, 'down');
+    const remittances = await sql<{ remittances: string | null; voids: string | null }>`SELECT to_regclass('sales_tax_remittances')::text AS remittances,
+      to_regclass('sales_tax_remittance_voids')::text AS voids`.execute(db);
+    expect(remittances.rows[0]).toEqual({ remittances: null, voids: null });
+    await migrate(db, 'down');
+    const movements = await sql<{ movements: string | null; voids: string | null }>`SELECT to_regclass('balance_sheet_owner_movements')::text AS movements,
+      to_regclass('balance_sheet_owner_movement_voids')::text AS voids`.execute(db);
+    expect(movements.rows[0]).toEqual({ movements: null, voids: null });
+    await migrate(db, 'down');
+    const permission = await sql<{ n: string }>`SELECT count(*)::text AS n FROM permissions WHERE code='reports.manage'`.execute(db);
+    expect(permission.rows[0]).toEqual({ n: '0' });
     await migrate(db, 'down');
     const balanceSheetOpenings = await sql<{ openings: string | null }>`SELECT to_regclass('balance_sheet_openings')::text AS openings`.execute(db);
     expect(balanceSheetOpenings.rows[0]).toEqual({ openings: null });

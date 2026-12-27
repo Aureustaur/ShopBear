@@ -32,6 +32,8 @@ describe('expenses and financial reports integration', () => {
       await admin.connect();
       await admin.query(`CREATE DATABASE "${databaseName}"`);
       created = true;
+      // History fixtures use UTC timestamps at day boundaries; keep all pool sessions in UTC.
+      await admin.query(`ALTER DATABASE "${databaseName}" SET timezone TO 'UTC'`);
     } finally { await admin.end(); }
     process.env.AUTH_SECRET = 'test-only-auth-secret-at-least-32-bytes-long';
     process.env.COMMERCE_WEBHOOK_SECRET = 'test-only-webhook-secret';

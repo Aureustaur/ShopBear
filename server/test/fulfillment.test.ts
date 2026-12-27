@@ -22,6 +22,7 @@ isolatedUrl.pathname = `/${databaseName}`;
 let created = false;
 let db: Kysely<unknown> | undefined;
 let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+const originalWebhookSecret = process.env.COMMERCE_WEBHOOK_SECRET;
 
 describe('commerce webhook and fulfillment queue', () => {
   beforeAll(async () => {
@@ -32,6 +33,7 @@ describe('commerce webhook and fulfillment queue', () => {
       created = true;
     } finally { await admin.end(); }
     process.env.AUTH_SECRET = 'test-only-auth-secret-at-least-32-bytes-long';
+    process.env.COMMERCE_WEBHOOK_SECRET = 'test-only-webhook-secret';
     db = createDatabase(isolatedUrl.toString());
     await migrate(db, 'up');
     await seed(db);
@@ -47,6 +49,8 @@ describe('commerce webhook and fulfillment queue', () => {
         } finally { await db.destroy(); }
       }
     } finally {
+      if (originalWebhookSecret === undefined) delete process.env.COMMERCE_WEBHOOK_SECRET;
+      else process.env.COMMERCE_WEBHOOK_SECRET = originalWebhookSecret;
       if (created) {
         const admin = new pg.Client({ connectionString: testUrl });
         try { await admin.connect(); await admin.query(`DROP DATABASE "${databaseName}"`); }
@@ -119,7 +123,8 @@ describe('commerce webhook and fulfillment queue', () => {
     const savedSecret = process.env.COMMERCE_WEBHOOK_SECRET;
     delete process.env.COMMERCE_WEBHOOK_SECRET;
     expect((await sendWebhook(orderPayload('evt-0', 'ext-0'), { signature: otherSecret })).statusCode).toBe(503);
-    process.env.COMMERCE_WEBHOOK_SECRET = savedSecret;
+    if (savedSecret === undefined) delete process.env.COMMERCE_WEBHOOK_SECRET;
+    else process.env.COMMERCE_WEBHOOK_SECRET = savedSecret;
 
     // A valid signed webhook creates the order once.
     const created = await sendWebhook(orderPayload('evt-1', 'ext-1'));

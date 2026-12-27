@@ -5,7 +5,7 @@ import pg from 'pg';
 import { sql, type Kysely } from 'kysely';
 import { buildApp } from '../src/app.js';
 import { createDatabase } from '../src/database.js';
-import { migrate } from '../src/migrations.js';
+import { createMigrator, migrate } from '../src/migrations.js';
 import { seed } from '../src/seed.js';
 import { createFirstAdmin } from '../src/first-admin.js';
 
@@ -38,7 +38,8 @@ describe('expense history integration', () => {
     await createFirstAdmin(db, 'History Admin', 'history-admin@example.test', password);
 
     // Simulate records that existed before the history migration, including a void.
-    await migrate(db, 'down');
+    const rollback = await createMigrator(db).migrateTo('0031_payroll_runs');
+    if (rollback.error) throw rollback.error;
     const location = (await sql<{ id: string; organization_id: string }>`SELECT id, organization_id FROM locations LIMIT 1`.execute(db)).rows[0];
     if (!location) throw new Error('Missing seeded location');
     const active = (await sql<{ id: string }>`INSERT INTO expenses

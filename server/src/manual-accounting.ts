@@ -2,7 +2,7 @@ import { sql, type Kysely } from 'kysely';
 import { z } from 'zod';
 import { auditAuth, requirePermission, type Principal } from './auth.js';
 import { PlatformError, uuid } from './platform.js';
-import type { ValuationQuery } from './reports.js';
+import { valuationQuery } from './reports.js';
 
 type Row = Record<string, unknown>;
 
@@ -21,21 +21,20 @@ const accounts = [
   { code: 'expenses', name: 'Expenses', type: 'expense' },
 ] as const;
 
+export const manualAccountCodes = accounts.map(account => account.code);
+
 const NOTES = [
   'Manual accounting entries are separate from the existing balance sheet and profit and loss reports.',
   'Existing transactions and opening balances are not posted automatically. This is a partial accounting record, not a complete balance sheet.',
   'Reversals take effect on their reversal date. Account balances include entries through the selected date.',
 ];
 
-const isoDate = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date as YYYY-MM-DD')
-  .refine(value => {
-    const parsed = new Date(`${value}T00:00:00Z`);
-    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
-  }, 'Use a valid date');
+// PostgreSQL dates have no year zero, although JavaScript accepts it.
+const isoDate = valuationQuery.shape.as_of.unwrap().refine(value => !value.startsWith('0000-'), 'Use a valid date');
+export const manualAccountsQuery = valuationQuery.extend({ as_of: isoDate.optional() });
 const amount = z.union([z.string(), z.number().finite()]).transform(String)
   .refine(value => /^\d{1,10}(?:\.\d{1,2})?$/.test(value), 'Use a money amount with at most 2 places');
-const accountCode = z.enum(['cash', 'bank', 'invoice_receivables', 'inventory', 'fixed_assets', 'accounts_payable',
-  'sales_tax_owed', 'customer_deposits', 'store_credit', 'owner_equity', 'income', 'expenses']);
+const accountCode = z.enum(manualAccountCodes);
 const cents = (value: string): bigint => {
   if (!/^\d{1,10}(?:\.\d{1,2})?$/.test(value)) return 0n;
   const [whole, fraction = ''] = value.split('.');
@@ -74,7 +73,7 @@ export async function manualEntriesReport(db: Kysely<unknown>, p: Principal | nu
   return { location_id: location, entries, notes: NOTES };
 }
 
-export async function manualAccountsReport(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<Row> {
+export async function manualAccountsReport(db: Kysely<unknown>, p: Principal | null, q: z.infer<typeof manualAccountsQuery>): Promise<Row> {
   const actor = await access(db, p, 'reports.read', q.location_id);
   const date = (await sql<{ as_of: string }>`SELECT COALESCE(${q.as_of ?? null}::date, CURRENT_DATE)::text AS as_of`.execute(db)).rows[0];
   if (!date) throw new Error('As-of date not returned');

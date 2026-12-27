@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { for (let i = 0; i < 40; i++) await migrate(db, 'down'); }
+        if (migrated) { for (let i = 0; i < 41; i++) await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -685,6 +685,7 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
     await migrate(db, 'down');
     const journal = await sql<{ entries: string | null; lines: string | null }>`SELECT to_regclass('journal_entries')::text AS entries,
       to_regclass('journal_lines')::text AS lines`.execute(db);

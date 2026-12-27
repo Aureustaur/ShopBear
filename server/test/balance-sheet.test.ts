@@ -45,7 +45,7 @@ describe('balance sheet opening amounts', () => {
       if (app) await app.close();
       if (db) {
         try {
-          for (let i = 0; i < 40; i++) await migrate(db, 'down');
+          for (let i = 0; i < 41; i++) await migrate(db, 'down');
         } finally { await db.destroy(); }
       }
     } finally {
@@ -447,7 +447,8 @@ describe('balance sheet opening amounts', () => {
     const anonymousWrite = await server.inject({ method: 'PUT', url: url(location), headers: { origin: 'http://localhost:80' }, payload });
     expect(anonymousWrite.statusCode).toBe(401);
 
-    // The migration down-steps remove manual accounting, then the balance sheet tables and permission.
+    // Remove the guard migration, then manual accounting and the balance sheet tables.
+    await migrate(db, 'down');
     await migrate(db, 'down');
     const journalGone = await sql<{ entries: string | null; lines: string | null }>`SELECT to_regclass('journal_entries')::text AS entries,
       to_regclass('journal_lines')::text AS lines`.execute(database);

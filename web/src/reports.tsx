@@ -132,7 +132,7 @@ type ManualEntry = {
   id: string; location_id: string; entry_date: string; note: string | null; entered_by: string | null; entered_at: string;
   reversal_of: string | null; reversal_reason: string | null; lines: ManualLine[];
 };
-type ManualEntries = { location_id: string; entries: ManualEntry[]; notes: string[] };
+type ManualEntries = { location_id: string; entries: ManualEntry[] };
 type TaxRemittance = {
   id: string; location_id: string; remittance_date: string; jurisdiction_level: 'state' | 'county' | 'city';
   jurisdiction_name: string; amount: string; note: string | null; entered_by: string | null; entered_at: string;
@@ -280,10 +280,14 @@ function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyCh
 
   async function saveEntry(event: React.FormEvent) {
     event.preventDefault();
-    const amounts = lines.map(line => /^\d+(?:\.\d{1,2})?$/.test(line.amount.trim())
-      ? BigInt(line.amount.trim().split('.')[0]) * 100n + BigInt((line.amount.trim().split('.')[1] ?? '').padEnd(2, '0')) : null);
+    const amounts = lines.map(line => {
+      const amount = line.amount.trim();
+      if (!/^\d{1,10}(?:\.\d{1,2})?$/.test(amount)) return null;
+      const [whole, fraction = ''] = amount.split('.');
+      return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'));
+    });
     if (lines.length < 2 || lines.some((line, index) => !line.account_code || amounts[index] === null || amounts[index] === 0n)) {
-      setError('Choose an account and enter a positive amount with up to two decimal places for each line.'); return;
+      setError('Choose an account and enter a positive amount with up to 10 digits before and two digits after the decimal point for each line.'); return;
     }
     const debit = amounts.reduce<bigint>((sum, amount, index) => sum + (lines[index].side === 'debit' ? amount ?? 0n : 0n), 0n);
     const credit = amounts.reduce<bigint>((sum, amount, index) => sum + (lines[index].side === 'credit' ? amount ?? 0n : 0n), 0n);
@@ -358,16 +362,15 @@ function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyCh
               <td>{entry.reversal_of ? `Reverses ${entry.reversal_of}: ${entry.reversal_reason ?? ''}` : reversal ? `Reversed by ${reversal.id}` : '-'}</td>
               <td>{canManage && !entry.reversal_of && !reversal && (reversingId === entry.id
                 ? <form onSubmit={event => void reverseEntry(event, entry)} aria-label={`Reverse accounting entry ${entry.id}`} className="row-actions">
-                  <label className="field">Reversal date<input type="date" required value={reversalDate} disabled={disabled} onChange={event => setReversalDate(event.target.value)} /></label>
+                  <label className="field">Reversal date<input type="date" required min={entry.entry_date} value={reversalDate} disabled={disabled} onChange={event => setReversalDate(event.target.value)} /></label>
                   <label className="field">Reason<input required maxLength={400} value={reason} disabled={disabled} onChange={event => setReason(event.target.value)} /></label>
                   <button disabled={disabled || !reason.trim()}>Confirm reversal</button>
                   <button type="button" className="secondary" disabled={disabled} onClick={() => { setReversingId(null); setReason(''); }}>Cancel</button>
                 </form>
-                : <button type="button" className="secondary" disabled={disabled} onClick={() => { setReversingId(entry.id); setReason(''); setReversalDate(today()); }}>Reverse</button>)}</td>
+                : <button type="button" className="secondary" disabled={disabled} onClick={() => { setReversingId(entry.id); setReason(''); setReversalDate(entry.entry_date > today() ? entry.entry_date : today()); }}>Reverse</button>)}</td>
             </tr>;
           })}</tbody>
         </table></div>}
-      <p>{entries.notes.join(' ')}</p>
     </>}
   </section>;
 }

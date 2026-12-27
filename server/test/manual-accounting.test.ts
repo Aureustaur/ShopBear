@@ -105,6 +105,7 @@ describe('manual accounting entries', () => {
     expect((await branchManager.inject({ method: 'GET', url: entriesUrl })).statusCode).toBe(403);
     expect((await branchManager.inject({ method: 'GET', url: accountsUrl('2026-12-31') })).statusCode).toBe(403);
     expect((await manager.inject({ method: 'GET', url: accountsUrl('2026-02-30') })).statusCode).toBe(400);
+    expect((await manager.inject({ method: 'GET', url: accountsUrl('0000-01-01') })).statusCode).toBe(400);
 
     const payload = { location_id: location, entry_date: '2026-04-10', note: 'Owner adds cash', lines: [
       { account_code: 'cash', debit: '100.00' }, { account_code: 'owner_equity', credit: '100.00' },
@@ -114,6 +115,7 @@ describe('manual accounting entries', () => {
     expect((await branchManager.inject({ method: 'POST', url: addUrl, payload })).statusCode).toBe(403);
     const invalid = [
       { ...payload, entry_date: '2026-02-30' },
+      { ...payload, entry_date: '0000-01-01' },
       { ...payload, lines: [] },
       { ...payload, lines: [{ account_code: 'cash', debit: '100.00' }] },
       { ...payload, lines: [{ account_code: 'cash', debit: '100.00' }, { account_code: 'owner_equity', credit: '99.99' }] },
@@ -159,6 +161,7 @@ describe('manual accounting entries', () => {
     expect((await manager.inject({ method: 'POST', url: reverseUrl, payload: { ...reversal, reason: ' ' } })).statusCode).toBe(400);
     expect((await manager.inject({ method: 'POST', url: reverseUrl, payload: { ...reversal, reversal_date: '2026-04-09' } })).statusCode).toBe(409);
     expect((await manager.inject({ method: 'POST', url: reverseUrl, payload: { ...reversal, reversal_date: '2026-02-30' } })).statusCode).toBe(400);
+    expect((await manager.inject({ method: 'POST', url: reverseUrl, payload: { ...reversal, reversal_date: '0000-01-01' } })).statusCode).toBe(400);
     const reversed = await manager.inject({ method: 'POST', url: reverseUrl, payload: reversal });
     expect(reversed.statusCode).toBe(201);
     expect(reversed.json()).toMatchObject({ location_id: location, entry_date: '2026-05-01', reversal_of: id, reversal_reason: 'Wrong entry' });
@@ -206,5 +209,95 @@ describe('manual accounting entries', () => {
     })).rejects.toThrow(/at least two lines and equal debits and credits/);
     await expect(sql`INSERT INTO journal_lines(organization_id, location_id, entry_id, account_code, debit, credit)
       VALUES (${orgId}, ${location}, ${id}, 'cash', 1, 0)`.execute(database)).rejects.toThrow(/must be inserted with their entry/);
+  });
+
+  it('closes entries safely across savepoints, concurrent sessions, and migration upgrades', async () => {
+    if (!db) throw new Error('Manual accounting test setup failed');
+    const database = db;
+    // Upgrade an existing 0040 database, including saved entries.
+    await migrate(database, 'down');
+    await migrate(database, 'up');
+    const entry = (await sql<{ id: string; organization_id: string; location_id: string }>`
+      SELECT id, organization_id, location_id FROM journal_entries WHERE reversal_of IS NULL LIMIT 1`.execute(database)).rows[0];
+    if (!entry) throw new Error('Missing existing entry');
+    const { organization_id: org, location_id: location } = entry;
+    const client = new pg.Client({ connectionString: isolatedUrl.toString() });
+    const other = new pg.Client({ connectionString: isolatedUrl.toString() });
+    await client.connect();
+    await other.connect();
+    const insertLine = `INSERT INTO journal_lines(organization_id,location_id,entry_id,account_code,debit,credit)
+      VALUES ($1,$2,$3,$4,$5,$6)`;
+    try {
+      await expect(other.query(insertLine, [org, location, entry.id, 'cash', 1, 0])).rejects.toThrow(/must be inserted with their entry/);
+
+      await client.query('BEGIN');
+      await client.query('SAVEPOINT entry_scope');
+      const inserted = await client.query<{ id: string }>(`INSERT INTO journal_entries(organization_id,location_id,entry_date)
+        VALUES ($1,$2,'2026-06-01') RETURNING id`, [org, location]);
+      const newId = inserted.rows[0]?.id;
+      if (!newId) throw new Error('Missing entry');
+      await client.query('SAVEPOINT discarded_line');
+      await client.query(insertLine, [org, location, newId, 'cash', 999, 0]);
+      await client.query('ROLLBACK TO SAVEPOINT discarded_line');
+      await client.query(insertLine, [org, location, newId, 'cash', 5, 0]);
+      await client.query('RELEASE SAVEPOINT entry_scope');
+      await client.query(insertLine, [org, location, newId, 'income', 0, 5]);
+      // An explicit immediate check closes the entry before the transaction ends.
+      await client.query('SAVEPOINT check_scope');
+      await client.query('SET CONSTRAINTS journal_entry_balanced IMMEDIATE');
+      await client.query('SAVEPOINT rejected_line');
+      await expect(client.query(insertLine, [org, location, newId, 'cash', 1, 0])).rejects.toThrow(/must be inserted with their entry/);
+      await client.query('ROLLBACK TO SAVEPOINT rejected_line');
+      // Rolling back the check also rolls back closure; a later deferred check
+      // must still reject an unbalanced entry.
+      await client.query('ROLLBACK TO SAVEPOINT check_scope');
+      await client.query(insertLine, [org, location, newId, 'cash', 1, 0]);
+      await expect(client.query('COMMIT')).rejects.toThrow(/at least two lines and equal debits and credits/);
+
+      await client.query('BEGIN');
+      await client.query('SAVEPOINT create_scope');
+      const good = await client.query<{ id: string }>(`INSERT INTO journal_entries(organization_id,location_id,entry_date)
+        VALUES ($1,$2,'2026-06-01') RETURNING id`, [org, location]);
+      const goodId = good.rows[0]?.id;
+      if (!goodId) throw new Error('Missing entry');
+      await client.query(insertLine, [org, location, goodId, 'cash', 5, 0]);
+      await client.query('RELEASE SAVEPOINT create_scope');
+      await client.query(insertLine, [org, location, goodId, 'income', 0, 5]);
+      // The concurrent insert waits on the entry lock, then sees it is closed.
+      const concurrent = other.query(insertLine, [org, location, goodId, 'cash', 1, 0]);
+      const rejected = expect(concurrent).rejects.toThrow(/must be inserted with their entry/);
+      await client.query('COMMIT');
+      await rejected;
+      await expect(other.query('DELETE FROM journal_closed_entries WHERE entry_id=$1', [goodId])).rejects.toThrow(/immutable/);
+
+      const tryReversal = async (date: string, badLines: boolean) => {
+        await client.query('BEGIN');
+        const row = await client.query<{ id: string }>(`INSERT INTO journal_entries(organization_id,location_id,entry_date,reversal_of,reversal_reason)
+          VALUES ($1,$2,$3,$4,'Test') RETURNING id`, [org, location, date, goodId]);
+        const reverseId = row.rows[0]?.id;
+        await client.query(insertLine, [org, location, reverseId, 'cash', 0, 5]);
+        await client.query(insertLine, [org, location, reverseId, badLines ? 'bank' : 'income', 5, 0]);
+        await client.query('COMMIT');
+      };
+      await expect(tryReversal('2026-05-31', false)).rejects.toThrow(/Reversal date cannot be before/);
+      await expect(tryReversal('2026-06-01', true)).rejects.toThrow(/Reversal lines must swap/);
+      await tryReversal('2026-06-01', false);
+      await expect(tryReversal('2026-06-01', false)).rejects.toThrow(/duplicate key/);
+      await client.query('ROLLBACK');
+
+      const reversal = (await sql<{ id: string }>`SELECT id FROM journal_entries WHERE reversal_of=${entry.id}`.execute(database)).rows[0];
+      if (!reversal) throw new Error('Missing reversal');
+      await client.query('BEGIN');
+      const reverseAgain = await client.query<{ id: string }>(`INSERT INTO journal_entries(organization_id,location_id,entry_date,reversal_of,reversal_reason)
+        VALUES ($1,$2,'2026-06-01',$3,'Not allowed') RETURNING id`, [org, location, reversal.id]);
+      const reverseAgainId = reverseAgain.rows[0]?.id;
+      await client.query(`INSERT INTO journal_lines(organization_id,location_id,entry_id,account_code,debit,credit)
+        SELECT organization_id,location_id,$1,account_code,credit,debit FROM journal_lines WHERE entry_id=$2`, [reverseAgainId, reversal.id]);
+      await expect(client.query('COMMIT')).rejects.toThrow(/reversal cannot be reversed/);
+    } finally {
+      await client.query('ROLLBACK');
+      await client.end();
+      await other.end();
+    }
   });
 });

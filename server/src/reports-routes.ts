@@ -3,7 +3,7 @@ import type { Kysely } from 'kysely';
 import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
-import { createManualEntry, manualAccountsReport, manualEntriesReport, manualEntryInput, manualReversalInput, reverseManualEntry } from './manual-accounting.js';
+import { createManualEntry, manualAccountCodes, manualAccountsQuery, manualAccountsReport, manualEntriesReport, manualEntryInput, manualReversalInput, reverseManualEntry } from './manual-accounting.js';
 import { balanceSheetCsv, bankAccountInput, bankAccountVoidInput, bankAccountsReport, bankReconciliationInput, bankReconciliationVoidInput, bankReconciliationsReport, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createBankAccount, createBankReconciliation, createFixedAsset, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, fixedAssetInput, fixedAssetVoidInput, fixedAssetsReport, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidBankAccount, voidBankReconciliation, voidFixedAsset, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
@@ -246,8 +246,7 @@ const manualAccountsResponse = obj({ location_id: id, as_of: dateString, account
   ['location_id', 'as_of', 'accounts', 'notes']);
 const manualAmount = { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }] };
 const manualEntryBody = obj({ location_id: id, entry_date: dateString, note: { type: 'string', maxLength: 400 },
-  lines: { type: 'array', minItems: 2, items: obj({ account_code: { type: 'string', enum: ['cash', 'bank', 'invoice_receivables', 'inventory', 'fixed_assets',
-    'accounts_payable', 'sales_tax_owed', 'customer_deposits', 'store_credit', 'owner_equity', 'income', 'expenses'] }, debit: manualAmount, credit: manualAmount }, ['account_code']) },
+  lines: { type: 'array', minItems: 2, items: obj({ account_code: { type: 'string', enum: manualAccountCodes }, debit: manualAmount, credit: manualAmount }, ['account_code']) },
 }, ['location_id', 'entry_date', 'lines']);
 const manualReversalBody = obj({ reversal_date: dateString, reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reversal_date', 'reason']);
 const openingWriteBody = obj({
@@ -528,7 +527,7 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
     schema: { summary: 'Void a bank reconciliation (manager only)', params, body: bankReconciliationVoidBody, response: result(bankReconciliationRow, 201) },
   }, async (request, reply) => reply.code(201).send(await voidBankReconciliation(db, actorOf(request), parsedId(request), bankReconciliationVoidInput.parse(request.body).reason)));
   app.get('/api/v1/reports/manual-accounts', { schema: { summary: 'Manual account balances as of a date', querystring: valuationQuerySchema, response: result(manualAccountsResponse) } }, async request =>
-    manualAccountsReport(db, actorOf(request), valuationQuery.parse(request.query)));
+    manualAccountsReport(db, actorOf(request), manualAccountsQuery.parse(request.query)));
   app.get('/api/v1/reports/manual-entries', { schema: { summary: 'Manual accounting entries for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(manualEntriesResponse) } }, async request =>
     manualEntriesReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id));
   app.post('/api/v1/reports/manual-entries', { schema: { summary: 'Create a balanced manual accounting entry (manager only)', body: manualEntryBody, response: result(manualEntryRow, 201) } }, async (request, reply) =>

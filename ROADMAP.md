@@ -20,8 +20,8 @@ These were the last open items from the phases below. Each was built as its own 
 - [x] Backups and admin completion
   - [x] Media and receipt file backups: uploaded media lives in the database and is in every dump; an optional external media folder can also be archived as an encrypted file.
   - [x] Multiple offsite targets with per-target retry state, while the environment single-target setup keeps working.
-  - [x] Restore verification, SuperAdmin restore from the admin console with a typed confirmation and safety backup, and in-app failure alerts. Email or webhook alert delivery is not built.
-  - [x] First-run setup wizard on the sign-in screen when no users exist.
+  - [x] Restore verification, SuperAdmin restore from the admin console with a typed confirmation and safety backup, and in-app failure alerts. Email or webhook alert delivery is not built. Restore requires a password session and an active SuperAdmin role; missing or changed backup files stop before the safety backup, and a failed or busy safety backup does not start the restore.
+  - [x] First-run setup wizard on the sign-in screen when no users exist. Repeat and concurrent setup requests return 409 without changes; a location code already used by an inactive or archived location returns a clear 409.
 - [x] Inter-location stock transfers with request, in-transit, receive, and cancel states. Bulk products only; serialized product transfers are rejected with a clear 409.
 - [x] Supplier price and stock adapters over a generic HTTP JSON contract with append-only quote snapshots. Supplier-specific auth (DigiKey, Mouser, LCSC) is not built.
 - [x] Small fixes: unused variable lint error fixed; period close screen still not viewed in a browser.

@@ -527,9 +527,12 @@ export async function syncBackup(db: Kysely<unknown>, p: Principal | null, id: s
 
 export async function restoreBackup(db: Kysely<unknown>, p: Principal | null, id: string, input: z.infer<typeof backupRestoreInput>): Promise<Row> {
   if (!p) throw new PlatformError('Sign in required', 401);
+  if (p.kind !== 'session') throw new PlatformError('Only a SuperAdmin can restore a backup', 403);
   await requirePermission(db, p, 'backups.manage', null);
-  const isSuperAdmin = (await sql<{ ok: boolean }>`SELECT EXISTS(SELECT 1 FROM user_roles
-    WHERE user_id=${p.userId} AND role_code='SuperAdmin') AS ok`.execute(db)).rows[0]?.ok;
+  const isSuperAdmin = (await sql<{ ok: boolean }>`SELECT EXISTS(SELECT 1 FROM user_roles ur
+    JOIN users u ON u.id=ur.user_id
+    WHERE ur.user_id=${p.userId} AND u.organization_id=${p.orgId} AND u.is_active
+      AND ur.role_code='SuperAdmin' AND ur.location_id IS NULL) AS ok`.execute(db)).rows[0]?.ok;
   if (!isSuperAdmin) throw new PlatformError('Only a SuperAdmin can restore a backup', 403);
   if (input.confirmation !== 'RESTORE') throw new PlatformError('Type RESTORE to confirm the restore', 400);
   const run = (await sql<{ id: string; status: string; file_name: string | null; sha256: string | null }>`
@@ -541,9 +544,15 @@ export async function restoreBackup(db: Kysely<unknown>, p: Principal | null, id
   }
   const dsn = envValue('DATABASE_URL');
   if (!dsn) throw new PlatformError('DATABASE_URL is not configured', 409);
+  if (path.basename(run.file_name) !== run.file_name) throw new PlatformError('Backup file name is not valid', 409);
   const dumpPath = path.join(backupDirectory(), run.file_name);
-  try { await stat(dumpPath); }
-  catch { throw new PlatformError('Backup file is missing from local storage', 409); }
+  try {
+    const fileInfo = await stat(dumpPath);
+    if (!fileInfo.isFile()) throw new PlatformError('Backup file is missing from local storage', 409);
+  } catch (error) {
+    if (error instanceof PlatformError) throw error;
+    throw new PlatformError('Backup file is missing from local storage', 409);
+  }
   if (run.sha256) {
     let actual: string;
     try { actual = await hashFile(dumpPath); }
@@ -559,7 +568,13 @@ export async function restoreBackup(db: Kysely<unknown>, p: Principal | null, id
     try {
       safety = await runBackup(db, p, 'manual');
     } catch (error) {
-      const reason = error instanceof Error ? error.message : 'unknown error';
+      const reason = sanitize(error instanceof Error ? error.message : 'unknown error', dsn);
+      await auditAuth(db, p, 'backup.restore', 'backup_run', id, null, {
+        status: 'failed', stage: 'safety_backup', file_name: run.file_name, error: reason,
+      });
+      if (error instanceof PlatformError && error.status === 409) {
+        throw new PlatformError(`Restore was not started: ${reason}`, 409);
+      }
       throw new PlatformError(`Safety backup before restore failed; the restore was not started: ${reason}`, 502);
     }
     const result = await runProcess(envValue('PG_RESTORE_BIN') ?? 'pg_restore',

@@ -78,6 +78,11 @@ describe('first-run setup wizard on an empty database', () => {
     const after = await app.inject({ method: 'GET', url: '/api/v1/setup/status' });
     expect(after.json()).toEqual({ needs_setup: false, has_organization: true, has_location: true, has_branding: true, has_admin: true });
     expect((await app.inject({ method: 'POST', url: '/api/v1/setup', headers: { origin: 'http://localhost:80' }, payload })).statusCode).toBe(409);
+    const afterRejected = (await sql<{ organizations: number; locations: number; users: number }>`SELECT
+      (SELECT count(*)::int FROM organizations) AS organizations,
+      (SELECT count(*)::int FROM locations) AS locations,
+      (SELECT count(*)::int FROM users) AS users`.execute(db)).rows[0];
+    expect(afterRejected).toEqual({ organizations: 1, locations: 1, users: 1 });
 
     const rows = await sql<{ org_name: string; location_name: string; location_code: string; location_timezone: string; brand_name: string; email: string; role: string }>`
       SELECT o.name AS org_name, l.name AS location_name, l.code AS location_code, l.timezone AS location_timezone,
@@ -103,6 +108,79 @@ describe('first-run setup wizard on an empty database', () => {
     const branding = await app.inject({ method: 'GET', url: `/api/v1/branding?location_id=${locationId}`, headers: { cookie, origin: 'http://localhost:80' } });
     expect(branding.statusCode).toBe(200);
     expect(branding.json().brand_name).toBe('Test Shop');
+  });
+});
+
+describe('concurrent first-run setup requests', () => {
+  let context: SetupContext | undefined;
+  beforeAll(async () => { context = await startContext('race', false); });
+  afterAll(async () => { if (context) await stopContext(context); });
+
+  it('creates one administrator and rejects the other request with 409', async () => {
+    const { app, db } = context as SetupContext;
+    const payload = (name: string, email: string) => ({
+      display_name: name, email, password: 'setup-test-password', organization_name: 'Race Shop', location_name: 'Counter', location_code: 'RACE',
+    });
+    const responses = await Promise.all([
+      app.inject({ method: 'POST', url: '/api/v1/setup', headers: { origin: 'http://localhost:80' }, payload: payload('Race One', 'race-one@example.test') }),
+      app.inject({ method: 'POST', url: '/api/v1/setup', headers: { origin: 'http://localhost:80' }, payload: payload('Race Two', 'race-two@example.test') }),
+    ]);
+    expect(responses.map(response => response.statusCode).sort()).toEqual([201, 409]);
+    const rejected = responses.find(response => response.statusCode === 409);
+    expect(rejected?.json().error).toContain('Setup is already complete');
+    const counts = (await sql<{ organizations: number; locations: number; users: number; admins: number }>`SELECT
+      (SELECT count(*)::int FROM organizations) AS organizations,
+      (SELECT count(*)::int FROM locations) AS locations,
+      (SELECT count(*)::int FROM users) AS users,
+      (SELECT count(*)::int FROM user_roles WHERE role_code='SuperAdmin') AS admins`.execute(db)).rows[0];
+    expect(counts).toEqual({ organizations: 1, locations: 1, users: 1, admins: 1 });
+    const status = await app.inject({ method: 'GET', url: '/api/v1/setup/status' });
+    expect(status.json()).toEqual({ needs_setup: false, has_organization: true, has_location: true, has_branding: true, has_admin: true });
+  });
+});
+
+describe('first-run setup wizard when a location code is already taken by an archived location', () => {
+  let context: SetupContext | undefined;
+  let orgId = '';
+  let archivedLocationId = '';
+  beforeAll(async () => {
+    context = await startContext('archived', false);
+    const { db } = context;
+    const org = await sql<{ id: string }>`INSERT INTO organizations(name) VALUES ('Existing Shop') RETURNING id`.execute(db);
+    orgId = org.rows[0]?.id ?? '';
+    const location = await sql<{ id: string }>`INSERT INTO locations(organization_id, name, code, timezone, is_active, archived_at)
+      VALUES (${orgId}, 'Old counter', 'MAIN', 'UTC', false, now()) RETURNING id`.execute(db);
+    archivedLocationId = location.rows[0]?.id ?? '';
+  });
+  afterAll(async () => { if (context) await stopContext(context); });
+
+  it('returns a clear 409 without partial rows, then accepts a different code', async () => {
+    const { app, db } = context as SetupContext;
+    const status = await app.inject({ method: 'GET', url: '/api/v1/setup/status' });
+    expect(status.json()).toEqual({ needs_setup: true, has_organization: true, has_location: false, has_branding: false, has_admin: false });
+    const payload = { display_name: 'Archived Admin', email: 'archived-admin@example.test', password: 'setup-test-password' };
+    const taken = await app.inject({ method: 'POST', url: '/api/v1/setup', headers: { origin: 'http://localhost:80' }, payload });
+    expect(taken.statusCode).toBe(409);
+    expect(taken.json().error).toContain('Location code is already in use');
+    const afterTaken = (await sql<{ users: number; branding: number; locations: number; setupAudits: number }>`SELECT
+      (SELECT count(*)::int FROM users) AS users,
+      (SELECT count(*)::int FROM branding_config) AS branding,
+      (SELECT count(*)::int FROM locations) AS locations,
+      (SELECT count(*)::int FROM audit_logs WHERE action IN ('organization.setup','user.bootstrap')) AS "setupAudits"`.execute(db)).rows[0];
+    expect(afterTaken).toEqual({ users: 0, branding: 0, locations: 1, setupAudits: 0 });
+
+    const created = await app.inject({ method: 'POST', url: '/api/v1/setup', headers: { origin: 'http://localhost:80' },
+      payload: { ...payload, location_name: 'New counter', location_code: 'CNT' } });
+    expect(created.statusCode).toBe(201);
+    expect(created.json().organization_id).toBe(orgId);
+    expect(created.json().location_id).not.toBe(archivedLocationId);
+    const location = (await sql<{ name: string; code: string; is_active: boolean }>`SELECT name, code, is_active FROM locations
+      WHERE id=${created.json().location_id}`.execute(db)).rows[0];
+    expect(location).toEqual({ name: 'New counter', code: 'CNT', is_active: true });
+    const orgRow = (await sql<{ name: string }>`SELECT name FROM organizations WHERE id=${orgId}`.execute(db)).rows[0];
+    expect(orgRow).toEqual({ name: 'Existing Shop' });
+    const branding = (await sql<{ brand_name: string }>`SELECT brand_name FROM branding_config WHERE organization_id=${orgId} AND location_id IS NULL`.execute(db)).rows[0];
+    expect(branding).toEqual({ brand_name: 'Existing Shop' });
   });
 });
 

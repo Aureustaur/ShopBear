@@ -34,6 +34,7 @@ let tempRoot = '';
 let backupDirPath = '';
 let remoteRoot = '';
 let restoreLog = '';
+let dumpFailMarker = '';
 let restoreFailMarker = '';
 let restoreListFailMarker = '';
 let tarFailMarker = '';
@@ -41,7 +42,8 @@ let offsiteFailMarker = '';
 const savedEnv: Record<string, string | undefined> = {};
 const ENV_KEYS = ['DATABASE_URL', 'BACKUP_DIR', 'MEDIA_DIR', 'PG_DUMP_BIN', 'PG_RESTORE_BIN', 'TAR_BIN',
   'BACKUP_ENCRYPTION_KEY', 'BACKUP_OFFSITE_BIN', 'BACKUP_OFFSITE_TARGET', 'OPENSSL_BIN', 'FAKE_REMOTE_ROOT',
-  'FAKE_RESTORE_LOG', 'FAKE_RESTORE_FAIL', 'FAKE_RESTORE_LIST_FAIL', 'FAKE_TAR_FAIL', 'FAKE_OFFSITE_FAIL_MARKER'] as const;
+  'FAKE_RESTORE_LOG', 'FAKE_RESTORE_FAIL', 'FAKE_RESTORE_LIST_FAIL', 'FAKE_TAR_FAIL', 'FAKE_OFFSITE_FAIL_MARKER',
+  'FAKE_DUMP_FAIL_MARKER'] as const;
 
 const asAdmin = (options: InjectOptions) => {
   if (!app) throw new Error('App not ready');
@@ -92,6 +94,7 @@ describe('backup completion', () => {
     mkdirSync(binDir, { recursive: true });
     writeFileSync(path.join(mediaDir, 'receipt.txt'), 'receipt-content');
     restoreLog = path.join(tempRoot, 'restore.log');
+    dumpFailMarker = path.join(tempRoot, 'fail-dump');
     restoreFailMarker = path.join(tempRoot, 'fail-restore');
     restoreListFailMarker = path.join(tempRoot, 'fail-restore-list');
     tarFailMarker = path.join(tempRoot, 'fail-tar');
@@ -101,7 +104,7 @@ describe('backup completion', () => {
     const pgRestoreScript = path.join(binDir, 'fake-pg-restore.sh');
     const tarScript = path.join(binDir, 'fake-tar.sh');
     const offsiteScript = path.join(binDir, 'fake-offsite.sh');
-    writeFileSync(pgDumpScript, ['#!/bin/sh', 'out=""', 'while [ "$#" -gt 0 ]; do', '  if [ "$1" = "--file" ]; then out="$2"; shift 2; else shift; fi', 'done', 'printf "FAKE-PG-DUMP-DATA\\n" > "$out"', ''].join('\n'));
+    writeFileSync(pgDumpScript, ['#!/bin/sh', 'out=""', 'while [ "$#" -gt 0 ]; do', '  if [ "$1" = "--file" ]; then out="$2"; shift 2; else shift; fi', 'done', 'if [ -f "$FAKE_DUMP_FAIL_MARKER" ]; then echo "fake dump failed" >&2; exit 1; fi', 'printf "FAKE-PG-DUMP-DATA\\n" > "$out"', ''].join('\n'));
     writeFileSync(pgRestoreScript, [
       '#!/bin/sh',
       'if [ "$1" = "--list" ]; then',
@@ -142,6 +145,7 @@ describe('backup completion', () => {
     process.env.FAKE_RESTORE_LIST_FAIL = restoreListFailMarker;
     process.env.FAKE_TAR_FAIL = tarFailMarker;
     process.env.FAKE_OFFSITE_FAIL_MARKER = offsiteFailMarker;
+    process.env.FAKE_DUMP_FAIL_MARKER = dumpFailMarker;
   });
 
   afterAll(async () => {
@@ -385,5 +389,81 @@ describe('backup completion', () => {
     // Missing sign-in.
     expect((await app?.inject({ method: 'POST', url: `/api/v1/admin/backups/${sourceRun.id}/restore`, headers: { origin: 'http://localhost:80' }, payload: { confirmation: 'RESTORE' } }))?.statusCode).toBe(401);
     expect((await app?.inject({ method: 'GET', url: '/api/v1/admin/alerts' }))?.statusCode).toBe(401);
+  });
+
+  it('blocks restore for missing or changed files, safety backup failures, busy backups, and PIN sessions', async () => {
+    if (!db || !app) throw new Error('Test setup failed');
+    const database = db;
+    const restoreLogText = () => existsSync(restoreLog) ? readFileSync(restoreLog, 'utf8') : '';
+    const runCount = async () => (await sql<{ n: number }>`SELECT count(*)::int AS n FROM backup_runs WHERE organization_id=${organizationId}`.execute(database)).rows[0]?.n ?? 0;
+
+    // A changed backup file is rejected before any safety backup or restore command runs.
+    const source = await asAdmin({ method: 'POST', url: '/api/v1/admin/backups' });
+    expect(source.statusCode).toBe(201);
+    const sourceRun = source.json();
+    const dumpPath = path.join(backupDirPath, sourceRun.file_name);
+    const original = readFileSync(dumpPath);
+    writeFileSync(dumpPath, 'TAMPERED');
+    let beforeRuns = await runCount();
+    let beforeLog = restoreLogText();
+    const tampered = await asAdmin({ method: 'POST', url: `/api/v1/admin/backups/${sourceRun.id}/restore`, payload: { confirmation: 'RESTORE' } });
+    expect(tampered.statusCode).toBe(409);
+    expect(tampered.json().error).toContain('hash does not match');
+    expect(await runCount()).toBe(beforeRuns);
+    expect(restoreLogText()).toBe(beforeLog);
+    writeFileSync(dumpPath, original);
+
+    // A missing backup file is rejected before any safety backup or restore command runs.
+    rmSync(dumpPath, { force: true });
+    beforeRuns = await runCount();
+    beforeLog = restoreLogText();
+    const missing = await asAdmin({ method: 'POST', url: `/api/v1/admin/backups/${sourceRun.id}/restore`, payload: { confirmation: 'RESTORE' } });
+    expect(missing.statusCode).toBe(409);
+    expect(missing.json().error).toContain('missing from local storage');
+    expect(await runCount()).toBe(beforeRuns);
+    expect(restoreLogText()).toBe(beforeLog);
+
+    // A failed safety backup stops the restore and leaves an audit row.
+    const clean = await asAdmin({ method: 'POST', url: '/api/v1/admin/backups' });
+    expect(clean.statusCode).toBe(201);
+    const cleanRun = clean.json();
+    writeFileSync(dumpFailMarker, 'fail');
+    beforeRuns = await runCount();
+    beforeLog = restoreLogText();
+    const failedSafety = await asAdmin({ method: 'POST', url: `/api/v1/admin/backups/${cleanRun.id}/restore`, payload: { confirmation: 'RESTORE' } });
+    expect(failedSafety.statusCode).toBe(502);
+    expect(failedSafety.json().error).toContain('Safety backup before restore failed; the restore was not started');
+    expect(failedSafety.json().error).not.toContain('completion-test');
+    expect(await runCount()).toBe(beforeRuns + 1);
+    expect(restoreLogText()).toBe(beforeLog);
+    const safetyAudit = await sql<{ after: { status: string; stage: string } }>`SELECT after FROM audit_logs
+      WHERE organization_id=${organizationId} AND action='backup.restore' ORDER BY created_at DESC LIMIT 1`.execute(database);
+    expect(safetyAudit.rows[0]?.after).toMatchObject({ status: 'failed', stage: 'safety_backup' });
+    rmSync(dumpFailMarker, { force: true });
+
+    // A running backup blocks the restore with a clear 409 instead of starting a restore.
+    const running = await sql<{ id: string }>`INSERT INTO backup_runs(organization_id, trigger, status, file_name)
+      VALUES (${organizationId}, 'manual', 'running', 'synthetic-running.dump') RETURNING id`.execute(database);
+    try {
+      beforeLog = restoreLogText();
+      const busy = await asAdmin({ method: 'POST', url: `/api/v1/admin/backups/${cleanRun.id}/restore`, payload: { confirmation: 'RESTORE' } });
+      expect(busy.statusCode).toBe(409);
+      expect(busy.json().error).toContain('Restore was not started');
+      expect(busy.json().error).toContain('backup is already running');
+      expect(restoreLogText()).toBe(beforeLog);
+    } finally {
+      await sql`DELETE FROM backup_runs WHERE id=${running.rows[0]?.id}`.execute(database);
+    }
+
+    // A SuperAdmin signed in with a PIN cannot restore; the password session is required.
+    const adminUser = (await sql<{ id: string }>`SELECT id FROM users WHERE email='backup-completion-admin@example.test'`.execute(database)).rows[0];
+    expect(adminUser?.id).toBeTruthy();
+    expect((await asAdmin({ method: 'POST', url: `/api/v1/users/${adminUser?.id}/pin`, payload: { pin: '1234' } })).statusCode).toBe(200);
+    const pinLogin = await app.inject({ method: 'POST', url: '/api/v1/auth/pin', headers: { origin: 'http://localhost:80' }, payload: { pin: '1234' } });
+    expect(pinLogin.statusCode).toBe(200);
+    const pinCookie = String(pinLogin.headers['set-cookie']).split(';')[0] ?? '';
+    const pinRestore = await app.inject({ method: 'POST', url: `/api/v1/admin/backups/${cleanRun.id}/restore`,
+      headers: { cookie: pinCookie, origin: 'http://localhost:80' }, payload: { confirmation: 'RESTORE' } });
+    expect(pinRestore.statusCode).toBe(403);
   });
 });

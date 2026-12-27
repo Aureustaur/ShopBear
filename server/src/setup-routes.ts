@@ -60,11 +60,12 @@ async function setupStatus(db: Kysely<unknown>): Promise<z.infer<typeof statusRe
 export async function registerSetupRoutes(app: FastifyInstance, db: Kysely<unknown>): Promise<void> {
   app.get('/api/v1/setup/status', {
     schema: { summary: 'Check whether first-run setup is needed (no sign-in required)', response: { 200: statusResponse, ...errors } },
-  }, async () => {
+  }, async request => {
     try {
       return await setupStatus(db);
     } catch (error) {
-      throw new PlatformError(error instanceof Error ? `Setup status unavailable: ${error.message}` : 'Setup status unavailable', 503);
+      request.log.error(error, 'Setup status check failed');
+      throw new PlatformError('Setup status unavailable', 503);
     }
   });
 
@@ -96,8 +97,12 @@ export async function registerSetupRoutes(app: FastifyInstance, db: Kysely<unkno
       if (existingLocation) {
         locationId = existingLocation.id;
       } else {
+        const locationCode = input.location_code ?? 'MAIN';
+        const codeTaken = (await sql<{ ok: boolean }>`SELECT EXISTS(SELECT 1 FROM locations
+          WHERE organization_id=${orgId} AND code=${locationCode}) AS ok`.execute(trx)).rows[0]?.ok;
+        if (codeTaken) throw new PlatformError('Location code is already in use. Choose another code.', 409);
         const insertedLocation = (await sql<{ id: string }>`INSERT INTO locations(organization_id, name, code, timezone)
-          VALUES (${orgId}, ${input.location_name ?? 'Main location'}, ${input.location_code ?? 'MAIN'}, ${input.location_timezone ?? 'UTC'})
+          VALUES (${orgId}, ${input.location_name ?? 'Main location'}, ${locationCode}, ${input.location_timezone ?? 'UTC'})
           RETURNING id`.execute(trx)).rows[0];
         if (!insertedLocation) throw new Error('Could not create the first location');
         locationId = insertedLocation.id;

@@ -102,6 +102,11 @@ type VendorBill = {
   entered_by: string | null; entered_at: string; voided: boolean; void_reason: string | null;
 };
 type VendorBills = { location_id: string; bills: VendorBill[]; notes: string[] };
+type HistoricalVendorBills = {
+  location_id: string; as_of: string; total_owed: string; notes: string[];
+  bills: { id: string; vendor_id: string; vendor_name: string; bill_date: string; due_date: string | null;
+    bill_number: string | null; amount: string; paid: string; balance: string }[];
+};
 type VendorBillPayment = {
   id: string; location_id: string; bill_id: string; bill_date: string; vendor_name: string; payment_date: string;
   amount: string; note: string | null; entered_by: string | null; entered_at: string;
@@ -398,6 +403,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [liabilities, setLiabilities] = useState<LiabilityBalances | null>(null);
   const [balanceSheet, setBalanceSheet] = useState<BalanceSheet | null>(null);
   const [historicalExpenses, setHistoricalExpenses] = useState<HistoricalExpenses | null>(null);
+  const [historicalVendorBills, setHistoricalVendorBills] = useState<HistoricalVendorBills | null>(null);
   const [opening, setOpening] = useState<BalanceSheetOpening | null>(null);
   const [openingLoading, setOpeningLoading] = useState(false);
   const [openingError, setOpeningError] = useState<string | null>(null);
@@ -889,7 +895,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   async function loadReports() {
     if (!locationId) return;
     await run(async () => {
-      const [p, a, t, f, c, e, s, d, r, activity, age, liability, balance, history] = await Promise.all([
+      const [p, a, t, f, c, e, s, d, r, activity, age, liability, balance, history, historicalBills] = await Promise.all([
         request<Pnl>(`/api/v1/reports/pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<Pnl>(`/api/v1/reports/accrual-pnl?location_id=${locationId}&from=${from}&to=${to}`),
         request<TaxReport>(`/api/v1/reports/tax-liability?location_id=${locationId}&from=${from}&to=${to}`),
@@ -904,8 +910,9 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
         request<LiabilityBalances>(`/api/v1/reports/liability-balances?location_id=${locationId}&as_of=${asOf}`),
         request<BalanceSheet>(`/api/v1/reports/balance-sheet?location_id=${locationId}&as_of=${asOf}`),
         request<HistoricalExpenses>(`/api/v1/reports/expense-history?location_id=${locationId}&from=${from}&to=${to}&as_of=${asOf}`),
+        request<HistoricalVendorBills>(`/api/v1/reports/historical-vendor-bills?location_id=${encodeURIComponent(locationId)}&as_of=${encodeURIComponent(asOf)}`),
       ]);
-      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e); setStoreCredit(s); setCustomerDeposits(d); setReceivables(r); setTaxActivity(activity); setInvoiceAge(age); setLiabilities(liability); setBalanceSheet(balance); setHistoricalExpenses(history);
+      setPnl(p); setAccrualPnl(a); setTax(t); setFilings(f); setCashFlow(c); setEcommerce(e); setStoreCredit(s); setCustomerDeposits(d); setReceivables(r); setTaxActivity(activity); setInvoiceAge(age); setLiabilities(liability); setBalanceSheet(balance); setHistoricalExpenses(history); setHistoricalVendorBills(historicalBills);
       setValuation(await request<Valuation>(`/api/v1/reports/inventory-valuation?location_id=${locationId}&as_of=${asOf}`));
     });
   }
@@ -1519,6 +1526,20 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <dt>Check line (assets minus liabilities minus equity)</dt><dd>{balanceSheet.check}</dd>
           </dl>
           <p>{balanceSheet.notes.join(' ')}</p>
+        </section>}
+        {historicalVendorBills && historicalVendorBills.location_id === locationId && <section aria-label="Historical vendor bill balances">
+          <h3>Historical vendor bill balances</h3>
+          <p>Recorded as of {historicalVendorBills.as_of}.</p>
+          <dl><dt>Total owed</dt><dd>{historicalVendorBills.total_owed}</dd></dl>
+          {historicalVendorBills.bills.length === 0 ? <p>No vendor bills are included as of this date.</p> :
+            <div className="table-wrap" role="region" aria-label="Historical vendor bill balances table" tabIndex={0}><table>
+              <thead><tr><th>Bill date</th><th>Vendor</th><th>Due date</th><th>Bill number</th><th>Amount</th><th>Paid</th><th>Balance</th></tr></thead>
+              <tbody>{historicalVendorBills.bills.map(bill => <tr key={bill.id}>
+                <td>{bill.bill_date}</td><td>{bill.vendor_name}</td><td>{bill.due_date ?? '-'}</td><td>{bill.bill_number ?? '-'}</td>
+                <td>{bill.amount}</td><td>{bill.paid}</td><td>{bill.balance}</td>
+              </tr>)}</tbody>
+            </table></div>}
+          <p>{historicalVendorBills.notes.join(' ')}</p>
         </section>}
         {historicalExpenses && historicalExpenses.location_id === locationId && <section aria-label="Historical expenses">
           <h3>Historical expenses</h3>

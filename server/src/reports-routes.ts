@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import { createManualEntry, manualAccountCodes, manualAccountsQuery, manualAccountsReport, manualEntriesReport, manualEntryInput, manualReversalInput, reverseManualEntry } from './manual-accounting.js';
-import { balanceSheetCsv, bankAccountInput, bankAccountVoidInput, bankAccountsReport, bankReconciliationInput, bankReconciliationVoidInput, bankReconciliationsReport, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createBankAccount, createBankReconciliation, createFixedAsset, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, fixedAssetInput, fixedAssetVoidInput, fixedAssetsReport, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidBankAccount, voidBankReconciliation, voidFixedAsset, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
+import { historicalVendorBillsQuery, historicalVendorBillsReport, balanceSheetCsv, bankAccountInput, bankAccountVoidInput, bankAccountsReport, bankReconciliationInput, bankReconciliationVoidInput, bankReconciliationsReport, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createBankAccount, createBankReconciliation, createFixedAsset, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, fixedAssetInput, fixedAssetVoidInput, fixedAssetsReport, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidBankAccount, voidBankReconciliation, voidFixedAsset, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
@@ -170,6 +170,13 @@ const vendorBillRow = obj({
 const vendorBillsResponse = obj({
   location_id: id, bills: arrayOf(vendorBillRow), notes: arrayOf(str),
 }, ['location_id', 'bills', 'notes']);
+const historicalVendorBillRow = obj({
+  id, vendor_id: id, vendor_name: str, bill_date: dateString, due_date: { type: ['string', 'null'] },
+  bill_number: { type: ['string', 'null'] }, amount: numericString, paid: numericString, balance: numericString,
+}, ['id', 'vendor_id', 'vendor_name', 'bill_date', 'due_date', 'bill_number', 'amount', 'paid', 'balance']);
+const historicalVendorBillsResponse = obj({
+  location_id: id, as_of: dateString, bills: arrayOf(historicalVendorBillRow), total_owed: numericString, notes: arrayOf(str),
+}, ['location_id', 'as_of', 'bills', 'total_owed', 'notes']);
 const vendorBillBody = obj({
   bill_date: dateString, due_date: dateString, vendor_id: id,
   bill_number: { type: 'string', maxLength: 100 },
@@ -486,6 +493,8 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   app.post('/api/v1/reports/sales-tax-remittances/:id/void', {
     schema: { summary: 'Void a sales tax remittance (manager only)', params, body: taxRemittanceVoidBody, response: result(taxRemittanceRow, 201) },
   }, async (request, reply) => reply.code(201).send(await voidSalesTaxRemittance(db, actorOf(request), parsedId(request), salesTaxRemittanceVoidInput.parse(request.body).reason)));
+  app.get('/api/v1/reports/historical-vendor-bills', { schema: { summary: 'Historical vendor bill balances as of a date', querystring: valuationQuerySchema, response: result(historicalVendorBillsResponse) } }, async request =>
+    historicalVendorBillsReport(db, actorOf(request), historicalVendorBillsQuery.parse(request.query)));
   app.get('/api/v1/reports/vendor-bills', { schema: { summary: 'Vendor bills owed for a location with paid and open balances', querystring: obj({ location_id: id }, ['location_id']), response: result(vendorBillsResponse) } }, async request =>
     vendorBillsReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query)));
   app.post('/api/v1/reports/vendor-bills', {

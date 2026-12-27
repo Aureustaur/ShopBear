@@ -2,13 +2,16 @@ import { sql, type Kysely } from 'kysely';
 import { z } from 'zod';
 import { auditAuth, requirePermission, type Principal } from './auth.js';
 import { PlatformError, getBranding, uuid } from './platform.js';
-import { csvCell, inventoryValuation, invoiceReceivablesReport, liabilityBalancesReport, taxActivityReport, type ValuationQuery } from './reports.js';
+import { csvCell, inventoryValuation, invoiceReceivablesReport, liabilityBalancesReport, taxActivityReport, valuationQuery, type ValuationQuery } from './reports.js';
 import { reportPdf, type PdfSection } from './report-pdf.js';
 
 type Row = Record<string, unknown>;
 
 export const balanceSheetOpeningQuery = z.object({ location_id: uuid }).strict();
 export type BalanceSheetOpeningQuery = z.infer<typeof balanceSheetOpeningQuery>;
+export const historicalVendorBillsQuery = valuationQuery.extend({
+  as_of: valuationQuery.shape.as_of.unwrap().refine(value => !value.startsWith('0000-'), 'Use a valid date').optional(),
+});
 
 const isoDate = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date as YYYY-MM-DD')
   .refine(value => {
@@ -367,6 +370,41 @@ export async function vendorBillsReport(db: Kysely<unknown>, p: Principal | null
     WHERE b.organization_id=${actor.orgId} AND b.location_id=${q.location_id}
     ORDER BY b.bill_date, b.entered_at, b.id`.execute(db)).rows;
   return { location_id: q.location_id, bills: rows.map(withBillBalances), notes: BILL_NOTES };
+}
+
+export async function historicalVendorBillsReport(db: Kysely<unknown>, p: Principal | null, q: z.infer<typeof historicalVendorBillsQuery>): Promise<Row> {
+  const actor = await access(db, p, 'reports.read', q.location_id);
+  const date = (await sql<{ as_of: string }>`SELECT COALESCE(${q.as_of ?? null}::date, CURRENT_DATE)::text AS as_of`.execute(db)).rows[0]?.as_of;
+  if (!date) throw new Error('As-of date not returned');
+  const rows = (await sql<Row & { total_owed: string }>`WITH balances AS (
+    SELECT b.id, b.vendor_id, v.name AS vendor_name, b.bill_date, b.due_date, b.bill_number, b.amount,
+      COALESCE((SELECT sum(p.amount) FROM vendor_bill_payments p
+        WHERE p.organization_id=b.organization_id AND p.location_id=b.location_id AND p.bill_id=b.id
+          AND p.payment_date <= ${date}::date AND p.entered_at::date <= ${date}::date
+          AND NOT EXISTS (SELECT 1 FROM vendor_bill_payment_voids pv
+            WHERE pv.organization_id=p.organization_id AND pv.location_id=p.location_id AND pv.payment_id=p.id
+              AND pv.created_at::date <= ${date}::date)), 0) AS paid
+    FROM vendor_bills b
+    JOIN vendors v ON v.organization_id=b.organization_id AND v.id=b.vendor_id
+    WHERE b.organization_id=${actor.orgId} AND b.location_id=${q.location_id}
+      AND b.bill_date <= ${date}::date AND b.entered_at::date <= ${date}::date
+      AND NOT EXISTS (SELECT 1 FROM vendor_bill_voids bv
+        WHERE bv.organization_id=b.organization_id AND bv.location_id=b.location_id AND bv.bill_id=b.id
+          AND bv.created_at::date <= ${date}::date)
+  ) SELECT id, vendor_id, vendor_name, bill_date::text AS bill_date, due_date::text AS due_date, bill_number,
+      amount::numeric(30,2)::text AS amount, paid::numeric(30,2)::text AS paid,
+      (amount - paid)::numeric(30,2)::text AS balance,
+      sum(amount - paid) OVER ()::numeric(30,2)::text AS total_owed
+    FROM balances ORDER BY bill_date, id`.execute(db)).rows;
+  return { location_id: q.location_id, as_of: date,
+    bills: rows.map(({ total_owed: _total, ...bill }) => bill), total_owed: rows[0]?.total_owed ?? '0.00',
+    notes: [
+      'Bills and payments are included only when both their dated and saved dates are on or before the selected date. Voids apply from their saved date.',
+      'This shows recorded bills, not everything owed. Vendor names are current, not historical.',
+      'Dates use the database session time zone. Saved timestamps use the start of the database operation, not its commit time; late commits can change past results.',
+      'The existing balance sheet excludes all currently voided bills and payments, so its accounts payable can differ from this historical report.',
+      'Manual accounting entries are separate and are not included. This is not a complete balance sheet.',
+    ] };
 }
 
 export async function createVendorBill(db: Kysely<unknown>, p: Principal | null, location: string, input: VendorBillInput): Promise<Row> {

@@ -685,8 +685,7 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
-    await migrate(db, 'down');
-    await migrate(db, 'down');
+    for (let i = 0; i < 13; i++) await migrate(db, 'down');
     const journal = await sql<{ entries: string | null; lines: string | null }>`SELECT to_regclass('journal_entries')::text AS entries,
       to_regclass('journal_lines')::text AS lines`.execute(db);
     expect(journal.rows[0]).toEqual({ entries: null, lines: null });

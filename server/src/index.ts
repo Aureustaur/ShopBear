@@ -4,6 +4,8 @@ import { createDatabase } from './database.js';
 import { startBackupScheduler } from './backups.js';
 import { startInvoiceEmailScheduler } from './invoice-delivery.js';
 import { startRecurringExpenseScheduler } from './expenses.js';
+import { startCommerceSyncScheduler } from './commerce-sync.js';
+import { startLedgerPostingScheduler } from './ledger.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -13,7 +15,12 @@ async function main(): Promise<void> {
     const stopScheduler = startBackupScheduler(db);
     const stopEmailScheduler = startInvoiceEmailScheduler(db);
     const stopRecurringScheduler = startRecurringExpenseScheduler(db);
-    app.addHook('onClose', async () => { stopScheduler(); stopEmailScheduler(); stopRecurringScheduler(); await db.destroy(); });
+    const stopCommerceScheduler = startCommerceSyncScheduler(db);
+    const stopLedgerScheduler = startLedgerPostingScheduler(db);
+    app.addHook('onClose', async () => {
+      stopScheduler(); stopEmailScheduler(); stopRecurringScheduler(); stopCommerceScheduler(); stopLedgerScheduler();
+      await db.destroy();
+    });
     await app.listen({ host: config.HOST, port: config.PORT });
 
     const shutdown = async () => {

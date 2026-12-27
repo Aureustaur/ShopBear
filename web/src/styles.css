@@ -721,6 +721,108 @@ tbody tr:hover {
   background: var(--sb-accent-soft);
 }
 
+.alerts-table {
+  table-layout: fixed;
+  min-width: 760px;
+}
+
+.alerts-table th:nth-child(1),
+.alerts-table td:nth-child(1) { width: 14%; }
+
+.alerts-table th:nth-child(2),
+.alerts-table td:nth-child(2) { width: 17%; }
+
+.alerts-table th:nth-child(3),
+.alerts-table td:nth-child(3) { width: 25%; }
+
+.alerts-table th:nth-child(4),
+.alerts-table td:nth-child(4) { width: 30%; }
+
+.alerts-table th:nth-child(5),
+.alerts-table td:nth-child(5) { width: 14%; }
+
+.alerts-table td {
+  overflow-wrap: anywhere;
+}
+
+.alert-deliveries {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.alert-deliveries li {
+  display: grid;
+  gap: 2px;
+}
+
+.alert-delivery-status {
+  font-weight: 650;
+}
+
+.alert-delivery-status.is-sent { color: var(--brand-success); }
+.alert-delivery-status.is-failed { color: var(--brand-danger); }
+.alert-delivery-status.is-pending,
+.alert-delivery-status.is-sending { color: var(--brand-warning); }
+
+.alert-delivery-error {
+  color: var(--brand-muted);
+  font-size: 0.82rem;
+}
+
+@media (max-width: 700px) {
+  .alerts-table {
+    min-width: 0;
+    table-layout: auto;
+  }
+
+  .alerts-table thead {
+    display: none;
+  }
+
+  .alerts-table,
+  .alerts-table tbody,
+  .alerts-table tr,
+  .alerts-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .alerts-table tr {
+    padding: 10px 0;
+    border-bottom: var(--sb-border-width) solid var(--sb-border);
+  }
+
+  .alerts-table tr:last-child {
+    border-bottom: 0;
+  }
+
+  .alerts-table tbody tr:hover {
+    background: transparent;
+  }
+
+  .alerts-table td,
+  .alerts-table th:nth-child(n),
+  .alerts-table td:nth-child(n) {
+    width: auto;
+    padding: 4px 12px;
+    border-bottom: 0;
+  }
+
+  .alerts-table td::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 2px;
+    color: var(--brand-muted);
+    font-size: 0.72rem;
+    font-weight: 750;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+}
+
 @media (max-width: 850px) {
   .layout,
   .customer-layout {

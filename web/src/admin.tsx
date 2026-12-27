@@ -169,9 +169,11 @@ export function Admin({ canManage, request, onBusyChange }: {
   }
 
   return (
-    <section aria-labelledby="admin-heading">
-      <h1 id="admin-heading">Admin console</h1>
-      <p>Backup status, backup settings, and system health for this server.</p>
+    <main className="page" aria-labelledby="admin-heading">
+      <div className="page-heading">
+        <h1 id="admin-heading">Admin console</h1>
+        <p>Backup status, backup settings, and system health for this server.</p>
+      </div>
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       <div className="toolbar">
@@ -182,15 +184,19 @@ export function Admin({ canManage, request, onBusyChange }: {
       {alerts.some(item => item.acknowledged_at === null) && <section className="panel" aria-labelledby="alerts-heading">
         <h2 id="alerts-heading">Alerts</h2>
         <p>Unacknowledged backup, restore, and commerce sync problems. Set <code>ALERT_EMAIL_TO</code> or <code>ALERT_WEBHOOK_URL</code> to also send alerts by email or webhook, then acknowledge the alert.</p>
-        <div className="table-wrap"><table>
+        <div className="table-wrap"><table className="alerts-table">
           <thead><tr><th>Created</th><th>Kind</th><th>Message</th><th>Delivery</th>{canManage && <th>Actions</th>}</tr></thead>
           <tbody>{alerts.filter(item => item.acknowledged_at === null).map(item => <tr key={item.id}>
-            <td>{new Date(item.created_at).toLocaleString()}</td>
-            <td>{item.kind}</td>
-            <td>{item.message}</td>
-            <td>{item.deliveries.length === 0 ? 'No channels configured' : item.deliveries.map(delivery =>
-              `${delivery.channel}: ${delivery.status}${delivery.attempts > 0 ? ` (${delivery.attempts} attempts)` : ''}${delivery.last_error ? ` - ${delivery.last_error}` : ''}`).join('; ')}</td>
-            {canManage && <td><button type="button" className="secondary" disabled={busy} onClick={() => void acknowledge(item)}>Acknowledge</button></td>}
+            <td data-label="Created">{new Date(item.created_at).toLocaleString()}</td>
+            <td data-label="Kind">{item.kind}</td>
+            <td data-label="Message">{item.message}</td>
+            <td data-label="Delivery">{item.deliveries.length === 0 ? 'No channels configured' : <ul className="alert-deliveries">
+              {item.deliveries.map(delivery => <li key={delivery.channel}>
+                <span><span className={`alert-delivery-status is-${delivery.status}`}>{delivery.channel}: {delivery.status}</span>{delivery.attempts > 0 ? ` (${delivery.attempts} ${delivery.attempts === 1 ? 'attempt' : 'attempts'})` : ''}</span>
+                {delivery.last_error && <span className="alert-delivery-error">{delivery.last_error}</span>}
+              </li>)}
+            </ul>}</td>
+            {canManage && <td data-label="Actions"><button type="button" className="secondary" disabled={busy} onClick={() => void acknowledge(item)}>Acknowledge</button></td>}
           </tr>)}</tbody>
         </table></div>
       </section>}
@@ -286,6 +292,6 @@ export function Admin({ canManage, request, onBusyChange }: {
           </tr>)}</tbody>
         </table></div>}
       </section>
-    </section>
+    </main>
   );
 }

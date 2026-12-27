@@ -7,6 +7,7 @@ import {
   advanceOrderInput, commerceWebhookInput, returnOrderInput, listFulfillmentQuery, orderStatuses, validSignature, webhookSecret,
   listFulfillmentOrders, getFulfillmentOrder, advanceFulfillmentOrder, returnFulfillmentOrder, receiveCommerceWebhook,
 } from './fulfillment.js';
+import { shippingLabelPage } from './commerce-sync.js';
 
 const obj = (properties: Record<string, unknown>, required: string[] = [], additionalProperties = false) => ({ type: 'object', properties, required, additionalProperties });
 const str = { type: 'string' };
@@ -30,7 +31,9 @@ const orderResponse = obj({
   id, organization_id: id, location_id: id, source: str, external_id: str,
   status: { type: 'string', enum: statusEnum }, customer_name: str, currency_code: str, total: numericString,
   received_at: timestamp, shipped_at: nullableTimestamp, created_at: timestamp, updated_at: timestamp, returned_at: nullableTimestamp,
-}, ['id', 'organization_id', 'location_id', 'source', 'external_id', 'status', 'customer_name', 'currency_code', 'total', 'received_at', 'shipped_at', 'created_at', 'updated_at', 'returned_at'], true);
+  carrier: nullableString, tracking_number: nullableString, shipment_note: nullableString, shipment_created_at: nullableTimestamp,
+}, ['id', 'organization_id', 'location_id', 'source', 'external_id', 'status', 'customer_name', 'currency_code', 'total', 'received_at',
+  'shipped_at', 'created_at', 'updated_at', 'returned_at', 'carrier', 'tracking_number', 'shipment_note', 'shipment_created_at'], true);
 const orderListResponse = obj({
   ...orderResponse.properties, line_count: { type: 'integer' },
 }, [...(orderResponse.required as string[]), 'line_count'], true);
@@ -62,7 +65,11 @@ const webhookResponse = obj({ ...orderDetailResponse.properties, duplicate: { ty
 const webhookParams = obj({ source: { type: 'string', pattern: '^[a-z0-9][a-z0-9_-]{0,39}$' } }, ['source']);
 
 const listQuery = obj({ location_id: id, status: { type: 'string', enum: ['open', ...statusEnum, 'all'] } }, ['location_id']);
-const advanceBody = obj({ to: { type: 'string', enum: ['picking', 'packed', 'shipped', 'cancelled'] } }, ['to']);
+const advanceBody = obj({
+  to: { type: 'string', enum: ['picking', 'packed', 'shipped', 'cancelled'] },
+  carrier: { type: 'string', minLength: 1, maxLength: 100 }, tracking_number: { type: 'string', minLength: 1, maxLength: 200 },
+  note: { type: 'string', minLength: 1, maxLength: 4000 },
+}, ['to']);
 const returnBody = obj({ note: { type: ['string', 'null'], maxLength: 4000 } }, []);
 
 export async function registerFulfillmentRoutes(app: FastifyInstance, db: Kysely<unknown>): Promise<void> {
@@ -119,8 +126,25 @@ export async function registerFulfillmentRoutes(app: FastifyInstance, db: Kysely
     schema: { summary: 'Advance an online order to picking, packed, shipped, or cancelled', params, querystring: obj({ location_id: id }, ['location_id']), body: advanceBody, response: result(orderDetailResponse) },
   }, async request => {
     const location = z.object({ location_id: uuid }).parse(request.query).location_id;
-    const body = advanceOrderInput.parse(request.body);
-    return advanceFulfillmentOrder(db, actorOf(request), location, parsedId(request), body.to);
+    const body = advanceOrderInput.parse(request.body ?? {});
+    return advanceFulfillmentOrder(db, actorOf(request), location, parsedId(request), body);
+  });
+  app.get('/api/v1/fulfillment/orders/:id/shipping-label', {
+    schema: {
+      summary: 'View a print-ready white-label shipping label for a shipped order with carrier and tracking details',
+      params, querystring: obj({ location_id: id }, ['location_id']),
+      response: { 200: { type: 'string', description: 'Printable HTML shipping label' }, ...errors },
+    },
+  }, async (request, reply) => {
+    const location = z.object({ location_id: uuid }).parse(request.query).location_id;
+    const { html, filename, csp } = await shippingLabelPage(db, actorOf(request), location, parsedId(request));
+    return reply
+      .header('Content-Type', 'text/html; charset=utf-8')
+      .header('Content-Disposition', `inline; filename="${filename}"`)
+      .header('Content-Security-Policy', csp)
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Cache-Control', 'private, no-store')
+      .send(html);
   });
   app.post('/api/v1/fulfillment/orders/:id/return', {
     schema: { summary: 'Mark a shipped online order returned and restock its shipped items once', params, querystring: obj({ location_id: id }, ['location_id']), body: returnBody, response: result(orderDetailResponse) },

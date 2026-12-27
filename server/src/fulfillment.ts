@@ -3,6 +3,7 @@ import { sql, type Kysely, type Transaction } from 'kysely';
 import { z } from 'zod';
 import { auditAuth, orgId, requirePermission, type Principal } from './auth.js';
 import { reserveOnlineOrderStock, releaseOnlineOrderReservations, shipOnlineOrderStock, returnOnlineOrderStock } from './inventory.js';
+import { enqueueTrackingUpdate } from './commerce-sync.js';
 import { PlatformError, uuid } from './platform.js';
 
 type DB = Kysely<unknown> | Transaction<unknown>;
@@ -42,7 +43,13 @@ export type CommerceWebhookInput = z.infer<typeof commerceWebhookInput>;
 
 export const fulfillmentStatusFilter = z.enum(['open', ...orderStatuses, 'all']);
 export const listFulfillmentQuery = z.object({ location_id: uuid, status: fulfillmentStatusFilter.optional() }).strict();
-export const advanceOrderInput = z.object({ to: z.enum(['picking', 'packed', 'shipped', 'cancelled']) }).strict();
+export const advanceOrderInput = z.object({
+  to: z.enum(['picking', 'packed', 'shipped', 'cancelled']),
+  carrier: z.string().trim().min(1).max(100).optional(),
+  tracking_number: z.string().trim().min(1).max(200).optional(),
+  note: z.string().trim().min(1).max(4000).optional(),
+}).strict();
+export type AdvanceOrderInput = z.infer<typeof advanceOrderInput>;
 export const returnOrderInput = z.object({ note: z.string().trim().max(4000).nullable().optional() }).strict();
 
 export function webhookSecret(): string | null {
@@ -68,7 +75,11 @@ async function access(db: DB, p: Principal | null, permission: string, location:
 
 const orderColumns = sql`o.id, o.organization_id, o.location_id, o.source, o.external_id, o.status, o.customer_name,
   o.currency_code, o.total::text AS total, o.received_at, o.shipped_at, o.created_at, o.updated_at,
-  (SELECT r.created_at FROM online_order_returns r WHERE r.organization_id=o.organization_id AND r.order_id=o.id) AS returned_at`;
+  (SELECT r.created_at FROM online_order_returns r WHERE r.organization_id=o.organization_id AND r.order_id=o.id) AS returned_at,
+  (SELECT s.carrier FROM online_order_shipments s WHERE s.organization_id=o.organization_id AND s.order_id=o.id) AS carrier,
+  (SELECT s.tracking_number FROM online_order_shipments s WHERE s.organization_id=o.organization_id AND s.order_id=o.id) AS tracking_number,
+  (SELECT s.note FROM online_order_shipments s WHERE s.organization_id=o.organization_id AND s.order_id=o.id) AS shipment_note,
+  (SELECT s.created_at FROM online_order_shipments s WHERE s.organization_id=o.organization_id AND s.order_id=o.id) AS shipment_created_at`;
 
 async function orderById(db: DB, org: string, id: string, location?: string): Promise<Row | null> {
   const row = (await sql<Row>`SELECT ${orderColumns} FROM online_orders o
@@ -112,8 +123,21 @@ export async function getFulfillmentOrder(db: Kysely<unknown>, p: Principal | nu
   return orderDetail(db, actor.orgId, id, location);
 }
 
-export async function advanceFulfillmentOrder(db: Kysely<unknown>, p: Principal | null, location: string, id: string, to: OrderStatus): Promise<Row> {
+export async function advanceFulfillmentOrder(db: Kysely<unknown>, p: Principal | null, location: string, id: string, input: AdvanceOrderInput): Promise<Row> {
   const actor = await access(db, p, 'fulfillment.write', location);
+  const to = input.to;
+  const carrier = input.carrier ?? null;
+  const trackingNumber = input.tracking_number ?? null;
+  const shipmentNote = input.note ?? null;
+  if (to !== 'shipped' && (carrier || trackingNumber || shipmentNote)) {
+    throw new PlatformError('Add carrier and tracking details only when marking an order shipped', 400);
+  }
+  if (to === 'shipped' && Boolean(carrier) !== Boolean(trackingNumber)) {
+    throw new PlatformError('Enter both a carrier and a tracking number, or leave both empty', 400);
+  }
+  if (to === 'shipped' && shipmentNote && !carrier) {
+    throw new PlatformError('Add a carrier and tracking number to save a shipment note', 400);
+  }
   return db.transaction().execute(async trx => {
     const current = (await sql<{ id: string; status: OrderStatus }>`SELECT id, status FROM online_orders
       WHERE organization_id=${actor.orgId} AND location_id=${location} AND id=${id} FOR UPDATE`.execute(trx)).rows[0];
@@ -137,6 +161,17 @@ export async function advanceFulfillmentOrder(db: Kysely<unknown>, p: Principal 
     const event = (await sql<Row>`INSERT INTO online_order_events(organization_id,location_id,order_id,from_status,to_status,actor_user_id,actor_type)
       VALUES (${actor.orgId},${location},${id},${current.status},${to},${actor.userId},${actor.kind === 'session' ? 'user' : 'api_key'}) RETURNING id`.execute(trx)).rows[0];
     await auditAuth(trx, actor, 'fulfillment.advance', 'online_order', id, location, { from: current.status, to, event_id: event?.id });
+    if (to === 'shipped' && carrier && trackingNumber) {
+      const shipment = (await sql<{ id: string }>`INSERT INTO online_order_shipments(organization_id, location_id, order_id, carrier, tracking_number, note, actor_user_id, actor_type)
+        VALUES (${actor.orgId}, ${location}, ${id}, ${carrier}, ${trackingNumber}, ${shipmentNote}, ${actor.kind === 'session' ? actor.userId : null}, ${actor.kind === 'session' ? 'user' : 'api_key'})
+        RETURNING id`.execute(trx)).rows[0];
+      if (!shipment) throw new Error('Shipment save failed');
+      await auditAuth(trx, actor, 'fulfillment.shipment.create', 'online_order', id, location, {
+        shipment_id: shipment.id, carrier, tracking_number: trackingNumber,
+      });
+      // Queue the outbound tracking event in this same transaction when a connector is enabled.
+      await enqueueTrackingUpdate(trx, actor.orgId, location, id, actor.kind === 'session' ? actor.userId : null);
+    }
     return orderDetail(trx, actor.orgId, id, location);
   });
 }

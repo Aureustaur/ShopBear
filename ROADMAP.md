@@ -2,6 +2,31 @@
 
 Baseline: **`v0.1.0`** (aligned with [SPEC.md](SPEC.md)).
 
+## Remaining work plan (in progress)
+
+These are the last open items from the phases below. Each is built as its own vertical slice with tests and notes.
+
+- [ ] Balance sheet and accounting follow-ups
+  - [ ] Fixed asset depreciation (straight-line) and disposal records
+  - [ ] Bank statement lines and matching against recorded bank journal entries
+  - [ ] Multi-currency: per-location base currency and exchange rates, with converted e-commerce revenue totals
+  - [ ] Tax filing form layouts and e-filing submission records with export
+  - [ ] Automatic ledger postings from system records, opening balance import, and trial balance
+  - [ ] Period close also locks automatic ledger postings (source records are still not frozen)
+- [ ] E-commerce sync completion
+  - [ ] Per-location store connector settings
+  - [ ] Outbound sync queue with HMAC signing and retries (stock and tracking updates)
+  - [ ] Shipping and tracking details with a printable shipping label
+- [ ] Backups and admin completion
+  - [ ] Media and receipt file backups
+  - [ ] Multiple offsite targets
+  - [ ] Restore verification, restore from the admin console, and failure alerts
+  - [ ] First-run setup wizard
+- [ ] Inter-location stock transfers with in-transit state and receiving
+- [ ] Supplier price and stock adapters
+- [ ] Small fixes: unused variable lint error and browser check of the period close screen
+- [ ] Final docs, changelog, and full checks
+
 ## Phase 1 — Core Operations
 
 - [x] Multi-location PostgreSQL schema, Kysely migrations, and append-only audit logs

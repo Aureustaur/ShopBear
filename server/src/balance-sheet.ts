@@ -397,7 +397,7 @@ export async function historicalVendorBillsReport(db: Kysely<unknown>, p: Princi
       sum(amount - paid) OVER ()::numeric(30,2)::text AS total_owed
     FROM balances ORDER BY bill_date, id`.execute(db)).rows;
   return { location_id: q.location_id, as_of: date,
-    bills: rows.map(({ total_owed: _total, ...bill }) => bill), total_owed: rows[0]?.total_owed ?? '0.00',
+    bills: rows.map(row => Object.fromEntries(Object.entries(row).filter(([key]) => key !== 'total_owed'))), total_owed: rows[0]?.total_owed ?? '0.00',
     notes: [
       'Bills and payments are included only when both their dated and saved dates are on or before the selected date. Voids apply from their saved date.',
       'This shows recorded bills, not everything owed. Vendor names are current, not historical.',

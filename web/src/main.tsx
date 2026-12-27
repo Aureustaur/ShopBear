@@ -356,8 +356,57 @@ function UserAdmin({ locations, session }: { locations: Location[]; session: Ses
   </section>;
 }
 
+type SetupStatus = { needs_setup: boolean; has_organization: boolean; has_location: boolean; has_branding: boolean; has_admin: boolean };
+
+function SetupWizard({ status, request, onDone }: { status: SetupStatus; request: <T>(url: string, init?: RequestInit) => Promise<T>; onDone: (email: string) => void }) {
+  const [organizationName, setOrganizationName] = useState('');
+  const [locationName, setLocationName] = useState('');
+  const [locationCode, setLocationCode] = useState('MAIN');
+  const [locationTimezone, setLocationTimezone] = useState('UTC');
+  const [displayName, setDisplayName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true); setError('');
+    try {
+      await request('/api/v1/setup', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(status.has_organization ? {} : { organization_name: organizationName || 'ShopBear' }),
+          ...(status.has_location ? {} : { location_name: locationName || 'Main location', location_code: locationCode || 'MAIN', location_timezone: locationTimezone || 'UTC' }),
+          display_name: displayName, email, password,
+        }),
+      });
+      onDone(email);
+    } catch (reason) { setError(message(reason)); }
+    finally { setBusy(false); }
+  }
+  return <>
+    <h1>Set up your shop</h1>
+    <p>Create the first administrator. You can add more users and locations after you sign in.</p>
+    {error && <p className="alert error" role="alert">{error}</p>}
+    <form className="location-form" onSubmit={(event) => void submit(event)} aria-label="First-run setup">
+      {!status.has_organization && <label className="field">Shop name<input required maxLength={200} value={organizationName} onChange={(event) => setOrganizationName(event.target.value)} placeholder="ShopBear" /></label>}
+      {!status.has_location && <>
+        <label className="field">First location name<input required maxLength={200} value={locationName} onChange={(event) => setLocationName(event.target.value)} placeholder="Main location" /></label>
+        <label className="field">Location code<input required maxLength={40} value={locationCode} onChange={(event) => setLocationCode(event.target.value)} /></label>
+        <label className="field">Time zone<input required value={locationTimezone} onChange={(event) => setLocationTimezone(event.target.value)} /><span className="hint">For example, America/New_York.</span></label>
+      </>}
+      <label className="field">Your name<input required maxLength={200} autoComplete="name" value={displayName} onChange={(event) => setDisplayName(event.target.value)} /></label>
+      <label className="field">Email<input type="email" required autoComplete="username" value={email} onChange={(event) => setEmail(event.target.value)} /></label>
+      <label className="field">Password (at least 12 characters)<input type="password" required minLength={12} maxLength={1024} autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
+      <button disabled={busy}>{busy ? 'Setting up…' : 'Create administrator'}</button>
+    </form>
+  </>;
+}
+
 function App() {
   const [session, setSession] = useState<Session | null>(null);
+  const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
+  const [setupComplete, setSetupComplete] = useState(false);
   const [checking, setChecking] = useState(true);
   const [branding, setBranding] = useState<PublicBranding | null>(null);
   const [locations, setLocations] = useState<Location[]>([]);
@@ -408,6 +457,7 @@ function App() {
   }, []);
   useEffect(() => {
     void refreshSession().catch((reason: unknown) => { if (!(reason instanceof RequestError && reason.status === 401)) setError(message(reason)); }).finally(() => setChecking(false));
+    void request<SetupStatus>('/api/v1/setup/status').then(setSetupStatus).catch(() => {});
     void request<PublicBranding>('/api/v1/branding').then(setBranding).catch(() => {});
   }, [refreshSession]);
   useEffect(() => {
@@ -469,7 +519,9 @@ function App() {
   );
   const brand = <div className="brand"><img src={branding?.logo_url || '/shopbear-icon.svg'} alt="" className="brand-logo" /><span>{branding?.brand_name || 'ShopBear'}</span></div>;
   if (checking) return <main className="login-page"><p role="status">Checking sign-in…</p></main>;
+  if (!session && setupStatus?.needs_setup) return <main className="login-page"><section className="panel login-panel"><div className="login-header">{brand}</div><SetupWizard status={setupStatus} request={request} onDone={(newEmail) => { setSetupStatus({ ...setupStatus, needs_setup: false, has_admin: true }); setSetupComplete(true); setEmail(newEmail); setMode('password'); }} /></section></main>;
   if (!session) return <main className="login-page"><section className="panel login-panel"><div className="login-header">{brand}<select className="login-theme-select" aria-label="Theme" value={themePref} onChange={(event) => { if (isThemePreference(event.target.value)) changeTheme(event.target.value); }}>{themeOptions}</select></div><h1>Sign in</h1><p>Choose how you want to sign in.</p>
+    {setupComplete && <p className="alert" role="status">Setup complete. Sign in with your new account.</p>}
     <div className="login-modes" aria-label="Sign-in method">{(['password', 'pin', 'badge'] as const).map((item) => <button type="button" className={mode === item ? '' : 'secondary'} key={item} aria-pressed={mode === item} onClick={() => { setMode(item); setError(''); }}>{item === 'password' ? 'Email' : item === 'pin' ? 'PIN' : 'Badge'}</button>)}</div>
     {error && <p className="alert error" role="alert">{error}</p>}
     <form className="location-form" onSubmit={(event) => void signIn(event)}>

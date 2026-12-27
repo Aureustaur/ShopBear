@@ -6,7 +6,7 @@
 
   **Local-first, self-hosted repair and retail shop management system. No account, no AI, no nonsense.**
 
-  [![Version: v0.1.0](https://img.shields.io/badge/Version-v0.1.0-success.svg)](https://github.com/Aureustaur/ShopBear/releases)
+  [![Version: v0.2.0](https://img.shields.io/badge/Version-v0.2.0-success.svg)](https://github.com/Aureustaur/ShopBear/releases)
   [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
   [![Platform: Linux | Docker](https://img.shields.io/badge/Platform-Linux_%7C_Docker-orange.svg)](#quick-start)
   [![Stack: TypeScript | Fastify | React | PostgreSQL](https://img.shields.io/badge/Stack-TypeScript_%7C_Fastify_%7C_React_%7C_PostgreSQL-red.svg)](#architecture)
@@ -21,7 +21,7 @@
 
 ---
 
-ShopBear (`v0.1.0`) is a self-hosted, multi-location shop management platform built for repair benches, parts counters, and retail shops. It runs on a local Linux server with PostgreSQL, a versioned Fastify REST API (`/api/v1/...` with live OpenAPI docs), and a responsive React web client.
+ShopBear (`v0.2.0`) is a self-hosted, multi-location shop management platform built for repair benches, parts counters, and retail shops. It runs on a local Linux server with PostgreSQL, a versioned Fastify REST API (`/api/v1/...` with live OpenAPI docs), and a responsive React web client.
 
 Everything stays on your LAN with zero mandatory cloud accounts, zero shipped AI/ML runtimes, and zero telemetry. See [CHANGELOG.md](CHANGELOG.md) for slice history, [ROADMAP.md](ROADMAP.md) for upcoming modules, and [docs/BRANDING.md](docs/BRANDING.md) for logos, icons, and theme specifications.
 
@@ -391,7 +391,7 @@ See [ROADMAP.md](ROADMAP.md) for the full phased plan derived from [SPEC.md](SPE
 
 | Milestone | Scope | Status |
 | :--- | :--- | :--- |
-| **Phase 1 Core** | Multi-location platform, branding/themes, auth/RBAC/PINs, CRM & assets, inventory & barcodes | In progress (`v0.1.0`) |
+| **Phase 1 Core** | Multi-location platform, branding/themes, auth/RBAC/PINs, CRM & assets, inventory & barcodes | In progress (`v0.2.0`) |
 | **Phase 1 Finish** | Work orders, job lifecycle, quotes, and estimates | Work orders, quotes, and sales tasks complete |
 | **Phase 2** | Procurement & receiving complete; OTC POS complete including store credit, logged cash-drawer kick, printable 40-column sale and refund receipts with a print stylesheet, and network, USB, and serial ESC/POS receipt printer settings with code pages, printer discovery, test print, and automatic receipt print after a sale when the printer is enabled; tax engine, immutable invoice snapshots, POS sales tax with refund tax reversal, and white-label PDF, print view, and email invoice delivery complete, invoice deposits, automatic deposit application, and unapplied deposit refunds complete, tax filing worksheets complete, and configurable tax form layouts with e-filing submission records and JSON export complete (official government form layouts and transmission pending); time clock and job timers complete, including weekly shift schedules, per-location billable labor rates for timer labor lines, per-location weekly overtime rules with an overtime pay multiplier and pay hours in the payroll CSV, and payroll processing into snapshot payroll runs | In progress |
 | **Phase 3** | Expense ledger, receipt photo/PDF uploads, editing and recurring expenses, P&L, partial accrual-based P&L, cash flow, e-commerce revenue, store credit activity, customer deposit activity, invoice receivables, tax activity, and tax liability reports with CSV export, tax filing worksheets, inventory valuation, and white-label PDF report export complete; balance sheet complete with fixed asset straight-line depreciation and disposals, bank statement matching, manual-rate multi-currency conversion, automatic ledger postings, opening import, trial balance, and inter-location bulk and serialized stock transfers; sales tasks; e-commerce inbound order webhook and fulfillment queue with stock reservation at intake, stock deduction at ship, restock on return, shipment tracking, printable shipping labels, store connector settings, and a signed outbound sync queue with scheduler and retries (platform-specific store APIs, carrier labels, and official government tax forms/transmission pending); automated backups and admin console with optional external media archive, multiple offsite targets, restore verification, SuperAdmin restore, in-app, email, and webhook failure alerts, supplier price/stock adapters, and first-run setup wizard | In progress |

@@ -2,8 +2,9 @@
 
 All notable changes to ShopBear are documented in this file.
 
-## Unreleased
+## v0.2.0 — 2026-12-27
 
+### Added
 * **Alert email and webhook delivery:** Migration `0054_alert_delivery.ts` adds `commerce_sync_failed` to `admin_alerts.kind` and adds the `admin_alert_deliveries` outbox. New alerts for backup, offsite, restore, and terminal commerce sync failures (retry exhaustion or disabled connector) are delivered when `ALERT_EMAIL_TO` (using the existing SMTP settings) or `ALERT_WEBHOOK_URL` is set. Webhooks send JSON `{event: "admin_alert", ...}` with an `x-shopbear-event` header and an optional `x-shopbear-signature` HMAC-SHA256 using `ALERT_WEBHOOK_SECRET`. A server scheduler sends due deliveries with up to five attempts and backoff. Alerts list delivery channel, status, attempts, and last error under `/api/v1/admin/alerts`, and the Admin page shows delivery state. Existing alerts get no new delivery rows. Tests cover email, signed webhook, retries, failure, queueing, and alert kind constraints on an isolated database.
 
 * **Scheduler test coverage:** Added `server/test/schedulers.test.ts` for the automatic ledger posting scheduler, the commerce sync scheduler, and `processAllDueCommerceSync`. Tests cover locked ledger dates, exact retry delays and five-attempt failure, disabled connectors, archived and inactive locations, clean scheduler stops, a commerce scheduler tick that skips a second run while busy, and per-location failures that do not block other locations. No runtime behavior changed.

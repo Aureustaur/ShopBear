@@ -1,6 +1,6 @@
 # ShopBear Roadmap
 
-Baseline: **`v0.1.0`** (aligned with [SPEC.md](SPEC.md)).
+Baseline: **`v0.2.0`** (aligned with [SPEC.md](SPEC.md)).
 
 ## Remaining work plan (built)
 

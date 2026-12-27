@@ -40,7 +40,7 @@ export async function buildApp(db: Kysely<unknown>) {
   const app = Fastify({ logger: true });
   await app.register(swagger, {
     openapi: {
-      info: { title: 'ShopBear API', version: '0.1.0' },
+      info: { title: 'ShopBear API', version: '0.2.0' },
     },
   });
   await app.register(swaggerUi, { routePrefix: '/api/v1/docs' });

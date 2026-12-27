@@ -24,8 +24,13 @@ type TargetSync = {
   id: string; backup_run_id: string; target_name: string; kind: 'dump' | 'media'; file_name: string; status: string;
   attempts: number; error: string | null; created_at: string; synced_at: string | null;
 };
+type AlertDelivery = {
+  channel: 'email' | 'webhook'; status: 'pending' | 'sending' | 'sent' | 'failed';
+  attempts: number; last_error: string | null; sent_at: string | null; next_attempt_at: string | null;
+};
 type AdminAlert = {
   id: string; kind: string; message: string; backup_run_id: string | null; created_at: string; acknowledged_at: string | null;
+  deliveries: AlertDelivery[];
 };
 type RestoreResult = { restored: boolean; file_name: string; safety_backup_id: string; safety_backup_file_name: string | null };
 type Draft = { enabled: boolean; interval_hours: string; keep_daily: string; keep_weekly: string; keep_monthly: string; offsite_enabled: boolean };
@@ -176,13 +181,15 @@ export function Admin({ canManage, request, onBusyChange }: {
 
       {alerts.some(item => item.acknowledged_at === null) && <section className="panel" aria-labelledby="alerts-heading">
         <h2 id="alerts-heading">Alerts</h2>
-        <p>Unacknowledged backup problems. Check the backup and offsite settings, then acknowledge the alert.</p>
+        <p>Unacknowledged backup, restore, and commerce sync problems. Set <code>ALERT_EMAIL_TO</code> or <code>ALERT_WEBHOOK_URL</code> to also send alerts by email or webhook, then acknowledge the alert.</p>
         <div className="table-wrap"><table>
-          <thead><tr><th>Created</th><th>Kind</th><th>Message</th>{canManage && <th>Actions</th>}</tr></thead>
+          <thead><tr><th>Created</th><th>Kind</th><th>Message</th><th>Delivery</th>{canManage && <th>Actions</th>}</tr></thead>
           <tbody>{alerts.filter(item => item.acknowledged_at === null).map(item => <tr key={item.id}>
             <td>{new Date(item.created_at).toLocaleString()}</td>
             <td>{item.kind}</td>
             <td>{item.message}</td>
+            <td>{item.deliveries.length === 0 ? 'No channels configured' : item.deliveries.map(delivery =>
+              `${delivery.channel}: ${delivery.status}${delivery.attempts > 0 ? ` (${delivery.attempts} attempts)` : ''}${delivery.last_error ? ` - ${delivery.last_error}` : ''}`).join('; ')}</td>
             {canManage && <td><button type="button" className="secondary" disabled={busy} onClick={() => void acknowledge(item)}>Acknowledge</button></td>}
           </tr>)}</tbody>
         </table></div>

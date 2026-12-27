@@ -256,7 +256,7 @@ export function invoiceEmailContent(invoice: InvoiceView, branding: Row, note: s
 
 type Attachment = { filename: string; contentType: string; content: Buffer };
 
-function buildMimeMessage(config: SmtpConfig, to: string, subject: string, text: string, html: string, attachment: Attachment): { raw: string; messageId: string } {
+function buildMimeMessage(config: SmtpConfig, to: string, subject: string, text: string, html: string, attachment?: Attachment): { raw: string; messageId: string } {
   const domain = config.fromAddress.split('@')[1] ?? 'localhost';
   const messageId = `${randomBytes(12).toString('hex')}@${domain}`;
   const mixed = `=_mixed_${randomBytes(12).toString('hex')}`;
@@ -268,12 +268,9 @@ function buildMimeMessage(config: SmtpConfig, to: string, subject: string, text:
     `Date: ${new Date().toUTCString()}`,
     `Message-ID: <${messageId}>`,
     'MIME-Version: 1.0',
-    `Content-Type: multipart/mixed; boundary="${mixed}"`,
+    attachment ? `Content-Type: multipart/mixed; boundary="${mixed}"` : `Content-Type: multipart/alternative; boundary="${alternative}"`,
   ];
-  const body = [
-    `--${mixed}`,
-    `Content-Type: multipart/alternative; boundary="${alternative}"`,
-    '',
+  const alternativeBody = [
     `--${alternative}`,
     'Content-Type: text/plain; charset=UTF-8',
     'Content-Transfer-Encoding: base64',
@@ -287,6 +284,12 @@ function buildMimeMessage(config: SmtpConfig, to: string, subject: string, text:
     base64Lines(Buffer.from(html, 'utf8')),
     '',
     `--${alternative}--`,
+  ];
+  const body = attachment ? [
+    `--${mixed}`,
+    `Content-Type: multipart/alternative; boundary="${alternative}"`,
+    '',
+    ...alternativeBody,
     `--${mixed}`,
     `Content-Type: ${attachment.contentType}; name="${attachment.filename}"`,
     'Content-Transfer-Encoding: base64',
@@ -296,7 +299,7 @@ function buildMimeMessage(config: SmtpConfig, to: string, subject: string, text:
     '',
     `--${mixed}--`,
     '',
-  ];
+  ] : [...alternativeBody, ''];
   return { raw: `${headers.join('\r\n')}\r\n\r\n${body.join('\r\n')}`, messageId };
 }
 
@@ -434,6 +437,22 @@ async function deliverSmtp(config: SmtpConfig, to: string, raw: string): Promise
     clearTimeout(timeout);
     connection.detach();
     connection.socket.destroy();
+  }
+}
+
+export async function sendAlertEmail(to: string, subject: string, text: string): Promise<{ messageId: string }> {
+  let config: SmtpConfig | null = null;
+  try {
+    if (!emailConfigured()) throw new Error('Email delivery is not configured');
+    const recipient = to.trim();
+    if (!isEmailAddress(recipient)) throw new Error('ALERT_EMAIL_TO is not a valid email address');
+    config = smtpConfig();
+    const html = `<pre style="font-family:monospace;white-space:pre-wrap">${escapeHtml(text)}</pre>`;
+    const message = buildMimeMessage(config, recipient, subject, text, html);
+    await deliverSmtp(config, recipient, message.raw);
+    return { messageId: message.messageId };
+  } catch (error) {
+    throw new Error(sanitizeError(error, config));
   }
 }
 

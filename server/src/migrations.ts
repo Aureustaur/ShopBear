@@ -53,6 +53,7 @@ import * as backupCompletion from '../../db/migrations/0050_backup_completion.js
 import * as stockTransfers from '../../db/migrations/0051_stock_transfers.js';
 import * as supplierAdapters from '../../db/migrations/0052_supplier_adapters.js';
 import * as exchangeRateFeed from '../../db/migrations/0053_exchange_rate_feed.js';
+import * as alertDelivery from '../../db/migrations/0054_alert_delivery.js';
 
 const provider: MigrationProvider = {
   async getMigrations() {
@@ -61,7 +62,7 @@ const provider: MigrationProvider = {
       '0045_multi_currency': multiCurrency, '0046_tax_filing_efiling': taxFilingEfiling, '0047_ledger_postings': ledgerPostings,
       '0048_commerce_sync': commerceSync, '0049_shipping_tracking': shippingTracking, '0050_backup_completion': backupCompletion,
       '0051_stock_transfers': stockTransfers, '0052_supplier_adapters': supplierAdapters,
-      '0053_exchange_rate_feed': exchangeRateFeed };
+      '0053_exchange_rate_feed': exchangeRateFeed, '0054_alert_delivery': alertDelivery };
   },
 };
 

@@ -104,7 +104,7 @@ describe('first-run setup wizard on an empty database', () => {
     const cookie = String(login.headers['set-cookie']).split(';')[0];
     const adminStatus = await app.inject({ method: 'GET', url: '/api/v1/admin/status', headers: { cookie, origin: 'http://localhost:80' } });
     expect(adminStatus.statusCode).toBe(200);
-    expect(adminStatus.json().migration_count).toBe(53);
+    expect(adminStatus.json().migration_count).toBe(54);
     const branding = await app.inject({ method: 'GET', url: `/api/v1/branding?location_id=${locationId}`, headers: { cookie, origin: 'http://localhost:80' } });
     expect(branding.statusCode).toBe(200);
     expect(branding.json().brand_name).toBe('Test Shop');

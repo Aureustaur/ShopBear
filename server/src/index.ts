@@ -6,6 +6,7 @@ import { startInvoiceEmailScheduler } from './invoice-delivery.js';
 import { startRecurringExpenseScheduler } from './expenses.js';
 import { startCommerceSyncScheduler } from './commerce-sync.js';
 import { startLedgerPostingScheduler } from './ledger.js';
+import { startAlertDeliveryScheduler } from './alert-delivery.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -17,8 +18,9 @@ async function main(): Promise<void> {
     const stopRecurringScheduler = startRecurringExpenseScheduler(db);
     const stopCommerceScheduler = startCommerceSyncScheduler(db);
     const stopLedgerScheduler = startLedgerPostingScheduler(db);
+    const stopAlertScheduler = startAlertDeliveryScheduler(db);
     app.addHook('onClose', async () => {
-      stopScheduler(); stopEmailScheduler(); stopRecurringScheduler(); stopCommerceScheduler(); stopLedgerScheduler();
+      stopScheduler(); stopEmailScheduler(); stopRecurringScheduler(); stopCommerceScheduler(); stopLedgerScheduler(); stopAlertScheduler();
       await db.destroy();
     });
     await app.listen({ host: config.HOST, port: config.PORT });

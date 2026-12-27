@@ -86,10 +86,18 @@ const targetSyncResponse = obj({
 }, ['id', 'organization_id', 'backup_run_id', 'target_id', 'target_name', 'kind', 'file_name', 'status', 'attempts',
   'error', 'next_attempt_at', 'synced_at', 'created_at', 'updated_at']);
 
+const alertDeliveryResponse = obj({
+  channel: { type: 'string', enum: ['email', 'webhook'] },
+  status: { type: 'string', enum: ['pending', 'sending', 'sent', 'failed'] },
+  attempts: { type: 'integer' }, last_error: nullableString,
+  sent_at: nullableTimestamp, next_attempt_at: nullableTimestamp,
+}, ['channel', 'status', 'attempts', 'last_error', 'sent_at', 'next_attempt_at']);
+
 const alertResponse = obj({
-  id, organization_id: id, kind: { type: 'string', enum: ['backup_failed', 'offsite_failed', 'restore_failed'] },
+  id, organization_id: id, kind: { type: 'string', enum: ['backup_failed', 'offsite_failed', 'restore_failed', 'commerce_sync_failed'] },
   message: str, backup_run_id: nullableId, created_at: timestamp, acknowledged_at: nullableTimestamp, acknowledged_by: nullableId,
-}, ['id', 'organization_id', 'kind', 'message', 'backup_run_id', 'created_at', 'acknowledged_at', 'acknowledged_by']);
+  deliveries: arrayOf(alertDeliveryResponse),
+}, ['id', 'organization_id', 'kind', 'message', 'backup_run_id', 'created_at', 'acknowledged_at', 'acknowledged_by', 'deliveries']);
 
 const restoreBody = obj({
   confirmation: { type: 'string', enum: ['RESTORE'] },

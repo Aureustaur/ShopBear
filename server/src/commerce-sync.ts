@@ -3,6 +3,7 @@ import { sql, type Kysely } from 'kysely';
 import { z } from 'zod';
 import { auditAuth, requirePermission, type Principal } from './auth.js';
 import { PlatformError, uuid, getBranding } from './platform.js';
+import { createAdminAlert } from './alert-delivery.js';
 
 type DB = Kysely<unknown> | import('kysely').Transaction<unknown>;
 type Row = Record<string, unknown>;
@@ -191,6 +192,15 @@ function sanitizeError(error: unknown): string {
   return text.slice(0, 500);
 }
 
+async function recordSyncFailure(db: Kysely<unknown>, job: JobRecord, location: string, reason: string): Promise<void> {
+  try {
+    await createAdminAlert(db, job.organization_id, 'commerce_sync_failed',
+      `Commerce sync job ${job.id} (${job.job_type}) failed for location ${location}: ${reason}`, null);
+  } catch (error) {
+    console.error('Commerce sync alert creation failed', job.id, error instanceof Error ? error.message : error);
+  }
+}
+
 async function deliverJob(job: JobRecord, connector: ConnectorRecord): Promise<void> {
   const body = JSON.stringify(job.payload ?? {});
   const signature = createHmac('sha256', connector.secret).update(body).digest('hex');
@@ -234,6 +244,7 @@ async function processLocationJobs(db: Kysely<unknown>, org: string, location: s
     if (!connector || !connector.enabled) {
       await sql`UPDATE commerce_sync_jobs SET status='failed', last_error='Store connector is not configured or is disabled',
         next_attempt_at=NULL, updated_at=now() WHERE id=${claimed.id}`.execute(db);
+      await recordSyncFailure(db, claimed, location, 'Store connector is not configured or is disabled');
       failed++;
       continue;
     }
@@ -249,6 +260,7 @@ async function processLocationJobs(db: Kysely<unknown>, org: string, location: s
       if (exhausted) {
         await sql`UPDATE commerce_sync_jobs SET status='failed', last_error=${message}, next_attempt_at=NULL, updated_at=now()
           WHERE id=${claimed.id}`.execute(db);
+        await recordSyncFailure(db, claimed, location, message);
         failed++;
       } else {
         // Retry after a growing delay: 1 minute per attempt so far.

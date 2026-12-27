@@ -8,6 +8,7 @@ import { sql, type Kysely, type Transaction } from 'kysely';
 import { z } from 'zod';
 import { auditAuth, orgId, requirePermission, type Principal } from './auth.js';
 import { PlatformError } from './platform.js';
+import { createAdminAlert } from './alert-delivery.js';
 
 type DB = Kysely<unknown> | Transaction<unknown>;
 type Row = Record<string, unknown>;
@@ -128,8 +129,7 @@ function hashFile(filePath: string): Promise<string> {
 }
 
 async function createAlert(db: DB, org: string, kind: 'backup_failed' | 'offsite_failed' | 'restore_failed', message: string, runId: string | null): Promise<void> {
-  await sql`INSERT INTO admin_alerts(organization_id, kind, message, backup_run_id)
-    VALUES (${org}, ${kind}, ${message.slice(0, 500)}, ${runId})`.execute(db);
+  await createAdminAlert(db, org, kind, message, runId);
 }
 
 export async function getSettings(db: DB, org?: string): Promise<BackupSettings> {
@@ -674,11 +674,21 @@ export async function listBackupTargetSyncs(db: Kysely<unknown>, p: Principal | 
     WHERE bt.organization_id=${p.orgId} ORDER BY bt.created_at DESC, bt.id DESC LIMIT ${limit}`.execute(db)).rows;
 }
 
+const alertDeliveryColumns = sql`d.channel, d.status, d.attempts, d.last_error, d.sent_at, d.next_attempt_at`;
+
+async function alertDeliveries(db: DB, org: string, alertId: string): Promise<Row[]> {
+  return (await sql<Row>`SELECT ${alertDeliveryColumns} FROM admin_alert_deliveries d
+    WHERE d.organization_id=${org} AND d.alert_id=${alertId} ORDER BY d.channel`.execute(db)).rows;
+}
+
 export async function listAlerts(db: Kysely<unknown>, p: Principal | null, limit: number): Promise<Row[]> {
   if (!p) throw new PlatformError('Sign in required', 401);
   await requirePermission(db, p, 'backups.read', null);
-  return (await sql<Row>`SELECT id, organization_id, kind, message, backup_run_id, created_at, acknowledged_at, acknowledged_by
-    FROM admin_alerts WHERE organization_id=${p.orgId} ORDER BY created_at DESC, id DESC LIMIT ${limit}`.execute(db)).rows;
+  return (await sql<Row>`SELECT a.id, a.organization_id, a.kind, a.message, a.backup_run_id, a.created_at, a.acknowledged_at, a.acknowledged_by,
+      COALESCE((SELECT json_agg(json_build_object('channel', d.channel, 'status', d.status, 'attempts', d.attempts,
+        'last_error', d.last_error, 'sent_at', d.sent_at, 'next_attempt_at', d.next_attempt_at) ORDER BY d.channel)
+        FROM admin_alert_deliveries d WHERE d.organization_id=a.organization_id AND d.alert_id=a.id), '[]'::json) AS deliveries
+    FROM admin_alerts a WHERE a.organization_id=${p.orgId} ORDER BY a.created_at DESC, a.id DESC LIMIT ${limit}`.execute(db)).rows;
 }
 
 export async function acknowledgeAlert(db: Kysely<unknown>, p: Principal | null, id: string): Promise<Row> {
@@ -695,7 +705,7 @@ export async function acknowledgeAlert(db: Kysely<unknown>, p: Principal | null,
       RETURNING id, organization_id, kind, message, backup_run_id, created_at, acknowledged_at, acknowledged_by`.execute(trx)).rows[0];
     if (!row) throw new Error('Alert acknowledgement failed');
     await auditAuth(trx, p, 'admin_alert.acknowledge', 'admin_alert', id, null, { kind: row.kind });
-    return row;
+    return { ...row, deliveries: await alertDeliveries(trx, p.orgId, id) };
   });
 }
 

@@ -45,7 +45,7 @@ describe('balance sheet opening amounts', () => {
       if (app) await app.close();
       if (db) {
         try {
-          for (let i = 0; i < 53; i++) await migrate(db, 'down');
+          for (let i = 0; i < 54; i++) await migrate(db, 'down');
         } finally { await db.destroy(); }
       }
     } finally {
@@ -448,7 +448,7 @@ describe('balance sheet opening amounts', () => {
     expect(anonymousWrite.statusCode).toBe(401);
 
     // Remove the later slice migrations, the period close, guard, and manual accounting migrations.
-    for (let i = 0; i < 14; i++) await migrate(db, 'down');
+    for (let i = 0; i < 15; i++) await migrate(db, 'down');
     const journalGone = await sql<{ entries: string | null; lines: string | null }>`SELECT to_regclass('journal_entries')::text AS entries,
       to_regclass('journal_lines')::text AS lines`.execute(database);
     expect(journalGone.rows[0]).toEqual({ entries: null, lines: null });

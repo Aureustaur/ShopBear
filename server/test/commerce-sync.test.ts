@@ -191,6 +191,7 @@ describe('commerce outbound sync, store connector, and shipping labels', () => {
     expect(afterFail).toMatchObject({ status: 'pending', attempts: 1 });
     expect(afterFail?.last_error).toContain('500');
     expect(afterFail?.next_attempt_at).toBeTruthy();
+    expect((await sql<{ n: number }>`SELECT count(*)::int AS n FROM admin_alerts WHERE organization_id=(SELECT organization_id FROM commerce_sync_jobs WHERE id=${retryJobId}) AND kind='commerce_sync_failed'`.execute(database)).rows[0]?.n).toBe(0);
     // A second run right away does not send again because the backoff has not elapsed.
     const immediate = await counterInject({ method: 'POST', url: '/api/v1/commerce/sync/run', payload: { location_id: location } });
     expect(immediate.json()).toMatchObject({ processed: 0 });
@@ -205,6 +206,11 @@ describe('commerce outbound sync, store connector, and shipping labels', () => {
     expect(failedJob).toMatchObject({ status: 'failed', attempts: 5 });
     expect(failedJob?.last_error).toContain('500');
     expect(failedJob?.next_attempt_at).toBeNull();
+    const exhaustedAlerts = (await sql<{ id: string; message: string }>`SELECT id, message FROM admin_alerts
+      WHERE organization_id=(SELECT organization_id FROM commerce_sync_jobs WHERE id=${retryJobId}) AND kind='commerce_sync_failed'`.execute(database)).rows;
+    expect(exhaustedAlerts).toHaveLength(1);
+    expect(exhaustedAlerts[0]?.message).toContain(retryJobId);
+    expect(exhaustedAlerts[0]?.message).toContain('500');
     await sql`UPDATE commerce_sync_jobs SET next_attempt_at=now() - interval '1 second' WHERE id=${retryJobId}`.execute(database);
     const afterExhausted = await counterInject({ method: 'POST', url: '/api/v1/commerce/sync/run', payload: { location_id: location } });
     expect(afterExhausted.json()).toMatchObject({ processed: 0 });
@@ -289,6 +295,26 @@ describe('commerce outbound sync, store connector, and shipping labels', () => {
     const noShipment = await managerInject({ method: 'GET', url: `/api/v1/fulfillment/orders/${secondId}/shipping-label?location_id=${location}` });
     expect(noShipment.statusCode).toBe(409);
     expect(noShipment.json().error).toContain('carrier and tracking');
+    // Clear the second order's tracking job, then disable the connector with a pending job.
+    received.length = 0;
+    storeStatus = 200;
+    await sql`UPDATE commerce_sync_jobs SET next_attempt_at=now() - interval '1 second' WHERE location_id=${location} AND status='pending'`.execute(database);
+    expect((await counterInject({ method: 'POST', url: '/api/v1/commerce/sync/run', payload: { location_id: location } })).statusCode).toBe(200);
+    expect((await managerInject({ method: 'PUT', url: '/api/v1/commerce/connector', payload: connectorPayload })).statusCode).toBe(200);
+    const pendingQueued = await counterInject({ method: 'POST', url: '/api/v1/commerce/sync/stock', payload: { location_id: location } });
+    expect(pendingQueued.statusCode).toBe(201);
+    const disabledJobId: string = pendingQueued.json().job.id;
+    expect((await managerInject({ method: 'PUT', url: '/api/v1/commerce/connector', payload: { ...connectorPayload, enabled: false } })).statusCode).toBe(200);
+    const disabledRun = await counterInject({ method: 'POST', url: '/api/v1/commerce/sync/run', payload: { location_id: location } });
+    expect(disabledRun.statusCode).toBe(200);
+    expect(disabledRun.json()).toMatchObject({ processed: 1, sent: 0, failed: 1 });
+    const disabledAlerts = (await sql<{ message: string }>`SELECT message FROM admin_alerts
+      WHERE organization_id=(SELECT organization_id FROM commerce_sync_jobs WHERE id=${disabledJobId})
+        AND kind='commerce_sync_failed' AND message LIKE ${`%${disabledJobId}%`}`.execute(database)).rows;
+    expect(disabledAlerts).toHaveLength(1);
+    expect(disabledAlerts[0]?.message).toContain(disabledJobId);
+    expect(disabledAlerts[0]?.message).toContain('disabled');
+
     // Jobs list endpoint returns both job types with the notes.
     const jobsList = await counterInject({ method: 'GET', url: `/api/v1/commerce/sync/jobs?location_id=${location}` });
     expect(jobsList.statusCode).toBe(200);

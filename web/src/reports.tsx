@@ -139,6 +139,11 @@ type ManualEntry = {
   reversal_of: string | null; reversal_reason: string | null; lines: ManualLine[];
 };
 type ManualEntries = { location_id: string; entries: ManualEntry[] };
+type ManualPeriodEvent = {
+  id: string; location_id: string; event_type: 'close' | 'reopen'; closed_through: string | null;
+  note: string | null; reason: string | null; entered_by: string | null; entered_at: string;
+};
+type ManualPeriod = { location_id: string; closed_through: string | null; events: ManualPeriodEvent[]; notes: string[] };
 type TaxRemittance = {
   id: string; location_id: string; remittance_date: string; jurisdiction_level: 'state' | 'county' | 'city';
   jurisdiction_name: string; amount: string; note: string | null; entered_by: string | null; entered_at: string;
@@ -165,6 +170,11 @@ const msg = (error: unknown) => error instanceof Error ? error.message : 'Reques
 const json = (method: string, body?: unknown): RequestInit => ({ method, ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) });
 const today = () => new Date().toISOString().slice(0, 10);
 const monthStart = () => `${today().slice(0, 8)}01`;
+const nextDay = (date: string) => {
+  const value = new Date(`${date}T00:00:00Z`);
+  value.setUTCDate(value.getUTCDate() + 1);
+  return value.toISOString().slice(0, 10);
+};
 
 function ExpenseReceiptPanel({ expenseId, canWrite, request, onUploaded }: {
   expenseId: string; canWrite: boolean; request: Request; onUploaded: () => void;
@@ -257,6 +267,7 @@ function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyCh
 }) {
   const [accounts, setAccounts] = useState<ManualAccounts | null>(null);
   const [entries, setEntries] = useState<ManualEntries | null>(null);
+  const [period, setPeriod] = useState<ManualPeriod | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -267,17 +278,25 @@ function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyCh
   const [reversingId, setReversingId] = useState<string | null>(null);
   const [reversalDate, setReversalDate] = useState(today());
   const [reason, setReason] = useState('');
+  const [closeDate, setCloseDate] = useState(today());
+  const [closeNote, setCloseNote] = useState('');
+  const [reopenReason, setReopenReason] = useState('');
   const [revision, setRevision] = useState(0);
+  const closedThrough = period?.location_id === locationId ? period.closed_through : null;
+  const minimumOpenDate = closedThrough ? nextDay(closedThrough) : undefined;
+  const dateLocked = (date: string) => closedThrough !== null && date !== '' && date <= closedThrough;
+  const minimumReversalDate = (entryDate: string) => minimumOpenDate && minimumOpenDate > entryDate ? minimumOpenDate : entryDate;
 
   useEffect(() => {
     const controller = new AbortController();
-    setLoading(true); setError(null); setAccounts(null); setEntries(null);
+    setLoading(true); setError(null); setAccounts(null); setEntries(null); setPeriod(null);
     const query = `location_id=${encodeURIComponent(locationId)}`;
     void Promise.all([
       request<ManualAccounts>(`/api/v1/reports/manual-accounts?${query}${asOf ? `&as_of=${encodeURIComponent(asOf)}` : ''}`, { signal: controller.signal }),
       request<ManualEntries>(`/api/v1/reports/manual-entries?${query}`, { signal: controller.signal }),
-    ]).then(([accountRows, entryRows]) => {
-      if (!controller.signal.aborted) { setAccounts(accountRows); setEntries(entryRows); }
+      request<ManualPeriod>(`/api/v1/reports/manual-period-closes?${query}`, { signal: controller.signal }),
+    ]).then(([accountRows, entryRows, periodRow]) => {
+      if (!controller.signal.aborted) { setAccounts(accountRows); setEntries(entryRows); setPeriod(periodRow); }
     }).catch((caught: unknown) => {
       if (!controller.signal.aborted) setError(msg(caught));
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
@@ -286,6 +305,9 @@ function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyCh
 
   async function saveEntry(event: React.FormEvent) {
     event.preventDefault();
+    if (dateLocked(entryDate) && closedThrough) {
+      setError(`Entries on or before ${closedThrough} are locked by the period close. Choose a later date.`); return;
+    }
     const amounts = lines.map(line => {
       const amount = line.amount.trim();
       if (!/^\d{1,10}(?:\.\d{1,2})?$/.test(amount)) return null;
@@ -312,10 +334,39 @@ function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyCh
   async function reverseEntry(event: React.FormEvent, entry: ManualEntry) {
     event.preventDefault();
     if (!reason.trim() || !reversalDate) return;
+    if (dateLocked(reversalDate) && closedThrough) {
+      setError(`Reversals on or before ${closedThrough} are locked by the period close. Choose a later date.`); return;
+    }
     setWorking(true); onBusyChange(true); setError(null); setMessage(null);
     try {
       await request(`/api/v1/reports/manual-entries/${encodeURIComponent(entry.id)}/reverse`, json('POST', { reversal_date: reversalDate, reason: reason.trim() }));
       setReversingId(null); setReason(''); setMessage('Reversing entry saved.'); setRevision(value => value + 1);
+    } catch (caught) { setError(msg(caught)); } finally { setWorking(false); onBusyChange(false); }
+  }
+
+  async function closePeriod(event: React.FormEvent) {
+    event.preventDefault();
+    if (closedThrough && (!closeDate || closeDate <= closedThrough)) {
+      setError(`Manual accounting is already closed through ${closedThrough}. Choose a later date or reopen it first.`); return;
+    }
+    setWorking(true); onBusyChange(true); setError(null); setMessage(null);
+    try {
+      await request('/api/v1/reports/manual-period-closes', json('POST', {
+        location_id: locationId, closed_through: closeDate, ...(closeNote.trim() ? { note: closeNote.trim() } : {}),
+      }));
+      setCloseNote(''); setMessage('Manual accounting period closed.'); setRevision(value => value + 1);
+    } catch (caught) { setError(msg(caught)); } finally { setWorking(false); onBusyChange(false); }
+  }
+
+  async function reopenPeriod(event: React.FormEvent) {
+    event.preventDefault();
+    if (!reopenReason.trim()) return;
+    setWorking(true); onBusyChange(true); setError(null); setMessage(null);
+    try {
+      await request('/api/v1/reports/manual-period-closes/reopen', json('POST', {
+        location_id: locationId, reason: reopenReason.trim(),
+      }));
+      setReopenReason(''); setMessage('Manual accounting period reopened.'); setRevision(value => value + 1);
     } catch (caught) { setError(msg(caught)); } finally { setWorking(false); onBusyChange(false); }
   }
 
@@ -336,9 +387,41 @@ function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyCh
           <td>{account.debits}</td><td>{account.credits}</td><td>{account.balance}</td></tr>)}</tbody>
       </table></div>
       <p>{accounts.notes.join(' ')}</p>
+      {period && period.location_id === locationId && <>
+        <h4>Period close</h4>
+        {period.closed_through
+          ? <p>Manual entries dated on or before {period.closed_through} are locked. Later dates are open.</p>
+          : <p>No period close is saved for this location. Manual accounting is open.</p>}
+        {canManage && <>
+          <form onSubmit={event => void closePeriod(event)} aria-label="Close manual accounting period">
+            <h5>{period.closed_through ? 'Close through a later date' : 'Close the period'}</h5>
+            <label className="field">Closed-through date<input type="date" required min={period.closed_through ? nextDay(period.closed_through) : undefined}
+              value={closeDate} disabled={disabled} onChange={event => setCloseDate(event.target.value)} /></label>
+            <label className="field">Note (optional)<input maxLength={400} value={closeNote} disabled={disabled}
+              onChange={event => setCloseNote(event.target.value)} /></label>
+            <button type="submit" disabled={disabled || (!!period.closed_through && (!closeDate || closeDate <= period.closed_through))}>Close period</button>
+          </form>
+          {period.closed_through && <form onSubmit={event => void reopenPeriod(event)} aria-label="Reopen manual accounting period">
+            <h5>Reopen the period</h5>
+            <label className="field">Reason<input required maxLength={400} value={reopenReason} disabled={disabled}
+              onChange={event => setReopenReason(event.target.value)} /></label>
+            <button type="submit" disabled={disabled || !reopenReason.trim()}>Reopen period</button>
+          </form>}
+        </>}
+        {period.events.length === 0 ? <p>No period close or reopen records are saved for this location.</p> :
+          <div className="table-wrap" role="region" aria-label="Manual period close records table" tabIndex={0}><table>
+            <thead><tr><th>Event</th><th>Closed through</th><th>Note</th><th>Reason</th><th>Entered by user ID</th><th>Entered at</th></tr></thead>
+            <tbody>{period.events.map(event => <tr key={event.id}>
+              <td>{event.event_type === 'close' ? 'Close' : 'Reopen'}</td><td>{event.closed_through ?? '-'}</td>
+              <td>{event.note ?? '-'}</td><td>{event.reason ?? '-'}</td>
+              <td>{event.entered_by ?? 'Not recorded'}</td><td>{event.entered_at}</td>
+            </tr>)}</tbody>
+          </table></div>}
+        <p>{period.notes.join(' ')}</p>
+      </>}
       {canManage && <form onSubmit={event => void saveEntry(event)} aria-label="Add manual accounting entry">
         <h4>Add an entry</h4>
-        <label className="field">Entry date<input type="date" required value={entryDate} disabled={disabled} onChange={event => setEntryDate(event.target.value)} /></label>
+        <label className="field">Entry date<input type="date" required min={minimumOpenDate} value={entryDate} disabled={disabled} onChange={event => setEntryDate(event.target.value)} /></label>
         <label className="field">Note (optional)<input maxLength={400} value={note} disabled={disabled} onChange={event => setNote(event.target.value)} /></label>
         {lines.map((line, index) => <fieldset key={index}>
           <legend>Line {index + 1}</legend>
@@ -352,7 +435,8 @@ function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyCh
           <button type="button" className="secondary" disabled={disabled || lines.length <= 2} onClick={() => setLines(current => current.filter((_, i) => i !== index))}>Remove line</button>
         </fieldset>)}
         <button type="button" className="secondary" disabled={disabled} onClick={() => setLines(current => [...current, { account_code: '', side: 'debit', amount: '' }])}>Add line</button>
-        <button type="submit" disabled={disabled}>Save entry</button>
+        {dateLocked(entryDate) && <p className="alert error" role="alert">This entry date is locked by the period close through {closedThrough}. Choose a later date.</p>}
+        <button type="submit" disabled={disabled || dateLocked(entryDate)}>Save entry</button>
       </form>}
     </>}
     {entries && entries.location_id === locationId && <>
@@ -368,9 +452,10 @@ function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyCh
               <td>{entry.reversal_of ? `Reverses ${entry.reversal_of}: ${entry.reversal_reason ?? ''}` : reversal ? `Reversed by ${reversal.id}` : '-'}</td>
               <td>{canManage && !entry.reversal_of && !reversal && (reversingId === entry.id
                 ? <form onSubmit={event => void reverseEntry(event, entry)} aria-label={`Reverse accounting entry ${entry.id}`} className="row-actions">
-                  <label className="field">Reversal date<input type="date" required min={entry.entry_date} value={reversalDate} disabled={disabled} onChange={event => setReversalDate(event.target.value)} /></label>
+                  <label className="field">Reversal date<input type="date" required min={minimumReversalDate(entry.entry_date)} value={reversalDate} disabled={disabled} onChange={event => setReversalDate(event.target.value)} /></label>
                   <label className="field">Reason<input required maxLength={400} value={reason} disabled={disabled} onChange={event => setReason(event.target.value)} /></label>
-                  <button disabled={disabled || !reason.trim()}>Confirm reversal</button>
+                  {dateLocked(reversalDate) && <p className="alert error" role="alert">This reversal date is locked by the period close through {closedThrough}. Choose a later date.</p>}
+                  <button disabled={disabled || !reason.trim() || dateLocked(reversalDate)}>Confirm reversal</button>
                   <button type="button" className="secondary" disabled={disabled} onClick={() => { setReversingId(null); setReason(''); }}>Cancel</button>
                 </form>
                 : <button type="button" className="secondary" disabled={disabled} onClick={() => { setReversingId(entry.id); setReason(''); setReversalDate(entry.entry_date > today() ? entry.entry_date : today()); }}>Reverse</button>)}</td>

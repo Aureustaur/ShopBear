@@ -3,7 +3,7 @@ import type { Kysely } from 'kysely';
 import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
-import { createManualEntry, manualAccountCodes, manualAccountsQuery, manualAccountsReport, manualEntriesReport, manualEntryInput, manualReversalInput, reverseManualEntry } from './manual-accounting.js';
+import { closeManualPeriod, createManualEntry, manualAccountCodes, manualAccountsQuery, manualAccountsReport, manualEntriesReport, manualEntryInput, manualPeriodCloseInput, manualPeriodReopenInput, manualPeriodReport, manualReversalInput, reopenManualPeriod, reverseManualEntry } from './manual-accounting.js';
 import { historicalVendorBillsQuery, historicalVendorBillsReport, balanceSheetCsv, bankAccountInput, bankAccountVoidInput, bankAccountsReport, bankReconciliationInput, bankReconciliationVoidInput, bankReconciliationsReport, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createBankAccount, createBankReconciliation, createFixedAsset, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, fixedAssetInput, fixedAssetVoidInput, fixedAssetsReport, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidBankAccount, voidBankReconciliation, voidFixedAsset, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
@@ -256,6 +256,16 @@ const manualEntryBody = obj({ location_id: id, entry_date: dateString, note: { t
   lines: { type: 'array', minItems: 2, items: obj({ account_code: { type: 'string', enum: manualAccountCodes }, debit: manualAmount, credit: manualAmount }, ['account_code']) },
 }, ['location_id', 'entry_date', 'lines']);
 const manualReversalBody = obj({ reversal_date: dateString, reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reversal_date', 'reason']);
+const manualPeriodEventRow = obj({
+  id, location_id: id, event_type: { type: 'string', enum: ['close', 'reopen'] }, closed_through: { type: ['string', 'null'] },
+  note: { type: ['string', 'null'] }, reason: { type: ['string', 'null'] },
+  entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
+}, ['id', 'location_id', 'event_type', 'closed_through', 'note', 'reason', 'entered_by', 'entered_at']);
+const manualPeriodResponse = obj({
+  location_id: id, closed_through: { type: ['string', 'null'] }, events: arrayOf(manualPeriodEventRow), notes: arrayOf(str),
+}, ['location_id', 'closed_through', 'events', 'notes']);
+const manualPeriodCloseBody = obj({ location_id: id, closed_through: dateString, note: { type: 'string', maxLength: 400 } }, ['location_id', 'closed_through']);
+const manualPeriodReopenBody = obj({ location_id: id, reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['location_id', 'reason']);
 const openingWriteBody = obj({
   as_of: dateString,
   cash_amount: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }], description: 'Money amount, up to two decimal places' },
@@ -535,6 +545,12 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   app.post('/api/v1/reports/bank-reconciliations/:id/void', {
     schema: { summary: 'Void a bank reconciliation (manager only)', params, body: bankReconciliationVoidBody, response: result(bankReconciliationRow, 201) },
   }, async (request, reply) => reply.code(201).send(await voidBankReconciliation(db, actorOf(request), parsedId(request), bankReconciliationVoidInput.parse(request.body).reason)));
+  app.get('/api/v1/reports/manual-period-closes', { schema: { summary: 'Manual accounting period close state and records for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(manualPeriodResponse) } }, async request =>
+    manualPeriodReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id));
+  app.post('/api/v1/reports/manual-period-closes', { schema: { summary: 'Close manual accounting through a date (manager only)', body: manualPeriodCloseBody, response: result(manualPeriodEventRow, 201) } }, async (request, reply) =>
+    reply.code(201).send(await closeManualPeriod(db, actorOf(request), manualPeriodCloseInput.parse(request.body))));
+  app.post('/api/v1/reports/manual-period-closes/reopen', { schema: { summary: 'Reopen a closed manual accounting period with a reason (manager only)', body: manualPeriodReopenBody, response: result(manualPeriodEventRow, 201) } }, async (request, reply) =>
+    reply.code(201).send(await reopenManualPeriod(db, actorOf(request), manualPeriodReopenInput.parse(request.body))));
   app.get('/api/v1/reports/manual-accounts', { schema: { summary: 'Manual account balances as of a date', querystring: valuationQuerySchema, response: result(manualAccountsResponse) } }, async request =>
     manualAccountsReport(db, actorOf(request), manualAccountsQuery.parse(request.query)));
   app.get('/api/v1/reports/manual-entries', { schema: { summary: 'Manual accounting entries for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(manualEntriesResponse) } }, async request =>

@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { for (let i = 0; i < 41; i++) await migrate(db, 'down'); }
+        if (migrated) { for (let i = 0; i < 42; i++) await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }

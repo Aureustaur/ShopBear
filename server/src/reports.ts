@@ -982,7 +982,7 @@ export async function ecommerceRevenueReport(db: Kysely<unknown>, p: Principal |
     notes: [
       'Revenue is the total of orders shipped in the date range, grouped by source and currency. A returned order subtracts its full order total.',
       'Open and cancelled orders are not revenue. Returns of orders shipped before the range are not included. The per-currency rows are not converted.',
-      `Converted totals use the location base currency (${baseCurrency}) and the latest manual exchange rate on or before each order ship date (received date when the ship date is missing). Orders with no rate are left out of converted totals and counted in warnings.`,
+      `Converted totals use the location base currency (${baseCurrency}) and the latest saved exchange rate (manual or imported) on or before each order ship date (received date when the ship date is missing). Orders with no rate are left out of converted totals and counted in warnings.`,
     ],
   };
 }

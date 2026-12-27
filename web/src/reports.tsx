@@ -143,8 +143,16 @@ type BankStatementLines = {
   notes: string[];
 };
 type CurrencySettings = { location_id: string; base_currency: string; updated_by: string | null; updated_at: string | null; notes: string[] };
-type CurrencyRate = { id: string; location_id: string; currency_code: string; rate_to_base: string; effective_date: string; entered_by: string | null; entered_at: string };
+type CurrencyRate = {
+  id: string; location_id: string; currency_code: string; rate_to_base: string; effective_date: string;
+  entered_by: string | null; entered_at: string; source: 'manual' | 'feed'; source_name: string | null;
+};
 type ExchangeRates = { location_id: string; base_currency: string; rates: CurrencyRate[]; notes: string[] };
+type ExchangeRateFeed = { location_id: string; base_currency: string; configured: boolean; notes: string[] };
+type ExchangeRateImportResult = {
+  location_id: string; base_currency: string; source_name: string; effective_date: string;
+  imported_count: number; skipped_count: number; notes: string[];
+};
 type TaxFormLayout = {
   id: string; location_id: string; jurisdiction_level: 'state' | 'county' | 'city'; jurisdiction_name: string;
   form_title: string; form_number: string | null; account_reference: string | null;
@@ -710,6 +718,10 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [ratesError, setRatesError] = useState<string | null>(null);
   const [rateDraft, setRateDraft] = useState({ currency_code: '', rate_to_base: '', effective_date: today() });
   const [rateMessage, setRateMessage] = useState<string | null>(null);
+  const [rateFeed, setRateFeed] = useState<ExchangeRateFeed | null>(null);
+  const [rateFeedLoading, setRateFeedLoading] = useState(false);
+  const [rateFeedError, setRateFeedError] = useState<string | null>(null);
+  const [rateFeedMessage, setRateFeedMessage] = useState<string | null>(null);
   const [taxLayouts, setTaxLayouts] = useState<TaxFormLayouts | null>(null);
   const [layoutsLoading, setLayoutsLoading] = useState(false);
   const [layoutsError, setLayoutsError] = useState<string | null>(null);
@@ -1098,6 +1110,27 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     });
   }
 
+  async function loadRateFeed() {
+    if (!locationId) return;
+    setRateFeedLoading(true); setRateFeedError(null);
+    try {
+      setRateFeed(await request<ExchangeRateFeed>(`/api/v1/reports/exchange-rate-feed?location_id=${encodeURIComponent(locationId)}`));
+    } catch (caught) {
+      setRateFeed(null); setRateFeedError(msg(caught));
+    } finally { setRateFeedLoading(false); }
+  }
+
+  async function importRates(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      setRateFeedMessage(null);
+      const result = await request<ExchangeRateImportResult>(`/api/v1/reports/exchange-rate-feed/import?location_id=${encodeURIComponent(locationId)}`, json('POST', {}));
+      setRateFeedMessage(`Imported ${result.imported_count} rates from ${result.source_name}; skipped ${result.skipped_count}.`);
+      await loadRates();
+    });
+  }
+
   async function loadTaxLayouts() {
     if (!locationId) return;
     setLayoutsLoading(true); setLayoutsError(null);
@@ -1256,6 +1289,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     void loadBankLines();
     void loadCurrency();
     void loadRates();
+    void loadRateFeed();
     void loadTaxLayouts();
     void loadSubmissions();
     if (canReportsManage) void request<Vendor[]>(`/api/v1/procurement/vendors?location_id=${encodeURIComponent(locationId)}`).then(setVendors).catch(() => setVendors([]));
@@ -1493,7 +1527,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
       {canReports && <>
         <h2>Reports</h2>
         <div className="toolbar">
-          <button type="button" onClick={() => { void loadOpening(); void loadOwnerMovements(); void loadTaxRemittances(); void loadVendorBills(); void loadBillPayments(); void loadFixedAssets(); void loadBankAccounts(); void loadBankReconciliations(); void loadBankLines(); void loadCurrency(); void loadRates(); void loadTaxLayouts(); void loadSubmissions(); void loadReports(); }} disabled={busy}>Run reports</button>
+          <button type="button" onClick={() => { void loadOpening(); void loadOwnerMovements(); void loadTaxRemittances(); void loadVendorBills(); void loadBillPayments(); void loadFixedAssets(); void loadBankAccounts(); void loadBankReconciliations(); void loadBankLines(); void loadCurrency(); void loadRates(); void loadRateFeed(); void loadTaxLayouts(); void loadSubmissions(); void loadReports(); }} disabled={busy}>Run reports</button>
           {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download payment-based invoice P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/accrual-pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
@@ -1854,7 +1888,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <p>{bankLines.notes.join(' ')}</p>
           </>}
         </section>}
-        {(currencyLoading || currencyError || currencySettings || ratesLoading || ratesError || exchangeRates) && <section aria-label="Currency settings and exchange rates">
+        {(currencyLoading || currencyError || currencySettings || ratesLoading || ratesError || exchangeRates || rateFeedLoading || rateFeedError || rateFeed) && <section aria-label="Currency settings and exchange rates">
           <h3>Currency settings and exchange rates</h3>
           {currencyLoading && <p role="status">Loading currency settings…</p>}
           {currencyError && <p className="alert error" role="alert">{currencyError}</p>}
@@ -1880,12 +1914,23 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
               onChange={event => setRateDraft({ ...rateDraft, effective_date: event.target.value })} /></label>
             <button type="submit" disabled={busy}>Add exchange rate</button>
           </form>}
+          {rateFeedLoading && <p role="status">Loading exchange-rate feed status…</p>}
+          {rateFeedError && <p className="alert error" role="alert">{rateFeedError}</p>}
+          {rateFeedMessage && <p role="status">{rateFeedMessage}</p>}
+          {rateFeed && rateFeed.location_id === locationId && <>
+            <p>Exchange-rate feed: {rateFeed.configured ? 'configured' : 'not configured'}.</p>
+            {canReportsManage && <form onSubmit={event => void importRates(event)} aria-label="Import exchange rates from feed">
+              <button type="submit" disabled={busy || !rateFeed.configured}>Import feed rates</button>
+            </form>}
+            <p>{rateFeed.notes.join(' ')}</p>
+          </>}
           {exchangeRates && exchangeRates.location_id === locationId && <>
             {exchangeRates.rates.length === 0 ? <p>No exchange rates are saved for this location.</p> :
               <div className="table-wrap" role="region" aria-label="Exchange rates table" tabIndex={0}><table>
-                <thead><tr><th>Currency</th><th>Rate to {exchangeRates.base_currency}</th><th>Effective date</th><th>Entered at</th></tr></thead>
+                <thead><tr><th>Currency</th><th>Rate to {exchangeRates.base_currency}</th><th>Effective date</th><th>Source</th><th>Entered at</th></tr></thead>
                 <tbody>{exchangeRates.rates.map(rate => <tr key={rate.id}>
-                  <td>{rate.currency_code}</td><td>{rate.rate_to_base}</td><td>{rate.effective_date}</td><td>{rate.entered_at}</td>
+                  <td>{rate.currency_code}</td><td>{rate.rate_to_base}</td><td>{rate.effective_date}</td>
+                  <td>{rate.source === 'feed' ? `Feed: ${rate.source_name ?? 'unnamed'}` : 'Manual'}</td><td>{rate.entered_at}</td>
                 </tr>)}</tbody>
               </table></div>}
             <p>{exchangeRates.notes.join(' ')}</p>

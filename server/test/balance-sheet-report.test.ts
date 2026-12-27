@@ -45,7 +45,7 @@ describe('balance sheet report', () => {
       if (app) await app.close();
       if (db) {
         try {
-          for (let i = 0; i < 52; i++) await migrate(db, 'down');
+          for (let i = 0; i < 53; i++) await migrate(db, 'down');
         } finally { await db.destroy(); }
       }
     } finally {

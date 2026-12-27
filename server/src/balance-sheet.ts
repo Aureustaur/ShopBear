@@ -1000,14 +1000,25 @@ const BANK_LINE_NOTES = [
 
 const CURRENCY_NOTES = [
   'The base currency is the currency used for converted totals. It does not change stored amounts or add conversion to invoices or other reports.',
-  'Exchange rates are entered by hand and stay unchanged. The latest rate on or before a date is used.',
+  'Exchange rates are entered by hand or imported from an optional feed, and stay unchanged. The latest rate on or before a date is used.',
   'Converted e-commerce totals are shown in the base currency and leave the original per-currency rows unchanged.',
 ];
 
 const RATE_NOTES = [
-  'An exchange rate says how many base currency units equal one unit of the currency on the effective date. Rates are manual snapshots and are not fetched from a bank or service.',
+  'An exchange rate says how many base currency units equal one unit of the currency on the effective date. Manual rates and optional feed imports are stored together and are not fetched automatically.',
   'Rates are append-only. Add a newer rate with the same currency and a later effective date to change future conversions.',
   'No rate on or before an order date leaves that order out of converted totals.',
+];
+
+const EXCHANGE_RATE_FEED_NOTES = [
+  'The exchange-rate feed is optional. Set EXCHANGE_RATE_FEED_URL to an http or https URL that returns the JSON feed contract.',
+  'A manager starts each import by hand. There is no schedule, no automatic retry, and no built-in provider, API key, or rate history download.',
+  'The feed must return the location base currency and one rate per currency for one as-of date. Imported rates are stored beside manual rates with their source name and never change or delete old rows.',
+];
+
+const EXCHANGE_RATE_IMPORT_NOTES = [
+  'Imported rates use the source name from the feed and the feed as-of date. Only that one date is imported; earlier dates are not filled.',
+  'Rates for the base currency and identical rows with the same currency, date, and value are skipped. A newer imported row changes later conversions by save order.',
 ];
 
 const TAX_LAYOUT_NOTES = [
@@ -1223,7 +1234,7 @@ export async function exchangeRatesReport(db: Kysely<unknown>, p: Principal | nu
   const actor = await access(db, p, 'reports.read', location);
   const baseCurrency = await locationBaseCurrency(db, actor.orgId, location);
   const rates = (await sql<Row>`SELECT id, location_id, currency_code, rate_to_base::text AS rate_to_base,
-      effective_date::text AS effective_date, entered_by, entered_at
+      effective_date::text AS effective_date, entered_by, entered_at, source, source_name
     FROM currency_exchange_rates
     WHERE organization_id=${actor.orgId} AND location_id=${location}
     ORDER BY currency_code, effective_date, sequence`.execute(db)).rows;
@@ -1235,12 +1246,109 @@ export async function createExchangeRate(db: Kysely<unknown>, p: Principal | nul
   return db.transaction().execute(async trx => {
     const baseCurrency = await locationBaseCurrency(trx, actor.orgId, location);
     if (input.currency_code === baseCurrency) throw new PlatformError('The base currency does not need an exchange rate', 400);
-    const row = (await sql<Row>`INSERT INTO currency_exchange_rates(organization_id, location_id, currency_code, rate_to_base, effective_date, entered_by, entered_at)
-      VALUES (${actor.orgId}, ${location}, ${input.currency_code}, ${input.rate_to_base}::numeric, ${input.effective_date}::date, ${actor.userId}, now())
-      RETURNING id, location_id, currency_code, rate_to_base::text AS rate_to_base, effective_date::text AS effective_date, entered_by, entered_at`.execute(trx)).rows[0];
+    const row = (await sql<Row>`INSERT INTO currency_exchange_rates(organization_id, location_id, currency_code, rate_to_base, effective_date, entered_by, entered_at, source, source_name)
+      VALUES (${actor.orgId}, ${location}, ${input.currency_code}, ${input.rate_to_base}::numeric, ${input.effective_date}::date, ${actor.userId}, now(), 'manual', NULL)
+      RETURNING id, location_id, currency_code, rate_to_base::text AS rate_to_base, effective_date::text AS effective_date, entered_by, entered_at, source, source_name`.execute(trx)).rows[0];
     if (!row || typeof row.id !== 'string') throw new Error('Exchange rate save failed');
     await auditAuth(trx, actor, 'currency_exchange_rate.create', 'currency_exchange_rate', row.id, location, row);
     return row;
+  });
+}
+
+const feedRateValue = z.union([z.string(), z.number().finite()]).transform(String)
+  .refine(value => /^\d{1,10}(?:\.\d{1,10})?$/.test(value) && Number(value) > 0, 'Use a rate more than zero with at most 10 places');
+const exchangeRateFeedSchema = z.object({
+  base: z.string().regex(/^[A-Z]{3}$/, 'Use a 3-letter uppercase currency code'),
+  as_of: isoDate,
+  source: z.string().trim().min(1).max(200),
+  rates: z.record(z.string(), feedRateValue).refine(record => {
+    const codes = Object.keys(record);
+    return codes.length >= 1 && codes.length <= 200 && codes.every(code => /^[A-Z]{3}$/.test(code));
+  }, 'Use 1 to 200 uppercase 3-letter currency codes'),
+}).strict();
+
+function exchangeRateFeedConfigured(): boolean {
+  const raw = process.env.EXCHANGE_RATE_FEED_URL?.trim();
+  if (!raw) return false;
+  try {
+    const url = new URL(raw);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch { return false; }
+}
+
+function exchangeRateFeedTimeoutMs(): number {
+  const raw = process.env.EXCHANGE_RATE_FEED_TIMEOUT_MS;
+  const value = raw ? Number(raw) : NaN;
+  return Number.isInteger(value) && value >= 100 && value <= 30000 ? value : 5000;
+}
+
+export async function exchangeRateFeedReport(db: Kysely<unknown>, p: Principal | null, location: string): Promise<Row> {
+  const actor = await access(db, p, 'reports.read', location);
+  const baseCurrency = await locationBaseCurrency(db, actor.orgId, location);
+  return { location_id: location, base_currency: baseCurrency, configured: exchangeRateFeedConfigured(), notes: EXCHANGE_RATE_FEED_NOTES };
+}
+
+export async function importExchangeRateFeed(db: Kysely<unknown>, p: Principal | null, location: string): Promise<Row> {
+  const actor = await access(db, p, 'reports.manage', location);
+  const rawUrl = process.env.EXCHANGE_RATE_FEED_URL?.trim();
+  if (!rawUrl) throw new PlatformError('Exchange-rate feed is not configured', 409);
+  let feedUrl: URL;
+  try { feedUrl = new URL(rawUrl); }
+  catch { throw new PlatformError('Exchange-rate feed URL must use http or https', 409); }
+  if (feedUrl.protocol !== 'http:' && feedUrl.protocol !== 'https:') {
+    throw new PlatformError('Exchange-rate feed URL must use http or https', 409);
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(feedUrl, {
+      method: 'GET', redirect: 'error', signal: AbortSignal.timeout(exchangeRateFeedTimeoutMs()),
+      headers: { Accept: 'application/json' },
+    });
+  } catch (error) {
+    const timeoutHit = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+    throw new PlatformError(timeoutHit ? 'Exchange-rate feed request timed out' : 'Exchange-rate feed request failed', 502);
+  }
+  if (!response.ok) throw new PlatformError(`Exchange-rate feed returned status ${response.status}`, 502);
+  let text: string;
+  try { text = await response.text(); } catch { throw new PlatformError('Exchange-rate feed response could not be read', 502); }
+  if (text.length > 100000) throw new PlatformError('Exchange-rate feed response is too large', 502);
+  let data: unknown;
+  try { data = JSON.parse(text); } catch { throw new PlatformError('Exchange-rate feed response is not valid JSON', 502); }
+  const parsed = exchangeRateFeedSchema.safeParse(data);
+  if (!parsed.success) throw new PlatformError('Exchange-rate feed response does not match the JSON contract', 502);
+  const feed = parsed.data;
+
+  return db.transaction().execute(async trx => {
+    await sql`SELECT pg_advisory_xact_lock(hashtext(${`exchange_rate_feed:${location}`})::bigint)`.execute(trx);
+    const baseCurrency = await locationBaseCurrency(trx, actor.orgId, location);
+    if (feed.base !== baseCurrency) throw new PlatformError('Exchange-rate feed base currency does not match the location base currency', 409);
+    const entries = Object.entries(feed.rates).filter(([currency]) => currency !== baseCurrency).sort(([a], [b]) => a.localeCompare(b));
+    if (entries.length === 0) throw new PlatformError('Exchange-rate feed does not include any rates for other currencies', 502);
+    const imported: Row[] = [];
+    const skipped: { currency_code: string; reason: string }[] = [];
+    if (Object.prototype.hasOwnProperty.call(feed.rates, baseCurrency)) {
+      skipped.push({ currency_code: baseCurrency, reason: 'Base currency does not need a rate' });
+    }
+    for (const [currency, rate] of entries) {
+      const duplicate = (await sql<{ id: string }>`SELECT id FROM currency_exchange_rates
+        WHERE organization_id=${actor.orgId} AND location_id=${location} AND currency_code=${currency}
+          AND effective_date=${feed.as_of}::date AND rate_to_base=${rate}::numeric LIMIT 1`.execute(trx)).rows[0];
+      if (duplicate) {
+        skipped.push({ currency_code: currency, reason: 'Same rate and date already saved' });
+        continue;
+      }
+      const row = (await sql<Row>`INSERT INTO currency_exchange_rates(organization_id, location_id, currency_code, rate_to_base, effective_date, entered_by, entered_at, source, source_name)
+        VALUES (${actor.orgId}, ${location}, ${currency}, ${rate}::numeric, ${feed.as_of}::date, ${actor.userId}, now(), 'feed', ${feed.source})
+        RETURNING id, location_id, currency_code, rate_to_base::text AS rate_to_base, effective_date::text AS effective_date, entered_by, entered_at, source, source_name`.execute(trx)).rows[0];
+      if (!row || typeof row.id !== 'string') throw new Error('Exchange rate import save failed');
+      await auditAuth(trx, actor, 'currency_exchange_rate.import', 'currency_exchange_rate', row.id, location, row);
+      imported.push(row);
+    }
+    return {
+      location_id: location, base_currency: baseCurrency, source_name: feed.source, effective_date: feed.as_of,
+      imported_count: imported.length, skipped_count: skipped.length, imported, skipped, notes: EXCHANGE_RATE_IMPORT_NOTES,
+    };
   });
 }
 

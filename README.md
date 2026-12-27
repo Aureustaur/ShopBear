@@ -232,6 +232,27 @@ npm run migrate:down --workspace server
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>
 
+## Exchange-Rate Feed
+
+The exchange-rate feed is optional and off by default. Each location keeps its own base currency and append-only exchange rates. Managers can add rates by hand, and can also import rates from one manually configured HTTP JSON feed. Imported rates sit in the same table beside manual rates and are marked with their source name.
+
+Environment variables for the API server:
+
+* `EXCHANGE_RATE_FEED_URL` — optional http or https URL for the feed. Leave unset to disable imports.
+* `EXCHANGE_RATE_FEED_TIMEOUT_MS` — optional request timeout from 100 to 30000 milliseconds. Default `5000`.
+
+Feed contract: `GET` the URL and return JSON with `base` (3-letter uppercase currency code), `as_of` (`YYYY-MM-DD`), `source` (source name, 1 to 200 characters), and `rates` (1 to 200 uppercase 3-letter currency codes mapped to positive rates with up to 10 decimal places). Example:
+
+```json
+{"base":"USD","as_of":"2026-04-01","source":"Manual JSON feed","rates":{"EUR":"1.10","GBP":1.25}}
+```
+
+Routes: `GET /api/v1/reports/exchange-rate-feed?location_id=...` shows whether the feed is configured, and `POST /api/v1/reports/exchange-rate-feed/import?location_id=...` starts one import. The import requires a manager and only runs when that manager starts it.
+
+Limits: the feed base must match the location base currency. Responses over 100 KB, redirects, non-200 statuses, timeouts, invalid JSON, invalid dates, and out-of-range rates fail with a clear error and save nothing. Only one as-of date is imported per run; earlier dates are not filled. The base currency and rows with the same currency, date, and value are skipped. A newer imported row with the same date adds another immutable row and wins for later conversions by save order. There are no built-in provider feeds, provider API keys, schedules, automatic retries, or history downloads. The Reports page shows feed status, source names, and the import button.
+
+<div align="right"><a href="#readme-top">↑ Back to top</a></div>
+
 ## Backups and Restore
 
 The Admin page (SuperAdmin only) shows database health, backup history, and backup settings. It also runs a backup on demand. The API server runs local `pg_dump` backups on the schedule in backup settings and rotates them by day, week, and month. If offsite upload is enabled, each backup is encrypted with AES-256-CBC and uploaded with `rclone copyto`. Failed uploads retry with backoff up to five attempts.

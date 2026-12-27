@@ -5,7 +5,7 @@ import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import { closeManualPeriod, createManualEntry, manualAccountCodes, manualAccountsQuery, manualAccountsReport, manualEntriesReport, manualEntryInput, manualPeriodCloseInput, manualPeriodReopenInput, manualPeriodReport, manualReversalInput, reopenManualPeriod, reverseManualEntry } from './manual-accounting.js';
 import { importLedgerOpening, ledgerOpeningInput, ledgerPostingsInput, ledgerTrialBalanceCsv, ledgerTrialBalancePdf, ledgerTrialBalanceQuery, ledgerTrialBalanceReport, runLedgerPostings } from './ledger.js';
-import { historicalVendorBillsQuery, historicalVendorBillsReport, balanceSheetCsv, bankAccountInput, bankAccountVoidInput, bankAccountsReport, bankReconciliationInput, bankReconciliationVoidInput, bankReconciliationsReport, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createBankAccount, createBankReconciliation, createFixedAsset, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, fixedAssetInput, fixedAssetDisposalInput, fixedAssetVoidInput, fixedAssetsReport, disposeFixedAsset, bankStatementLineInput, bankStatementLineMatchInput, bankStatementLinesReport, createBankStatementLine, voidBankStatementLine, matchBankStatementLine, voidBankStatementLineMatch, currencySettingInput, currencySettingsReport, saveCurrencySetting, exchangeRateInput, exchangeRatesReport, createExchangeRate, taxFormLayoutInput, taxFormLayoutsReport, saveTaxFormLayout, taxFilingSubmissionInput, taxFilingSubmissionEventInput, taxFilingSubmissionsReport, createTaxFilingSubmission, exportTaxFilingSubmission, addTaxFilingSubmissionEvent, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidBankAccount, voidBankReconciliation, voidFixedAsset, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
+import { historicalVendorBillsQuery, historicalVendorBillsReport, balanceSheetCsv, bankAccountInput, bankAccountVoidInput, bankAccountsReport, bankReconciliationInput, bankReconciliationVoidInput, bankReconciliationsReport, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createBankAccount, createBankReconciliation, createFixedAsset, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, fixedAssetInput, fixedAssetDisposalInput, fixedAssetVoidInput, fixedAssetsReport, disposeFixedAsset, bankStatementLineInput, bankStatementLineMatchInput, bankStatementLinesReport, createBankStatementLine, voidBankStatementLine, matchBankStatementLine, voidBankStatementLineMatch, currencySettingInput, currencySettingsReport, saveCurrencySetting, exchangeRateInput, exchangeRatesReport, createExchangeRate, exchangeRateFeedReport, importExchangeRateFeed, taxFormLayoutInput, taxFormLayoutsReport, saveTaxFormLayout, taxFilingSubmissionInput, taxFilingSubmissionEventInput, taxFilingSubmissionsReport, createTaxFilingSubmission, exportTaxFilingSubmission, addTaxFilingSubmissionEvent, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidBankAccount, voidBankReconciliation, voidFixedAsset, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
@@ -24,7 +24,7 @@ const numericString = { type: 'string', description: 'Decimal value returned as 
 const dateString = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Date as YYYY-MM-DD' };
 const timestamp = { type: 'string', format: 'date-time' };
 const error = obj({ error: str }, ['error']);
-const errors = { 400: error, 401: error, 403: error, 404: error, 409: error, 503: error };
+const errors = { 400: error, 401: error, 403: error, 404: error, 409: error, 502: error, 503: error };
 const result = (schema: object, status = 200): Record<number, object> => ({ ...errors, [status]: schema });
 const arrayOf = (items: object) => ({ type: 'array', items });
 const periodQuerySchema = obj({ location_id: id, from: dateString, to: dateString }, ['location_id']);
@@ -262,7 +262,8 @@ const currencySettingsBody = obj({ base_currency: { type: 'string', pattern: '^[
 const exchangeRateRow = obj({
   id, location_id: id, currency_code: str, rate_to_base: numericString, effective_date: dateString,
   entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
-}, ['id', 'location_id', 'currency_code', 'rate_to_base', 'effective_date', 'entered_by', 'entered_at']);
+  source: { type: 'string', enum: ['manual', 'feed'] }, source_name: { type: ['string', 'null'] },
+}, ['id', 'location_id', 'currency_code', 'rate_to_base', 'effective_date', 'entered_by', 'entered_at', 'source', 'source_name']);
 const exchangeRatesResponse = obj({
   location_id: id, base_currency: str, rates: arrayOf(exchangeRateRow), notes: arrayOf(str),
 }, ['location_id', 'base_currency', 'rates', 'notes']);
@@ -270,6 +271,16 @@ const exchangeRateBody = obj({
   currency_code: { type: 'string', pattern: '^[A-Z]{3}$' }, rate_to_base: numericString,
   effective_date: dateString,
 }, ['currency_code', 'rate_to_base', 'effective_date']);
+const exchangeRateFeedResponse = obj({
+  location_id: id, base_currency: str, configured: { type: 'boolean' }, notes: arrayOf(str),
+}, ['location_id', 'base_currency', 'configured', 'notes']);
+const exchangeRateImportResponse = obj({
+  location_id: id, base_currency: str, source_name: str, effective_date: dateString,
+  imported_count: { type: 'integer' }, skipped_count: { type: 'integer' },
+  imported: arrayOf(exchangeRateRow),
+  skipped: arrayOf(obj({ currency_code: str, reason: str }, ['currency_code', 'reason'])),
+  notes: arrayOf(str),
+}, ['location_id', 'base_currency', 'source_name', 'effective_date', 'imported_count', 'skipped_count', 'imported', 'skipped', 'notes']);
 const taxFormLayoutRow = obj({
   id, location_id: id, jurisdiction_level: { type: 'string', enum: ['state', 'county', 'city'] }, jurisdiction_name: str,
   form_title: str, form_number: { type: ['string', 'null'] }, account_reference: { type: ['string', 'null'] },
@@ -780,6 +791,12 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   app.post('/api/v1/reports/exchange-rates', {
     schema: { summary: 'Record a manual exchange rate (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: exchangeRateBody, response: result(exchangeRateRow, 201) },
   }, async (request, reply) => reply.code(201).send(await createExchangeRate(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, exchangeRateInput.parse(request.body))));
+  app.get('/api/v1/reports/exchange-rate-feed', {
+    schema: { summary: 'Optional exchange-rate feed status for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(exchangeRateFeedResponse) },
+  }, async request => exchangeRateFeedReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id));
+  app.post('/api/v1/reports/exchange-rate-feed/import', {
+    schema: { summary: 'Import exchange rates from the optional configured feed (manager only)', querystring: obj({ location_id: id }, ['location_id']), response: result(exchangeRateImportResponse, 201) },
+  }, async (request, reply) => reply.code(201).send(await importExchangeRateFeed(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id)));
   app.get('/api/v1/reports/tax-form-layouts', {
     schema: { summary: 'Filing form layouts for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(taxFormLayoutsResponse) },
   }, async request => taxFormLayoutsReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id));

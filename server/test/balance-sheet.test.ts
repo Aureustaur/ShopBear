@@ -345,6 +345,97 @@ describe('balance sheet opening amounts', () => {
     expect((await inject({ method: 'GET', url: assetsUrl('00000000-0000-4000-8000-000000000000') })).statusCode).toBe(404);
     expect((await server.inject({ method: 'GET', url: assetsUrl(location) })).statusCode).toBe(401);
 
+    // Bank accounts and reconciliations: list, add, void, validation, and permissions.
+    const bankAccountsUrl = (loc: string) => `/api/v1/reports/bank-accounts?location_id=${loc}`;
+    const reconciliationsUrl = (loc: string) => `/api/v1/reports/bank-reconciliations?location_id=${loc}`;
+    const emptyBankAccounts = await inject({ method: 'GET', url: bankAccountsUrl(location) });
+    expect(emptyBankAccounts.statusCode).toBe(200);
+    expect(emptyBankAccounts.json()).toMatchObject({ location_id: location, accounts: [] });
+    const emptyReconciliations = await inject({ method: 'GET', url: reconciliationsUrl(location) });
+    expect(emptyReconciliations.statusCode).toBe(200);
+    expect(emptyReconciliations.json()).toMatchObject({ location_id: location, reconciliations: [] });
+    const checking = { name: 'Main checking', account_reference: '4821', note: 'Daily account' };
+    expect((await counterInject({ method: 'POST', url: bankAccountsUrl(location), payload: checking })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: bankAccountsUrl(location), payload: { ...checking, name: '   ' } })).statusCode).toBe(400);
+    const addedAccount = await managerInject({ method: 'POST', url: bankAccountsUrl(location), payload: checking });
+    expect(addedAccount.statusCode).toBe(201);
+    expect(addedAccount.json()).toMatchObject({
+      location_id: location, name: 'Main checking', account_reference: '4821', note: 'Daily account',
+      entered_by: managerId, voided: false, void_reason: null, latest_balance: null, latest_date: null,
+    });
+    const savings = await managerInject({ method: 'POST', url: bankAccountsUrl(location), payload: { name: 'Savings' } });
+    expect(savings.statusCode).toBe(201);
+    expect(savings.json()).toMatchObject({ account_reference: null, note: null });
+    const listedAccounts = await inject({ method: 'GET', url: bankAccountsUrl(location) });
+    expect(listedAccounts.statusCode).toBe(200);
+    expect(listedAccounts.json().accounts.map((row: { name: string }) => row.name)).toEqual(['Main checking', 'Savings']);
+    expect(listedAccounts.json().notes.length).toBeGreaterThan(0);
+
+    const accountId: string = addedAccount.json().id;
+    const savingsId: string = savings.json().id;
+    const reconciliation = { account_id: accountId, reconciliation_date: '2026-06-30', statement_balance: '1000.50', note: 'June statement' };
+    expect((await counterInject({ method: 'POST', url: reconciliationsUrl(location), payload: reconciliation })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: reconciliationsUrl(location), payload: { ...reconciliation, statement_balance: '1.234' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: reconciliationsUrl(location), payload: { ...reconciliation, reconciliation_date: '2026-02-30' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: reconciliationsUrl(location), payload: { ...reconciliation, account_id: '00000000-0000-4000-8000-000000000000' } })).statusCode).toBe(404);
+    const addedReconciliation = await managerInject({ method: 'POST', url: reconciliationsUrl(location), payload: reconciliation });
+    expect(addedReconciliation.statusCode).toBe(201);
+    expect(addedReconciliation.json()).toMatchObject({
+      location_id: location, account_id: accountId, account_name: 'Main checking', reconciliation_date: '2026-06-30',
+      statement_balance: '1000.50', note: 'June statement', entered_by: managerId, voided: false, void_reason: null,
+    });
+    expect((await managerInject({ method: 'POST', url: reconciliationsUrl(location), payload: reconciliation })).statusCode).toBe(409);
+    const negativeReconciliation = await managerInject({ method: 'POST', url: reconciliationsUrl(location),
+      payload: { account_id: accountId, reconciliation_date: '2026-07-31', statement_balance: '-25.00', note: 'Overdrawn' } });
+    expect(negativeReconciliation.statusCode).toBe(201);
+    expect(negativeReconciliation.json()).toMatchObject({ statement_balance: '-25.00' });
+    const afterReconciliations = await inject({ method: 'GET', url: bankAccountsUrl(location) });
+    expect(afterReconciliations.json().accounts[0]).toMatchObject({ id: accountId, latest_balance: '-25.00', latest_date: '2026-07-31' });
+    const listedReconciliations = await inject({ method: 'GET', url: reconciliationsUrl(location) });
+    expect(listedReconciliations.statusCode).toBe(200);
+    expect(listedReconciliations.json().reconciliations.map((row: { statement_balance: string }) => row.statement_balance))
+      .toEqual(['1000.50', '-25.00']);
+    expect(listedReconciliations.json().notes.length).toBeGreaterThan(0);
+
+    // A bank account with active reconciliations cannot be voided, and a voided account cannot get new reconciliations.
+    const accountVoidUrl = `/api/v1/reports/bank-accounts/${accountId}/void`;
+    expect((await counterInject({ method: 'POST', url: accountVoidUrl, payload: { reason: 'Closed' } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: accountVoidUrl, payload: { reason: '   ' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/bank-accounts/00000000-0000-4000-8000-000000000000/void', payload: { reason: 'Missing' } })).statusCode).toBe(404);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/bank-accounts/not-a-uuid/void', payload: { reason: 'Bad id' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: accountVoidUrl, payload: { reason: 'Closed' } })).statusCode).toBe(409);
+    const reconciliationId: string = negativeReconciliation.json().id;
+    const reconciliationVoidUrl = `/api/v1/reports/bank-reconciliations/${reconciliationId}/void`;
+    expect((await counterInject({ method: 'POST', url: reconciliationVoidUrl, payload: { reason: 'Wrong statement' } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: reconciliationVoidUrl, payload: { reason: '   ' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/bank-reconciliations/00000000-0000-4000-8000-000000000000/void', payload: { reason: 'Missing' } })).statusCode).toBe(404);
+    expect((await managerInject({ method: 'POST', url: '/api/v1/reports/bank-reconciliations/not-a-uuid/void', payload: { reason: 'Bad id' } })).statusCode).toBe(400);
+    const voidedReconciliation = await managerInject({ method: 'POST', url: reconciliationVoidUrl, payload: { reason: 'Wrong statement' } });
+    expect(voidedReconciliation.statusCode).toBe(201);
+    expect(voidedReconciliation.json()).toMatchObject({ id: reconciliationId, account_name: 'Main checking', statement_balance: '-25.00', voided: true, void_reason: 'Wrong statement' });
+    expect((await managerInject({ method: 'POST', url: reconciliationVoidUrl, payload: { reason: 'Again' } })).statusCode).toBe(409);
+    const afterReconciliationVoid = await inject({ method: 'GET', url: bankAccountsUrl(location) });
+    expect(afterReconciliationVoid.json().accounts[0]).toMatchObject({ id: accountId, latest_balance: '1000.50', latest_date: '2026-06-30' });
+    const voidedAccount = await managerInject({ method: 'POST', url: `/api/v1/reports/bank-accounts/${savingsId}/void`, payload: { reason: 'Closed' } });
+    expect(voidedAccount.statusCode).toBe(201);
+    expect(voidedAccount.json()).toMatchObject({ id: savingsId, name: 'Savings', voided: true, void_reason: 'Closed' });
+    expect((await managerInject({ method: 'POST', url: reconciliationsUrl(location),
+      payload: { account_id: savingsId, reconciliation_date: '2026-08-31', statement_balance: '10.00' } })).statusCode).toBe(409);
+    const afterAccountVoid = await inject({ method: 'GET', url: bankAccountsUrl(location) });
+    expect(afterAccountVoid.json().accounts.map((row: { name: string; voided: boolean }) => [row.name, row.voided]))
+      .toEqual([['Main checking', false], ['Savings', true]]);
+    const afterAccountReconciliationVoid = await inject({ method: 'GET', url: reconciliationsUrl(location) });
+    expect(afterAccountReconciliationVoid.json().reconciliations.map((row: { statement_balance: string; voided: boolean }) => [row.statement_balance, row.voided]))
+      .toEqual([['1000.50', false], ['-25.00', true]]);
+    const bankAccountAudit = await sql<{ action: string }>`SELECT action FROM audit_logs WHERE entity_type='bank_account' AND location_id=${location} ORDER BY created_at`.execute(database);
+    expect(bankAccountAudit.rows.map(row => row.action)).toEqual(['bank_account.create', 'bank_account.create', 'bank_account.void']);
+    const reconciliationAudit = await sql<{ action: string }>`SELECT action FROM audit_logs WHERE entity_type='bank_reconciliation' AND location_id=${location} ORDER BY created_at`.execute(database);
+    expect(reconciliationAudit.rows.map(row => row.action)).toEqual(['bank_reconciliation.create', 'bank_reconciliation.create', 'bank_reconciliation.void']);
+    expect((await inject({ method: 'POST', url: bankAccountsUrl('00000000-0000-4000-8000-000000000000'), payload: checking })).statusCode).toBe(404);
+    expect((await inject({ method: 'GET', url: bankAccountsUrl('00000000-0000-4000-8000-000000000000') })).statusCode).toBe(404);
+    expect((await server.inject({ method: 'GET', url: bankAccountsUrl(location) })).statusCode).toBe(401);
+    expect((await server.inject({ method: 'GET', url: reconciliationsUrl(location) })).statusCode).toBe(401);
+
     // The location check rejects a location that does not exist in this organization.
     const missing = await inject({ method: 'GET', url: url('00000000-0000-4000-8000-000000000000') });
     expect(missing.statusCode).toBe(404);
@@ -356,7 +447,12 @@ describe('balance sheet opening amounts', () => {
     const anonymousWrite = await server.inject({ method: 'PUT', url: url(location), headers: { origin: 'http://localhost:80' }, payload });
     expect(anonymousWrite.statusCode).toBe(401);
 
-    // The migration down-steps remove the fixed asset tables, vendor bill tables, remittance tables, owner movement tables, permission, then the opening table.
+    // The migration down-steps remove the bank tables, fixed asset tables, vendor bill tables, remittance tables, owner movement tables, permission, then the opening table.
+    await migrate(db, 'down');
+    const bankGone = await sql<{ accounts: string | null; reconciliations: string | null; account_voids: string | null; reconciliation_voids: string | null }>`SELECT to_regclass('bank_accounts')::text AS accounts,
+      to_regclass('bank_reconciliations')::text AS reconciliations, to_regclass('bank_account_voids')::text AS account_voids,
+      to_regclass('bank_reconciliation_voids')::text AS reconciliation_voids`.execute(database);
+    expect(bankGone.rows[0]).toEqual({ accounts: null, reconciliations: null, account_voids: null, reconciliation_voids: null });
     await migrate(db, 'down');
     const assetsGone = await sql<{ assets: string | null; voids: string | null }>`SELECT to_regclass('fixed_assets')::text AS assets,
       to_regclass('fixed_asset_voids')::text AS voids`.execute(database);
@@ -380,6 +476,7 @@ describe('balance sheet opening amounts', () => {
     await migrate(db, 'down');
     const gone = await sql<{ t: string | null }>`SELECT to_regclass('balance_sheet_openings')::text AS t`.execute(database);
     expect(gone.rows[0]).toEqual({ t: null });
+    await migrate(db, 'up');
     await migrate(db, 'up');
     await migrate(db, 'up');
     await migrate(db, 'up');

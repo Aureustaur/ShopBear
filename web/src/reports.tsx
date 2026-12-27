@@ -90,7 +90,7 @@ type BalanceSheet = {
   location_id: string; as_of: string; opening_as_of: string | null;
   opening_cash: string; pos_cash_sales: string; pos_cash_refunds: string;
   owner_contributions: string; owner_draws: string; cash: string;
-  invoice_receivables: string; inventory: string; fixed_assets: string; total_assets: string;
+  invoice_receivables: string; inventory: string; fixed_assets: string; bank_balances: string; total_assets: string;
   store_credit: string; customer_deposits: string;
   sales_tax_collected: string; sales_tax_remitted: string; sales_tax_owed: string;
   vendor_bills_total: string; vendor_bill_payments: string; accounts_payable: string; total_liabilities: string;
@@ -113,6 +113,18 @@ type FixedAsset = {
   note: string | null; entered_by: string | null; entered_at: string; voided: boolean; void_reason: string | null;
 };
 type FixedAssets = { location_id: string; assets: FixedAsset[]; notes: string[] };
+type BankAccount = {
+  id: string; location_id: string; name: string; account_reference: string | null; note: string | null;
+  entered_by: string | null; entered_at: string; voided: boolean; void_reason: string | null;
+  latest_balance: string | null; latest_date: string | null;
+};
+type BankAccounts = { location_id: string; accounts: BankAccount[]; notes: string[] };
+type BankReconciliation = {
+  id: string; location_id: string; account_id: string; account_name: string; reconciliation_date: string;
+  statement_balance: string; note: string | null; entered_by: string | null; entered_at: string;
+  voided: boolean; void_reason: string | null;
+};
+type BankReconciliations = { location_id: string; reconciliations: BankReconciliation[]; notes: string[] };
 type TaxRemittance = {
   id: string; location_id: string; remittance_date: string; jurisdiction_level: 'state' | 'county' | 'city';
   jurisdiction_name: string; amount: string; note: string | null; entered_by: string | null; entered_at: string;
@@ -289,6 +301,20 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [assetMessage, setAssetMessage] = useState<string | null>(null);
   const [voidingAssetId, setVoidingAssetId] = useState<string | null>(null);
   const [assetVoidReason, setAssetVoidReason] = useState('');
+  const [bankAccounts, setBankAccounts] = useState<BankAccounts | null>(null);
+  const [bankAccountsLoading, setBankAccountsLoading] = useState(false);
+  const [bankAccountsError, setBankAccountsError] = useState<string | null>(null);
+  const [bankAccountDraft, setBankAccountDraft] = useState({ name: '', account_reference: '', note: '' });
+  const [bankAccountMessage, setBankAccountMessage] = useState<string | null>(null);
+  const [voidingBankAccountId, setVoidingBankAccountId] = useState<string | null>(null);
+  const [bankAccountVoidReason, setBankAccountVoidReason] = useState('');
+  const [bankReconciliations, setBankReconciliations] = useState<BankReconciliations | null>(null);
+  const [reconciliationsLoading, setReconciliationsLoading] = useState(false);
+  const [reconciliationsError, setReconciliationsError] = useState<string | null>(null);
+  const [reconciliationDraft, setReconciliationDraft] = useState({ account_id: '', reconciliation_date: today(), statement_balance: '', note: '' });
+  const [reconciliationMessage, setReconciliationMessage] = useState<string | null>(null);
+  const [voidingReconciliationId, setVoidingReconciliationId] = useState<string | null>(null);
+  const [reconciliationVoidReason, setReconciliationVoidReason] = useState('');
   const [asOf, setAsOf] = useState(today());
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -536,6 +562,85 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     });
   }
 
+  async function loadBankAccounts() {
+    if (!locationId) return;
+    setBankAccountsLoading(true); setBankAccountsError(null);
+    try {
+      setBankAccounts(await request<BankAccounts>(`/api/v1/reports/bank-accounts?location_id=${encodeURIComponent(locationId)}`));
+    } catch (caught) {
+      setBankAccounts(null); setBankAccountsError(msg(caught));
+    } finally { setBankAccountsLoading(false); }
+  }
+
+  async function addBankAccount(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      setBankAccountMessage(null);
+      const reference = bankAccountDraft.account_reference.trim();
+      const note = bankAccountDraft.note.trim();
+      await request(`/api/v1/reports/bank-accounts?location_id=${encodeURIComponent(locationId)}`, json('POST', {
+        name: bankAccountDraft.name,
+        ...(reference ? { account_reference: reference } : {}),
+        ...(note ? { note } : {}),
+      }));
+      setBankAccountDraft({ ...bankAccountDraft, name: '', account_reference: '', note: '' });
+      setBankAccountMessage('Bank account saved.');
+      await loadBankAccounts();
+    });
+  }
+
+  async function voidBankAccount(event: React.FormEvent, account: BankAccount) {
+    event.preventDefault();
+    const reason = bankAccountVoidReason.trim();
+    if (!reason) return;
+    await run(async () => {
+      await request(`/api/v1/reports/bank-accounts/${encodeURIComponent(account.id)}/void`, json('POST', { reason }));
+      setVoidingBankAccountId(null); setBankAccountVoidReason('');
+      setBankAccountMessage('Bank account voided.');
+      await loadBankAccounts();
+    });
+  }
+
+  async function loadBankReconciliations() {
+    if (!locationId) return;
+    setReconciliationsLoading(true); setReconciliationsError(null);
+    try {
+      setBankReconciliations(await request<BankReconciliations>(`/api/v1/reports/bank-reconciliations?location_id=${encodeURIComponent(locationId)}`));
+    } catch (caught) {
+      setBankReconciliations(null); setReconciliationsError(msg(caught));
+    } finally { setReconciliationsLoading(false); }
+  }
+
+  async function addBankReconciliation(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId) return;
+    await run(async () => {
+      setReconciliationMessage(null);
+      const note = reconciliationDraft.note.trim();
+      await request(`/api/v1/reports/bank-reconciliations?location_id=${encodeURIComponent(locationId)}`, json('POST', {
+        account_id: reconciliationDraft.account_id, reconciliation_date: reconciliationDraft.reconciliation_date,
+        statement_balance: reconciliationDraft.statement_balance,
+        ...(note ? { note } : {}),
+      }));
+      setReconciliationDraft({ ...reconciliationDraft, statement_balance: '', note: '' });
+      setReconciliationMessage('Bank reconciliation saved.');
+      await Promise.all([loadBankReconciliations(), loadBankAccounts()]);
+    });
+  }
+
+  async function voidBankReconciliation(event: React.FormEvent, reconciliation: BankReconciliation) {
+    event.preventDefault();
+    const reason = reconciliationVoidReason.trim();
+    if (!reason) return;
+    await run(async () => {
+      await request(`/api/v1/reports/bank-reconciliations/${encodeURIComponent(reconciliation.id)}/void`, json('POST', { reason }));
+      setVoidingReconciliationId(null); setReconciliationVoidReason('');
+      setReconciliationMessage('Bank reconciliation voided.');
+      await Promise.all([loadBankReconciliations(), loadBankAccounts()]);
+    });
+  }
+
   useEffect(() => {
     if (!locationId || !canReports) return;
     void loadOpening();
@@ -544,6 +649,8 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     void loadVendorBills();
     void loadBillPayments();
     void loadFixedAssets();
+    void loadBankAccounts();
+    void loadBankReconciliations();
     if (canReportsManage) void request<Vendor[]>(`/api/v1/procurement/vendors?location_id=${encodeURIComponent(locationId)}`).then(setVendors).catch(() => setVendors([]));
   }, [locationId, canReports]);
 
@@ -766,7 +873,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
       {canReports && <>
         <h2>Reports</h2>
         <div className="toolbar">
-          <button type="button" onClick={() => { void loadOpening(); void loadOwnerMovements(); void loadTaxRemittances(); void loadVendorBills(); void loadBillPayments(); void loadFixedAssets(); void loadReports(); }} disabled={busy}>Run reports</button>
+          <button type="button" onClick={() => { void loadOpening(); void loadOwnerMovements(); void loadTaxRemittances(); void loadVendorBills(); void loadBillPayments(); void loadFixedAssets(); void loadBankAccounts(); void loadBankReconciliations(); void loadReports(); }} disabled={busy}>Run reports</button>
           {locationId && <a href={`/api/v1/reports/pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download payment-based invoice P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/accrual-pnl.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download accrual P&amp;L CSV</a>}
           {locationId && <a href={`/api/v1/reports/cash-flow.csv?location_id=${encodeURIComponent(locationId)}&from=${from}&to=${to}`}>Download cash flow CSV</a>}
@@ -1038,6 +1145,87 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <p>{fixedAssets.notes.join(' ')}</p>
           </>}
         </section>}
+        {(bankAccountsLoading || bankAccountsError || bankAccounts) && <section aria-label="Bank accounts">
+          <h3>Bank accounts</h3>
+          {bankAccountsLoading && <p role="status">Loading bank accounts…</p>}
+          {bankAccountsError && <p className="alert error" role="alert">{bankAccountsError}</p>}
+          {bankAccountMessage && <p role="status">{bankAccountMessage}</p>}
+          {canReportsManage && <form onSubmit={event => void addBankAccount(event)} aria-label="Add bank account">
+            <label className="field">Name<input required maxLength={200} value={bankAccountDraft.name} disabled={busy}
+              onChange={event => setBankAccountDraft({ ...bankAccountDraft, name: event.target.value })} /></label>
+            <label className="field">Account reference (optional)<input maxLength={40} value={bankAccountDraft.account_reference} disabled={busy}
+              onChange={event => setBankAccountDraft({ ...bankAccountDraft, account_reference: event.target.value })} /></label>
+            <label className="field">Note (optional)<input maxLength={400} value={bankAccountDraft.note} disabled={busy}
+              onChange={event => setBankAccountDraft({ ...bankAccountDraft, note: event.target.value })} /></label>
+            <button type="submit" disabled={busy}>Add bank account</button>
+          </form>}
+          {bankAccounts && bankAccounts.location_id === locationId && <>
+            {bankAccounts.accounts.length === 0 ? <p>No bank accounts are saved for this location.</p> :
+              <div className="table-wrap" role="region" aria-label="Bank accounts table" tabIndex={0}><table>
+                <thead><tr><th>Name</th><th>Reference</th><th>Note</th><th>Latest statement date</th><th>Latest statement balance</th><th>Entered by user ID</th><th>Entered at</th><th>Status</th><th></th></tr></thead>
+                <tbody>{bankAccounts.accounts.map(account => <tr key={account.id}>
+                  <td>{account.name}</td><td>{account.account_reference ?? '-'}</td><td>{account.note ?? '-'}</td>
+                  <td>{account.latest_date ?? '-'}</td><td>{account.latest_balance ?? '-'}</td>
+                  <td>{account.entered_by ?? 'Not recorded'}</td><td>{account.entered_at}</td>
+                  <td>{account.voided ? `Voided: ${account.void_reason ?? ''}` : 'Active'}</td>
+                  <td>{canReportsManage && !account.voided && (voidingBankAccountId === account.id
+                    ? <form onSubmit={event => void voidBankAccount(event, account)} aria-label={`Void bank account ${account.name}`} className="row-actions">
+                      <label className="field">Reason for voiding<input required maxLength={400} value={bankAccountVoidReason} disabled={busy}
+                        onChange={event => setBankAccountVoidReason(event.target.value)} /></label>
+                      <button disabled={busy || !bankAccountVoidReason.trim()}>Confirm void</button>
+                      <button type="button" className="secondary" disabled={busy}
+                        onClick={() => { setVoidingBankAccountId(null); setBankAccountVoidReason(''); }}>Cancel</button>
+                    </form>
+                    : <button type="button" className="secondary" disabled={busy}
+                      onClick={() => { setVoidingBankAccountId(account.id); setBankAccountVoidReason(''); }}>Void</button>)}</td>
+                </tr>)}</tbody>
+              </table></div>}
+            <p>{bankAccounts.notes.join(' ')}</p>
+          </>}
+        </section>}
+        {(reconciliationsLoading || reconciliationsError || bankReconciliations) && <section aria-label="Bank reconciliations">
+          <h3>Bank reconciliations</h3>
+          {reconciliationsLoading && <p role="status">Loading bank reconciliations…</p>}
+          {reconciliationsError && <p className="alert error" role="alert">{reconciliationsError}</p>}
+          {reconciliationMessage && <p role="status">{reconciliationMessage}</p>}
+          {canReportsManage && <form onSubmit={event => void addBankReconciliation(event)} aria-label="Add bank reconciliation">
+            <label className="field">Bank account<select required value={reconciliationDraft.account_id} disabled={busy}
+              onChange={event => setReconciliationDraft({ ...reconciliationDraft, account_id: event.target.value })}>
+              <option value="">Choose an account</option>{(bankAccounts?.accounts ?? []).filter(account => !account.voided).map(account =>
+                <option key={account.id} value={account.id}>{account.name}{account.account_reference ? ` (${account.account_reference})` : ''}</option>)}
+            </select></label>
+            <label className="field">Statement date<input type="date" required value={reconciliationDraft.reconciliation_date} disabled={busy}
+              onChange={event => setReconciliationDraft({ ...reconciliationDraft, reconciliation_date: event.target.value })} /></label>
+            <label className="field">Statement balance<input required inputMode="decimal" value={reconciliationDraft.statement_balance} disabled={busy}
+              onChange={event => setReconciliationDraft({ ...reconciliationDraft, statement_balance: event.target.value })} /></label>
+            <label className="field">Note (optional)<input maxLength={400} value={reconciliationDraft.note} disabled={busy}
+              onChange={event => setReconciliationDraft({ ...reconciliationDraft, note: event.target.value })} /></label>
+            <button type="submit" disabled={busy || !reconciliationDraft.account_id}>Add bank reconciliation</button>
+          </form>}
+          {bankReconciliations && bankReconciliations.location_id === locationId && <>
+            {bankReconciliations.reconciliations.length === 0 ? <p>No bank reconciliations are saved for this location.</p> :
+              <div className="table-wrap" role="region" aria-label="Bank reconciliations table" tabIndex={0}><table>
+                <thead><tr><th>Statement date</th><th>Bank account</th><th>Statement balance</th><th>Note</th><th>Entered by user ID</th><th>Entered at</th><th>Status</th><th></th></tr></thead>
+                <tbody>{bankReconciliations.reconciliations.map(reconciliation => <tr key={reconciliation.id}>
+                  <td>{reconciliation.reconciliation_date}</td><td>{reconciliation.account_name}</td>
+                  <td>{reconciliation.statement_balance}</td><td>{reconciliation.note ?? '-'}</td>
+                  <td>{reconciliation.entered_by ?? 'Not recorded'}</td><td>{reconciliation.entered_at}</td>
+                  <td>{reconciliation.voided ? `Voided: ${reconciliation.void_reason ?? ''}` : 'Active'}</td>
+                  <td>{canReportsManage && !reconciliation.voided && (voidingReconciliationId === reconciliation.id
+                    ? <form onSubmit={event => void voidBankReconciliation(event, reconciliation)} aria-label={`Void bank reconciliation ${reconciliation.reconciliation_date}`} className="row-actions">
+                      <label className="field">Reason for voiding<input required maxLength={400} value={reconciliationVoidReason} disabled={busy}
+                        onChange={event => setReconciliationVoidReason(event.target.value)} /></label>
+                      <button disabled={busy || !reconciliationVoidReason.trim()}>Confirm void</button>
+                      <button type="button" className="secondary" disabled={busy}
+                        onClick={() => { setVoidingReconciliationId(null); setReconciliationVoidReason(''); }}>Cancel</button>
+                    </form>
+                    : <button type="button" className="secondary" disabled={busy}
+                      onClick={() => { setVoidingReconciliationId(reconciliation.id); setReconciliationVoidReason(''); }}>Void</button>)}</td>
+                </tr>)}</tbody>
+              </table></div>}
+            <p>{bankReconciliations.notes.join(' ')}</p>
+          </>}
+        </section>}
         {pnl && <section aria-label="Payment-based invoice P and L summary">
           <h3>P&amp;L summary: invoice payments</h3>
           <dl>
@@ -1177,6 +1365,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <dt>Invoice receivables</dt><dd>{balanceSheet.invoice_receivables}</dd>
             <dt>Inventory at cost</dt><dd>{balanceSheet.inventory}</dd>
             <dt>Fixed assets at cost</dt><dd>{balanceSheet.fixed_assets}</dd>
+            <dt>Bank balances</dt><dd>{balanceSheet.bank_balances}</dd>
             <dt>Total assets</dt><dd>{balanceSheet.total_assets}</dd>
             <dt>Store credit</dt><dd>{balanceSheet.store_credit}</dd>
             <dt>Customer deposits</dt><dd>{balanceSheet.customer_deposits}</dd>

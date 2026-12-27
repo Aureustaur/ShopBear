@@ -84,7 +84,7 @@ describe('balance sheet report', () => {
     expect(empty.json()).toMatchObject({
       location_id: location, as_of: '2026-12-31', opening_as_of: null,
       opening_cash: '0.00', pos_cash_sales: '0.00', pos_cash_refunds: '0.00', cash: '0.00',
-      invoice_receivables: '0.00', inventory: '0.00', fixed_assets: '0.00', total_assets: '0.00',
+      invoice_receivables: '0.00', inventory: '0.00', fixed_assets: '0.00', bank_balances: '0.00', total_assets: '0.00',
       store_credit: '0.00', customer_deposits: '0.00', total_liabilities: '0.00',
       owner_contributions: '0.00', owner_draws: '0.00', opening_owner_equity: '0.00', owner_equity: '0.00',
       sales_tax_collected: '0.00', sales_tax_remitted: '0.00', sales_tax_owed: '0.00',
@@ -192,31 +192,49 @@ describe('balance sheet report', () => {
       payload: { reason: 'Scrapped' } })).statusCode).toBe(201);
     expect((await managerInject({ method: 'POST', url: assetsUrl, payload: { acquired_date: '2027-01-05', name: 'Future shelf', cost: '30.00' } })).statusCode).toBe(201);
 
+    // Bank balances: for checking, the latest statement on or before 2026-12-31 is 450.00 on 2026-09-30.
+    // An earlier 300.00 statement, a voided statement, and a 2027 statement are excluded. Savings has only a 2027 statement, so it counts as zero.
+    const bankAccountsUrl = `/api/v1/reports/bank-accounts?location_id=${location}`;
+    const reconciliationsUrl = `/api/v1/reports/bank-reconciliations?location_id=${location}`;
+    const checking = await managerInject({ method: 'POST', url: bankAccountsUrl, payload: { name: 'Main checking', account_reference: '4821' } });
+    expect(checking.statusCode).toBe(201);
+    const checkingId: string = checking.json().id;
+    const savings = await managerInject({ method: 'POST', url: bankAccountsUrl, payload: { name: 'Savings' } });
+    expect(savings.statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: reconciliationsUrl, payload: { account_id: checkingId, reconciliation_date: '2026-05-31', statement_balance: '300.00' } })).statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: reconciliationsUrl, payload: { account_id: checkingId, reconciliation_date: '2026-09-30', statement_balance: '450.00', note: 'September statement' } })).statusCode).toBe(201);
+    const voidedStatement = await managerInject({ method: 'POST', url: reconciliationsUrl, payload: { account_id: checkingId, reconciliation_date: '2026-10-31', statement_balance: '999.00' } });
+    expect(voidedStatement.statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: `/api/v1/reports/bank-reconciliations/${voidedStatement.json().id}/void`, payload: { reason: 'Wrong account' } })).statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: reconciliationsUrl, payload: { account_id: checkingId, reconciliation_date: '2027-01-05', statement_balance: '100.00' } })).statusCode).toBe(201);
+    expect((await managerInject({ method: 'POST', url: reconciliationsUrl, payload: { account_id: savings.json().id, reconciliation_date: '2027-01-05', statement_balance: '50.00' } })).statusCode).toBe(201);
+
     // Known dataset as of 2026-12-31:
     // Cash = 100.00 opening + 40.00 POS cash sales - 20.00 POS cash refunds + 30.00 contributions - 10.00 draws = 140.00.
-    // Inventory = 9 units at 5.00 = 45.00. Receivables = 100.00 + 55.00 taxed invoice = 155.00. Fixed assets = 200.00.
+    // Inventory = 9 units at 5.00 = 45.00. Receivables = 100.00 + 55.00 taxed invoice = 155.00. Fixed assets = 200.00. Bank balances = 450.00.
     // Sales tax collected = 5.00, remitted = 2.00, owed = 3.00.
     // Vendor bills = 25.00 + 8.00 = 33.00, bill payments = 10.00, accounts payable = 23.00.
     // Liabilities = 30.00 deposits + 3.00 tax owed + 23.00 accounts payable = 56.00.
     // Equity = -40.00 opening + 30.00 contributions - 10.00 draws = -20.00.
-    // Total assets = 140.00 + 155.00 + 45.00 + 200.00 = 540.00. Check = 540.00 - 56.00 - (-20.00) = 504.00.
+    // Total assets = 140.00 + 155.00 + 45.00 + 200.00 + 450.00 = 990.00. Check = 990.00 - 56.00 - (-20.00) = 954.00.
     const report = await managerInject({ method: 'GET', url: reportUrl('2026-12-31') });
     expect(report.statusCode).toBe(200);
     expect(report.json()).toMatchObject({
       location_id: location, as_of: '2026-12-31', opening_as_of: '2026-01-01',
       opening_cash: '100.00', pos_cash_sales: '40.00', pos_cash_refunds: '20.00',
       owner_contributions: '30.00', owner_draws: '10.00', cash: '140.00',
-      invoice_receivables: '155.00', inventory: '45.00', fixed_assets: '200.00', total_assets: '540.00',
+      invoice_receivables: '155.00', inventory: '45.00', fixed_assets: '200.00', bank_balances: '450.00', total_assets: '990.00',
       store_credit: '0.00', customer_deposits: '30.00',
       sales_tax_collected: '5.00', sales_tax_remitted: '2.00', sales_tax_owed: '3.00',
       vendor_bills_total: '33.00', vendor_bill_payments: '10.00', accounts_payable: '23.00', total_liabilities: '56.00',
-      opening_owner_equity: '-40.00', owner_equity: '-20.00', check: '504.00',
+      opening_owner_equity: '-40.00', owner_equity: '-20.00', check: '954.00',
     });
     expect(report.json().notes.join(' ')).toContain('not a complete balance sheet');
     expect(report.json().notes.join(' ')).toContain('contributions');
     expect(report.json().notes.join(' ')).toContain('Sales tax owed');
     expect(report.json().notes.join(' ')).toContain('Accounts payable');
     expect(report.json().notes.join(' ')).toContain('Fixed assets');
+    expect(report.json().notes.join(' ')).toContain('Bank balances');
 
     // The as-of date cannot be before the opening date, and the default date is today.
     expect((await managerInject({ method: 'GET', url: reportUrl('2025-12-31') })).statusCode).toBe(400);
@@ -236,7 +254,8 @@ describe('balance sheet report', () => {
     expect(csvText).toContain('assets,owner_draws,10.00');
     expect(csvText).toContain('assets,cash,140.00');
     expect(csvText).toContain('assets,fixed_assets,200.00');
-    expect(csvText).toContain('assets,total_assets,540.00');
+    expect(csvText).toContain('assets,bank_balances,450.00');
+    expect(csvText).toContain('assets,total_assets,990.00');
     expect(csvText).toContain('tax,sales_tax_collected,5.00');
     expect(csvText).toContain('tax,sales_tax_remitted,2.00');
     expect(csvText).toContain('tax,sales_tax_owed,3.00');
@@ -247,7 +266,7 @@ describe('balance sheet report', () => {
     expect(csvText).toContain('liabilities,total_liabilities,56.00');
     expect(csvText).toContain('equity,opening_owner_equity,-40.00');
     expect(csvText).toContain('equity,owner_equity,-20.00');
-    expect(csvText).toContain('check,assets_minus_liabilities_minus_equity,504.00');
+    expect(csvText).toContain('check,assets_minus_liabilities_minus_equity,954.00');
     expect(csvText).toContain('note,,');
 
     // PDF: white-label document with the report filename.

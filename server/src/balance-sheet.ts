@@ -107,10 +107,39 @@ export const fixedAssetVoidInput = z.object({
 }).strict();
 export type FixedAssetVoidInput = z.infer<typeof fixedAssetVoidInput>;
 
+// Manager-only: record a bank account for a location.
+export const bankAccountInput = z.object({
+  name: z.string().trim().min(1).max(200),
+  account_reference: z.string().trim().max(40).optional(),
+  note: z.string().trim().max(400).optional(),
+}).strict();
+export type BankAccountInput = z.infer<typeof bankAccountInput>;
+
+// Manager-only: void a bank account with a reason.
+export const bankAccountVoidInput = z.object({
+  reason: z.string().trim().min(1).max(400),
+}).strict();
+export type BankAccountVoidInput = z.infer<typeof bankAccountVoidInput>;
+
+// Manager-only: record a hand-entered bank statement balance for one account.
+export const bankReconciliationInput = z.object({
+  account_id: uuid,
+  reconciliation_date: isoDate,
+  statement_balance: moneyInput(true),
+  note: z.string().trim().max(400).optional(),
+}).strict();
+export type BankReconciliationInput = z.infer<typeof bankReconciliationInput>;
+
+// Manager-only: void a bank reconciliation with a reason.
+export const bankReconciliationVoidInput = z.object({
+  reason: z.string().trim().min(1).max(400),
+}).strict();
+export type BankReconciliationVoidInput = z.infer<typeof bankReconciliationVoidInput>;
+
 const NOTES = [
   'Opening amounts are entered by hand. They are not calculated from the ledger.',
   'Owner contributions and draws after the opening date are tracked separately.',
-  'Not a complete balance sheet: no bank accounts or reconciliation.',
+  'Not a complete balance sheet: bank reconciliations record statement balances by hand and do not match individual transactions.',
 ];
 
 const MOVEMENT_NOTES = [
@@ -122,25 +151,37 @@ const MOVEMENT_NOTES = [
 const REMITTANCE_NOTES = [
   'Sales tax remittances reduce sales tax owed on the balance sheet. Record the amount paid to each tax authority and the date it was paid.',
   'Remittances on or before the as-of date reduce sales tax owed. Voided remittances stay in the list and are skipped by the balance sheet.',
-  'Remittances do not change the cash line; bank accounts are not tracked.',
+  'Remittances do not change the cash line and are not posted to bank accounts.',
 ];
 
 const BILL_NOTES = [
   'Vendor bills add to accounts payable on the balance sheet from the bill date.',
   'Voided bills stay in the list and are skipped by the balance sheet. Void the bill payments first to void a bill.',
-  'Bill payments do not change the cash line; bank accounts are not tracked.',
+  'Bill payments do not change the cash line and are not posted to bank accounts.',
 ];
 
 const BILL_PAYMENT_NOTES = [
   'Vendor bill payments reduce accounts payable on the balance sheet. Record the amount paid on each bill and the date it was paid.',
   'Payments on or before the as-of date reduce accounts payable. Voided payments stay in the list and are skipped by the balance sheet.',
-  'Bill payments do not change the cash line; bank accounts are not tracked.',
+  'Bill payments do not change the cash line and are not posted to bank accounts.',
 ];
 
 const FIXED_ASSET_NOTES = [
   'Fixed assets add to assets on the balance sheet at cost from the acquired date.',
   'Voided assets stay in the list and are skipped by the balance sheet.',
   'Depreciation and disposal are not tracked; a sold or retired asset is voided with a reason.',
+];
+
+const BANK_NOTES = [
+  'Bank balances come from the latest non-voided reconciliation on or before the as-of date for each non-voided bank account. An account with no reconciliation on or before that date counts as zero.',
+  'Reconciliations are statement balances typed in by hand from bank statements. They do not match individual transactions and do not change the cash line.',
+  'Void the bank reconciliations first to void a bank account. Voided accounts and reconciliations stay in the list and are skipped by the balance sheet.',
+];
+
+const BANK_RECONCILIATION_NOTES = [
+  'A reconciliation records the bank statement balance for one account on one date. Record the date of the statement and the closing balance on it.',
+  'Balances can be negative when the account is overdrawn. Reconciliations on or before the as-of date are used by the balance sheet; the latest one for each account counts.',
+  'These are statement balances typed in by hand. They do not match individual transactions and do not change the cash line.',
 ];
 
 const OPENING_COLUMNS = sql`location_id, as_of::text AS as_of,
@@ -163,6 +204,17 @@ const PAYMENT_COLUMNS = sql`p.id, p.location_id, p.bill_id, b.bill_date::text AS
   pv.id IS NOT NULL AS voided, pv.reason AS void_reason`;
 const ASSET_COLUMNS = sql`a.id, a.location_id, a.name, a.asset_tag, a.acquired_date::text AS acquired_date,
   a.cost::text AS cost, a.note, a.entered_by, a.entered_at, v.id IS NOT NULL AS voided, v.reason AS void_reason`;
+const BANK_ACCOUNT_COLUMNS = sql`a.id, a.location_id, a.name, a.account_reference, a.note, a.entered_by, a.entered_at,
+  av.id IS NOT NULL AS voided, av.reason AS void_reason,
+  (SELECT r.statement_balance::text FROM bank_reconciliations r
+    WHERE r.account_id=a.id AND NOT EXISTS (SELECT 1 FROM bank_reconciliation_voids rv WHERE rv.reconciliation_id=r.id)
+    ORDER BY r.reconciliation_date DESC, r.entered_at DESC, r.id DESC LIMIT 1) AS latest_balance,
+  (SELECT r.reconciliation_date::text FROM bank_reconciliations r
+    WHERE r.account_id=a.id AND NOT EXISTS (SELECT 1 FROM bank_reconciliation_voids rv WHERE rv.reconciliation_id=r.id)
+    ORDER BY r.reconciliation_date DESC, r.entered_at DESC, r.id DESC LIMIT 1) AS latest_date`;
+const BANK_RECONCILIATION_COLUMNS = sql`r.id, r.location_id, r.account_id, a.name AS account_name,
+  r.reconciliation_date::text AS reconciliation_date, r.statement_balance::text AS statement_balance, r.note,
+  r.entered_by, r.entered_at, rv.id IS NOT NULL AS voided, rv.reason AS void_reason`;
 
 const cents = (value: unknown): number => Math.round(Number(value ?? 0) * 100);
 const money = (value: number): string => (value / 100).toFixed(2);
@@ -466,8 +518,114 @@ export async function voidFixedAsset(db: Kysely<unknown>, p: Principal | null, i
   });
 }
 
+export async function bankAccountsReport(db: Kysely<unknown>, p: Principal | null, q: BalanceSheetOpeningQuery): Promise<Row> {
+  const actor = await access(db, p, 'reports.read', q.location_id);
+  const accounts = (await sql<Row>`SELECT ${BANK_ACCOUNT_COLUMNS}
+    FROM bank_accounts a
+    LEFT JOIN bank_account_voids av ON av.account_id=a.id
+    WHERE a.organization_id=${actor.orgId} AND a.location_id=${q.location_id}
+    ORDER BY a.name, a.id`.execute(db)).rows;
+  return { location_id: q.location_id, accounts, notes: BANK_NOTES };
+}
+
+export async function createBankAccount(db: Kysely<unknown>, p: Principal | null, location: string, input: BankAccountInput): Promise<Row> {
+  const actor = await access(db, p, 'reports.manage', location);
+  return db.transaction().execute(async trx => {
+    const reference = input.account_reference ? input.account_reference : null;
+    const note = input.note ? input.note : null;
+    const row = (await sql<Row>`INSERT INTO bank_accounts(organization_id, location_id, name, account_reference, note, entered_by, entered_at)
+      VALUES (${actor.orgId}, ${location}, ${input.name}, ${reference}, ${note}, ${actor.userId}, now())
+      RETURNING id, location_id, name, account_reference, note, entered_by, entered_at`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Bank account save failed');
+    const saved: Row = { ...row, voided: false, void_reason: null, latest_balance: null, latest_date: null };
+    await auditAuth(trx, actor, 'bank_account.create', 'bank_account', row.id, location, saved);
+    return saved;
+  });
+}
+
+export async function voidBankAccount(db: Kysely<unknown>, p: Principal | null, id: string, reason: string): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const account = (await sql<Row>`SELECT ${BANK_ACCOUNT_COLUMNS}
+      FROM bank_accounts a
+      LEFT JOIN bank_account_voids av ON av.account_id=a.id
+      WHERE a.organization_id=${actor.orgId} AND a.id=${id} FOR UPDATE OF a`.execute(trx)).rows[0];
+    if (!account || typeof account.location_id !== 'string') throw new PlatformError('Bank account not found', 404);
+    const location = account.location_id;
+    await access(trx, actor, 'reports.manage', location);
+    if (account.voided) throw new PlatformError('Bank account is already voided', 409);
+    const active = (await sql<{ n: string }>`SELECT count(*)::text AS n FROM bank_reconciliations r
+      WHERE r.account_id=${id} AND NOT EXISTS (SELECT 1 FROM bank_reconciliation_voids rv WHERE rv.reconciliation_id=r.id)`.execute(trx)).rows[0];
+    if (active && active.n !== '0') throw new PlatformError('Void the bank reconciliations first', 409);
+    const row = (await sql<Row>`INSERT INTO bank_account_voids(organization_id, location_id, account_id, reason, voided_by)
+      VALUES (${actor.orgId}, ${location}, ${id}, ${reason}, ${actor.userId}) RETURNING id, reason, voided_by, created_at`.execute(trx)).rows[0];
+    if (!row) throw new Error('Bank account void failed');
+    await auditAuth(trx, actor, 'bank_account.void', 'bank_account', id, location, row);
+    return { ...account, voided: true, void_reason: row.reason };
+  });
+}
+
+export async function bankReconciliationsReport(db: Kysely<unknown>, p: Principal | null, q: BalanceSheetOpeningQuery): Promise<Row> {
+  const actor = await access(db, p, 'reports.read', q.location_id);
+  const reconciliations = (await sql<Row>`SELECT ${BANK_RECONCILIATION_COLUMNS}
+    FROM bank_reconciliations r
+    JOIN bank_accounts a ON a.location_id=r.location_id AND a.id=r.account_id
+    LEFT JOIN bank_reconciliation_voids rv ON rv.reconciliation_id=r.id
+    WHERE r.organization_id=${actor.orgId} AND r.location_id=${q.location_id}
+    ORDER BY r.reconciliation_date, r.entered_at, r.id`.execute(db)).rows;
+  return { location_id: q.location_id, reconciliations, notes: BANK_RECONCILIATION_NOTES };
+}
+
+export async function createBankReconciliation(db: Kysely<unknown>, p: Principal | null, location: string, input: BankReconciliationInput): Promise<Row> {
+  const actor = await access(db, p, 'reports.manage', location);
+  return db.transaction().execute(async trx => {
+    const account = (await sql<{ id: string; name: string; void_id: string | null }>`SELECT a.id, a.name,
+        (SELECT av.id FROM bank_account_voids av WHERE av.account_id=a.id) AS void_id
+      FROM bank_accounts a
+      WHERE a.organization_id=${actor.orgId} AND a.location_id=${location} AND a.id=${input.account_id}
+      FOR UPDATE`.execute(trx)).rows[0];
+    if (!account) throw new PlatformError('Bank account not found', 404);
+    if (account.void_id) throw new PlatformError('Bank account is voided', 409);
+    const duplicate = (await sql<{ id: string }>`SELECT r.id FROM bank_reconciliations r
+      WHERE r.account_id=${account.id} AND r.reconciliation_date=${input.reconciliation_date}::date
+        AND NOT EXISTS (SELECT 1 FROM bank_reconciliation_voids rv WHERE rv.reconciliation_id=r.id)`.execute(trx)).rows[0];
+    if (duplicate) throw new PlatformError('A reconciliation for this bank account and date already exists', 409);
+    const note = input.note ? input.note : null;
+    const row = (await sql<Row>`INSERT INTO bank_reconciliations(organization_id, location_id, account_id, reconciliation_date, statement_balance, note, entered_by, entered_at)
+      VALUES (${actor.orgId}, ${location}, ${account.id}, ${input.reconciliation_date}::date, ${input.statement_balance}::numeric, ${note}, ${actor.userId}, now())
+      RETURNING id, location_id, account_id, reconciliation_date::text AS reconciliation_date, statement_balance::text AS statement_balance,
+        note, entered_by, entered_at`.execute(trx)).rows[0];
+    if (!row || typeof row.id !== 'string') throw new Error('Bank reconciliation save failed');
+    const saved: Row = { ...row, account_name: account.name, voided: false, void_reason: null };
+    await auditAuth(trx, actor, 'bank_reconciliation.create', 'bank_reconciliation', row.id, location, saved);
+    return saved;
+  });
+}
+
+export async function voidBankReconciliation(db: Kysely<unknown>, p: Principal | null, id: string, reason: string): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const reconciliation = (await sql<Row>`SELECT ${BANK_RECONCILIATION_COLUMNS}
+      FROM bank_reconciliations r
+      JOIN bank_accounts a ON a.location_id=r.location_id AND a.id=r.account_id
+      LEFT JOIN bank_reconciliation_voids rv ON rv.reconciliation_id=r.id
+      WHERE r.organization_id=${actor.orgId} AND r.id=${id} FOR UPDATE OF r`.execute(trx)).rows[0];
+    if (!reconciliation || typeof reconciliation.location_id !== 'string') throw new PlatformError('Bank reconciliation not found', 404);
+    const location = reconciliation.location_id;
+    await access(trx, actor, 'reports.manage', location);
+    if (reconciliation.voided) throw new PlatformError('Bank reconciliation is already voided', 409);
+    const row = (await sql<Row>`INSERT INTO bank_reconciliation_voids(organization_id, location_id, reconciliation_id, reason, voided_by)
+      VALUES (${actor.orgId}, ${location}, ${id}, ${reason}, ${actor.userId}) RETURNING id, reason, voided_by, created_at`.execute(trx)).rows[0];
+    if (!row) throw new Error('Bank reconciliation void failed');
+    await auditAuth(trx, actor, 'bank_reconciliation.void', 'bank_reconciliation', id, location, row);
+    return { ...reconciliation, voided: true, void_reason: row.reason };
+  });
+}
+
 // Balance sheet as of one date, built from the opening amounts and the existing reports.
-// Assets are cash, invoice receivables, inventory at cost, and fixed assets at cost; liabilities are store credit, customer deposits, sales tax owed, and accounts payable.
+// Assets are cash, invoice receivables, inventory at cost, fixed assets at cost, and bank balances; liabilities are store credit, customer deposits, sales tax owed, and accounts payable.
 // Owner equity is the entered opening amount. The check line is assets minus liabilities minus equity.
 export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | null, q: ValuationQuery): Promise<Row> {
   const actor = await access(db, p, 'reports.read', q.location_id);
@@ -520,6 +678,16 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
       AND a.acquired_date <= ${asOf}::date
       AND NOT EXISTS (SELECT 1 FROM fixed_asset_voids v WHERE v.asset_id=a.id)`.execute(db)).rows[0];
   if (!fixed) throw new Error('Fixed asset totals not returned');
+  const bank = (await sql<{ balance: string }>`SELECT COALESCE(sum(latest.statement_balance), 0)::numeric(30,2)::text AS balance
+    FROM (SELECT DISTINCT ON (r.account_id) r.statement_balance
+      FROM bank_reconciliations r
+      JOIN bank_accounts a ON a.location_id=r.location_id AND a.id=r.account_id
+      WHERE r.organization_id=${actor.orgId} AND r.location_id=${q.location_id}
+        AND r.reconciliation_date <= ${asOf}::date
+        AND NOT EXISTS (SELECT 1 FROM bank_reconciliation_voids rv WHERE rv.reconciliation_id=r.id)
+        AND NOT EXISTS (SELECT 1 FROM bank_account_voids av WHERE av.account_id=a.id)
+      ORDER BY r.account_id, r.reconciliation_date DESC, r.entered_at DESC, r.id DESC) latest`.execute(db)).rows[0];
+  if (!bank) throw new Error('Bank balance totals not returned');
   const dated = { location_id: q.location_id, as_of: asOf };
   const [receivables, valuation, liabilities, taxActivity] = await Promise.all([
     invoiceReceivablesReport(db, p, dated),
@@ -537,7 +705,8 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
   const invoiceReceivables = cents(receivables.outstanding_balance);
   const inventory = cents(valuation.total_value);
   const fixedAssets = cents(fixed.cost);
-  const totalAssets = cash + invoiceReceivables + inventory + fixedAssets;
+  const bankBalances = cents(bank.balance);
+  const totalAssets = cash + invoiceReceivables + inventory + fixedAssets + bankBalances;
   const storeCredit = cents(liabilities.store_credit_balance);
   const customerDeposits = cents(liabilities.deposit_balance);
   const salesTaxCollected = cents(taxActivity.total_net_tax);
@@ -554,22 +723,24 @@ export async function balanceSheetReport(db: Kysely<unknown>, p: Principal | nul
     opening_as_of: opening?.as_of ?? null,
     opening_cash: money(openingCash), pos_cash_sales: money(cashSales), pos_cash_refunds: money(cashRefunds),
     owner_contributions: money(contributions), owner_draws: money(draws), cash: money(cash),
-    invoice_receivables: money(invoiceReceivables), inventory: money(inventory), fixed_assets: money(fixedAssets), total_assets: money(totalAssets),
+    invoice_receivables: money(invoiceReceivables), inventory: money(inventory), fixed_assets: money(fixedAssets),
+    bank_balances: money(bankBalances), total_assets: money(totalAssets),
     store_credit: money(storeCredit), customer_deposits: money(customerDeposits),
     sales_tax_collected: money(salesTaxCollected), sales_tax_remitted: money(salesTaxRemitted), sales_tax_owed: money(salesTaxOwed),
     vendor_bills_total: money(vendorBillsTotal), vendor_bill_payments: money(vendorBillPayments), accounts_payable: money(accountsPayable),
     total_liabilities: money(totalLiabilities),
     opening_owner_equity: money(openingEquity), owner_equity: money(ownerEquity), check: money(check),
     notes: [
-      'Assets are cash, invoice receivables, inventory at weighted average cost, and fixed assets at cost. Liabilities are store credit, customer deposits, sales tax owed, and accounts payable.',
-      'Sales tax owed is net tax activity through the as-of date (issued invoice tax less voided invoice tax, plus POS sale tax less POS refund tax) minus recorded sales tax remittances through that date. It can be negative when remittances are more than recorded tax activity. Remittances do not change the cash line; bank accounts are not tracked.',
+      'Assets are cash, invoice receivables, inventory at weighted average cost, fixed assets at cost, and bank balances. Liabilities are store credit, customer deposits, sales tax owed, and accounts payable.',
+      'Sales tax owed is net tax activity through the as-of date (issued invoice tax less voided invoice tax, plus POS sale tax less POS refund tax) minus recorded sales tax remittances through that date. It can be negative when remittances are more than recorded tax activity. Remittances do not change the cash line and are not posted to bank accounts.',
       opening
         ? `Cash is the opening cash at ${opening.as_of} plus POS cash sales less POS cash refunds, owner contributions, and owner draws after that date through the as-of date. POS session opening floats are not added again.`
         : 'No opening amounts are saved, so opening cash and owner equity are zero and all recorded POS cash activity and owner movements through the as-of date are included.',
-      'Accounts payable is non-voided vendor bills dated on or before the as-of date minus non-voided bill payments dated on or before that date. Bill payments do not change the cash line; bank accounts are not tracked.',
+      'Accounts payable is non-voided vendor bills dated on or before the as-of date minus non-voided bill payments dated on or before that date. Bill payments do not change the cash line and are not posted to bank accounts.',
       'Fixed assets are non-voided assets acquired on or before the as-of date, at cost. Depreciation is not tracked; a sold or retired asset is voided with a reason.',
+      'Bank balances are the latest non-voided reconciliation on or before the as-of date for each non-voided bank account. An account with no reconciliation on or before that date counts as zero. Reconciliations are statement balances typed in by hand; they do not match individual transactions and do not change the cash line.',
       'Owner equity is the opening amount plus owner contributions minus owner draws after the opening date. Earnings are not included, so the check line (assets minus liabilities minus equity) is not expected to be zero.',
-      'This is not a complete balance sheet. Full accrual accounting remains open; there are no bank accounts or reconciliation. Dates use the database session time zone and timestamps use transaction-start time, not commit time.',
+      'This is not a complete balance sheet. Full accrual accounting remains open. Bank reconciliations record statement balances by hand and do not match individual transactions. Dates use the database session time zone and timestamps use transaction-start time, not commit time.',
     ],
   };
 }
@@ -582,7 +753,7 @@ export async function balanceSheetCsv(db: Kysely<unknown>, p: Principal | null, 
   add('report', 'as_of', report.as_of);
   add('report', 'opening_as_of', report.opening_as_of ?? '');
   for (const key of ['opening_cash', 'pos_cash_sales', 'pos_cash_refunds', 'owner_contributions', 'owner_draws', 'cash']) add('assets', key, report[key]);
-  for (const key of ['invoice_receivables', 'inventory', 'fixed_assets']) add('assets', key, report[key]);
+  for (const key of ['invoice_receivables', 'inventory', 'fixed_assets', 'bank_balances']) add('assets', key, report[key]);
   add('assets', 'total_assets', report.total_assets);
   for (const key of ['sales_tax_collected', 'sales_tax_remitted', 'sales_tax_owed']) add('tax', key, report[key]);
   for (const key of ['store_credit', 'customer_deposits', 'sales_tax_owed', 'vendor_bills_total', 'vendor_bill_payments', 'accounts_payable']) add('liabilities', key, report[key]);
@@ -619,6 +790,7 @@ export async function balanceSheetPdf(db: Kysely<unknown>, p: Principal | null, 
       { label: 'Invoice receivables', value: text(report.invoice_receivables) },
       { label: 'Inventory at cost', value: text(report.inventory) },
       { label: 'Fixed assets at cost', value: text(report.fixed_assets) },
+      { label: 'Bank balances', value: text(report.bank_balances) },
       { label: 'Total assets', value: text(report.total_assets), strong: true },
     ] },
     { kind: 'heading', text: 'Liabilities' },

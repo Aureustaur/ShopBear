@@ -3,7 +3,7 @@ import type { Kysely } from 'kysely';
 import { z } from 'zod';
 import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
-import { balanceSheetCsv, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createFixedAsset, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, fixedAssetInput, fixedAssetVoidInput, fixedAssetsReport, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidFixedAsset, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
+import { balanceSheetCsv, bankAccountInput, bankAccountVoidInput, bankAccountsReport, bankReconciliationInput, bankReconciliationVoidInput, bankReconciliationsReport, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createBankAccount, createBankReconciliation, createFixedAsset, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, fixedAssetInput, fixedAssetVoidInput, fixedAssetsReport, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidBankAccount, voidBankReconciliation, voidFixedAsset, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
@@ -117,7 +117,7 @@ const balanceSheetOpeningResponse = obj({
 const balanceSheetResponse = obj({
   location_id: id, as_of: dateString, opening_as_of: { type: ['string', 'null'] },
   opening_cash: numericString, pos_cash_sales: numericString, pos_cash_refunds: numericString, cash: numericString,
-  invoice_receivables: numericString, inventory: numericString, fixed_assets: numericString, total_assets: numericString,
+  invoice_receivables: numericString, inventory: numericString, fixed_assets: numericString, bank_balances: numericString, total_assets: numericString,
   store_credit: numericString, customer_deposits: numericString,
   sales_tax_collected: numericString, sales_tax_remitted: numericString, sales_tax_owed: numericString,
   vendor_bills_total: numericString, vendor_bill_payments: numericString, accounts_payable: numericString, total_liabilities: numericString,
@@ -125,7 +125,7 @@ const balanceSheetResponse = obj({
   opening_owner_equity: numericString, owner_equity: numericString, check: numericString, notes: arrayOf(str),
 }, ['location_id', 'as_of', 'opening_as_of', 'opening_cash', 'pos_cash_sales', 'pos_cash_refunds',
   'owner_contributions', 'owner_draws', 'cash',
-  'invoice_receivables', 'inventory', 'fixed_assets', 'total_assets', 'store_credit', 'customer_deposits',
+  'invoice_receivables', 'inventory', 'fixed_assets', 'bank_balances', 'total_assets', 'store_credit', 'customer_deposits',
   'sales_tax_collected', 'sales_tax_remitted', 'sales_tax_owed',
   'vendor_bills_total', 'vendor_bill_payments', 'accounts_payable', 'total_liabilities',
   'opening_owner_equity', 'owner_equity', 'check', 'notes']);
@@ -204,6 +204,34 @@ const fixedAssetBody = obj({
   note: { type: 'string', maxLength: 400 },
 }, ['name', 'acquired_date', 'cost']);
 const fixedAssetVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
+const bankAccountRow = obj({
+  id, location_id: id, name: str, account_reference: { type: ['string', 'null'] }, note: { type: ['string', 'null'] },
+  entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
+  voided: { type: 'boolean' }, void_reason: { type: ['string', 'null'] },
+  latest_balance: { type: ['string', 'null'], description: 'Statement balance from the latest non-voided reconciliation, or null' },
+  latest_date: { type: ['string', 'null'], description: 'Date of the latest non-voided reconciliation, or null' },
+}, ['id', 'location_id', 'name', 'account_reference', 'note', 'entered_by', 'entered_at', 'voided', 'void_reason', 'latest_balance', 'latest_date']);
+const bankAccountsResponse = obj({
+  location_id: id, accounts: arrayOf(bankAccountRow), notes: arrayOf(str),
+}, ['location_id', 'accounts', 'notes']);
+const bankAccountBody = obj({
+  name: { type: 'string', minLength: 1, maxLength: 200 }, account_reference: { type: 'string', maxLength: 40 }, note: { type: 'string', maxLength: 400 },
+}, ['name']);
+const bankAccountVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
+const bankReconciliationRow = obj({
+  id, location_id: id, account_id: id, account_name: str, reconciliation_date: dateString, statement_balance: numericString,
+  note: { type: ['string', 'null'] }, entered_by: { type: ['string', 'null'], format: 'uuid' }, entered_at: timestamp,
+  voided: { type: 'boolean' }, void_reason: { type: ['string', 'null'] },
+}, ['id', 'location_id', 'account_id', 'account_name', 'reconciliation_date', 'statement_balance', 'note', 'entered_by', 'entered_at', 'voided', 'void_reason']);
+const bankReconciliationsResponse = obj({
+  location_id: id, reconciliations: arrayOf(bankReconciliationRow), notes: arrayOf(str),
+}, ['location_id', 'reconciliations', 'notes']);
+const bankReconciliationBody = obj({
+  account_id: id, reconciliation_date: dateString,
+  statement_balance: { anyOf: [{ type: 'string', pattern: '^-?\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number' }], description: 'Statement balance, up to two decimal places; can be negative' },
+  note: { type: 'string', maxLength: 400 },
+}, ['account_id', 'reconciliation_date', 'statement_balance']);
+const bankReconciliationVoidBody = obj({ reason: { type: 'string', minLength: 1, maxLength: 400 } }, ['reason']);
 const openingWriteBody = obj({
   as_of: dateString,
   cash_amount: { anyOf: [{ type: 'string', pattern: '^\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number', minimum: 0 }], description: 'Money amount, up to two decimal places' },
@@ -465,6 +493,22 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   app.post('/api/v1/reports/fixed-assets/:id/void', {
     schema: { summary: 'Void a fixed asset (manager only)', params, body: fixedAssetVoidBody, response: result(fixedAssetRow, 201) },
   }, async (request, reply) => reply.code(201).send(await voidFixedAsset(db, actorOf(request), parsedId(request), fixedAssetVoidInput.parse(request.body).reason)));
+  app.get('/api/v1/reports/bank-accounts', { schema: { summary: 'Bank accounts for a location with the latest statement balance', querystring: obj({ location_id: id }, ['location_id']), response: result(bankAccountsResponse) } }, async request =>
+    bankAccountsReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query)));
+  app.post('/api/v1/reports/bank-accounts', {
+    schema: { summary: 'Record a bank account for a location (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: bankAccountBody, response: result(bankAccountRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await createBankAccount(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, bankAccountInput.parse(request.body))));
+  app.post('/api/v1/reports/bank-accounts/:id/void', {
+    schema: { summary: 'Void a bank account (manager only)', params, body: bankAccountVoidBody, response: result(bankAccountRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await voidBankAccount(db, actorOf(request), parsedId(request), bankAccountVoidInput.parse(request.body).reason)));
+  app.get('/api/v1/reports/bank-reconciliations', { schema: { summary: 'Bank statement balances entered for a location', querystring: obj({ location_id: id }, ['location_id']), response: result(bankReconciliationsResponse) } }, async request =>
+    bankReconciliationsReport(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query)));
+  app.post('/api/v1/reports/bank-reconciliations', {
+    schema: { summary: 'Record a bank statement balance for a location (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: bankReconciliationBody, response: result(bankReconciliationRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await createBankReconciliation(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, bankReconciliationInput.parse(request.body))));
+  app.post('/api/v1/reports/bank-reconciliations/:id/void', {
+    schema: { summary: 'Void a bank reconciliation (manager only)', params, body: bankReconciliationVoidBody, response: result(bankReconciliationRow, 201) },
+  }, async (request, reply) => reply.code(201).send(await voidBankReconciliation(db, actorOf(request), parsedId(request), bankReconciliationVoidInput.parse(request.body).reason)));
   app.get('/api/v1/reports/balance-sheet', { schema: { summary: 'Balance sheet as of a date: assets, liabilities, owner equity, and check line', querystring: valuationQuerySchema, response: result(balanceSheetResponse) } }, async request =>
     balanceSheetReport(db, actorOf(request), valuationQuery.parse(request.query)));
   app.get('/api/v1/reports/balance-sheet.csv', {

@@ -726,20 +726,11 @@ tbody tr:hover {
   min-width: 760px;
 }
 
-.alerts-table th:nth-child(1),
-.alerts-table td:nth-child(1) { width: 14%; }
-
-.alerts-table th:nth-child(2),
-.alerts-table td:nth-child(2) { width: 17%; }
-
-.alerts-table th:nth-child(3),
-.alerts-table td:nth-child(3) { width: 25%; }
-
-.alerts-table th:nth-child(4),
-.alerts-table td:nth-child(4) { width: 30%; }
-
-.alerts-table th:nth-child(5),
-.alerts-table td:nth-child(5) { width: 14%; }
+.alerts-table th:nth-child(1) { width: 14%; }
+.alerts-table th:nth-child(2) { width: 17%; }
+.alerts-table th:nth-child(3) { width: 25%; }
+.alerts-table th:nth-child(4) { width: 30%; }
+.alerts-table th:nth-child(5) { width: 14%; }
 
 .alerts-table td {
   overflow-wrap: anywhere;
@@ -803,10 +794,7 @@ tbody tr:hover {
     background: transparent;
   }
 
-  .alerts-table td,
-  .alerts-table th:nth-child(n),
-  .alerts-table td:nth-child(n) {
-    width: auto;
+  .alerts-table td {
     padding: 4px 12px;
     border-bottom: 0;
   }

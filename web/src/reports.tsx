@@ -125,6 +125,14 @@ type BankReconciliation = {
   voided: boolean; void_reason: string | null;
 };
 type BankReconciliations = { location_id: string; reconciliations: BankReconciliation[]; notes: string[] };
+type ManualAccount = { code: string; name: string; type: string; debits: string; credits: string; balance: string };
+type ManualAccounts = { location_id: string; as_of: string; accounts: ManualAccount[]; notes: string[] };
+type ManualLine = { account_code: string; debit: string; credit: string };
+type ManualEntry = {
+  id: string; location_id: string; entry_date: string; note: string | null; entered_by: string | null; entered_at: string;
+  reversal_of: string | null; reversal_reason: string | null; lines: ManualLine[];
+};
+type ManualEntries = { location_id: string; entries: ManualEntry[]; notes: string[] };
 type TaxRemittance = {
   id: string; location_id: string; remittance_date: string; jurisdiction_level: 'state' | 'county' | 'city';
   jurisdiction_name: string; amount: string; note: string | null; entered_by: string | null; entered_at: string;
@@ -236,6 +244,132 @@ function ExpenseHistoryPanel({ expenseId, request, revision }: { expenseId: stri
         </tr>)}</tbody>
       </table></div>)}
   </div>;
+}
+
+function ManualAccounting({ locationId, asOf, canManage, busy, request, onBusyChange }: {
+  locationId: string; asOf: string; canManage: boolean; busy: boolean; request: Request; onBusyChange: (busy: boolean) => void;
+}) {
+  const [accounts, setAccounts] = useState<ManualAccounts | null>(null);
+  const [entries, setEntries] = useState<ManualEntries | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  const [entryDate, setEntryDate] = useState(today());
+  const [note, setNote] = useState('');
+  const [lines, setLines] = useState([{ account_code: '', side: 'debit', amount: '' }, { account_code: '', side: 'credit', amount: '' }]);
+  const [reversingId, setReversingId] = useState<string | null>(null);
+  const [reversalDate, setReversalDate] = useState(today());
+  const [reason, setReason] = useState('');
+  const [revision, setRevision] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true); setError(null); setAccounts(null); setEntries(null);
+    const query = `location_id=${encodeURIComponent(locationId)}`;
+    void Promise.all([
+      request<ManualAccounts>(`/api/v1/reports/manual-accounts?${query}${asOf ? `&as_of=${encodeURIComponent(asOf)}` : ''}`, { signal: controller.signal }),
+      request<ManualEntries>(`/api/v1/reports/manual-entries?${query}`, { signal: controller.signal }),
+    ]).then(([accountRows, entryRows]) => {
+      if (!controller.signal.aborted) { setAccounts(accountRows); setEntries(entryRows); }
+    }).catch((caught: unknown) => {
+      if (!controller.signal.aborted) setError(msg(caught));
+    }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [locationId, asOf, request, revision]);
+
+  async function saveEntry(event: React.FormEvent) {
+    event.preventDefault();
+    const amounts = lines.map(line => /^\d+(?:\.\d{1,2})?$/.test(line.amount.trim())
+      ? BigInt(line.amount.trim().split('.')[0]) * 100n + BigInt((line.amount.trim().split('.')[1] ?? '').padEnd(2, '0')) : null);
+    if (lines.length < 2 || lines.some((line, index) => !line.account_code || amounts[index] === null || amounts[index] === 0n)) {
+      setError('Choose an account and enter a positive amount with up to two decimal places for each line.'); return;
+    }
+    const debit = amounts.reduce<bigint>((sum, amount, index) => sum + (lines[index].side === 'debit' ? amount ?? 0n : 0n), 0n);
+    const credit = amounts.reduce<bigint>((sum, amount, index) => sum + (lines[index].side === 'credit' ? amount ?? 0n : 0n), 0n);
+    if (debit !== credit) { setError('Debit and credit totals must be equal.'); return; }
+    setWorking(true); onBusyChange(true); setError(null); setMessage(null);
+    try {
+      await request('/api/v1/reports/manual-entries', json('POST', {
+        location_id: locationId, entry_date: entryDate, ...(note.trim() ? { note: note.trim() } : {}),
+        lines: lines.map(line => ({ account_code: line.account_code, [line.side]: line.amount.trim() })),
+      }));
+      setNote(''); setLines([{ account_code: '', side: 'debit', amount: '' }, { account_code: '', side: 'credit', amount: '' }]);
+      setMessage('Accounting entry saved.'); setRevision(value => value + 1);
+    } catch (caught) { setError(msg(caught)); } finally { setWorking(false); onBusyChange(false); }
+  }
+
+  async function reverseEntry(event: React.FormEvent, entry: ManualEntry) {
+    event.preventDefault();
+    if (!reason.trim() || !reversalDate) return;
+    setWorking(true); onBusyChange(true); setError(null); setMessage(null);
+    try {
+      await request(`/api/v1/reports/manual-entries/${encodeURIComponent(entry.id)}/reverse`, json('POST', { reversal_date: reversalDate, reason: reason.trim() }));
+      setReversingId(null); setReason(''); setMessage('Reversing entry saved.'); setRevision(value => value + 1);
+    } catch (caught) { setError(msg(caught)); } finally { setWorking(false); onBusyChange(false); }
+  }
+
+  const disabled = busy || working;
+  return <section aria-label="Manual accounting entries">
+    <h3>Manual accounting entries</h3>
+    <p>These entries are separate from the existing balance sheet and P&amp;L. Existing transactions are not posted here automatically.</p>
+    <p>Each entry needs at least two lines. Debit and credit totals must be equal. A reversing entry swaps the two sides to correct an earlier entry.</p>
+    {loading && <p role="status">Loading accounting entries…</p>}
+    {error && <p className="alert error" role="alert">{error}</p>}
+    {message && <p role="status">{message}</p>}
+    {accounts && accounts.location_id === locationId && <>
+      <h4>Account balances as of {accounts.as_of}</h4>
+      <p>The report as-of date sets these balances. The entry list includes all dates. Asset and expense balances are debits minus credits. Other balances are credits minus debits.</p>
+      <div className="table-wrap" role="region" aria-label="Manual account balances table" tabIndex={0}><table>
+        <thead><tr><th>Code</th><th>Account</th><th>Type</th><th>Debits</th><th>Credits</th><th>Balance</th></tr></thead>
+        <tbody>{accounts.accounts.map(account => <tr key={account.code}><td>{account.code}</td><td>{account.name}</td><td>{account.type}</td>
+          <td>{account.debits}</td><td>{account.credits}</td><td>{account.balance}</td></tr>)}</tbody>
+      </table></div>
+      <p>{accounts.notes.join(' ')}</p>
+      {canManage && <form onSubmit={event => void saveEntry(event)} aria-label="Add manual accounting entry">
+        <h4>Add an entry</h4>
+        <label className="field">Entry date<input type="date" required value={entryDate} disabled={disabled} onChange={event => setEntryDate(event.target.value)} /></label>
+        <label className="field">Note (optional)<input maxLength={400} value={note} disabled={disabled} onChange={event => setNote(event.target.value)} /></label>
+        {lines.map((line, index) => <fieldset key={index}>
+          <legend>Line {index + 1}</legend>
+          <label className="field">Account<select required value={line.account_code} disabled={disabled} onChange={event => setLines(current => current.map((item, i) => i === index ? { ...item, account_code: event.target.value } : item))}>
+            <option value="">Choose an account</option>{accounts.accounts.map(account => <option key={account.code} value={account.code}>{account.code} — {account.name}</option>)}
+          </select></label>
+          <label className="field">Side<select value={line.side} disabled={disabled} onChange={event => setLines(current => current.map((item, i) => i === index ? { ...item, side: event.target.value } : item))}>
+            <option value="debit">Debit</option><option value="credit">Credit</option>
+          </select></label>
+          <label className="field">Amount<input required inputMode="decimal" value={line.amount} disabled={disabled} onChange={event => setLines(current => current.map((item, i) => i === index ? { ...item, amount: event.target.value } : item))} /></label>
+          <button type="button" className="secondary" disabled={disabled || lines.length <= 2} onClick={() => setLines(current => current.filter((_, i) => i !== index))}>Remove line</button>
+        </fieldset>)}
+        <button type="button" className="secondary" disabled={disabled} onClick={() => setLines(current => [...current, { account_code: '', side: 'debit', amount: '' }])}>Add line</button>
+        <button type="submit" disabled={disabled}>Save entry</button>
+      </form>}
+    </>}
+    {entries && entries.location_id === locationId && <>
+      <h4>Entries</h4>
+      {entries.entries.length === 0 ? <p>No accounting entries are saved for this location.</p> :
+        <div className="table-wrap" role="region" aria-label="Manual accounting entries table" tabIndex={0}><table>
+          <thead><tr><th>Date</th><th>Entry ID</th><th>Note</th><th>Lines</th><th>Entered by user ID</th><th>Entered at</th><th>Reversal</th><th></th></tr></thead>
+          <tbody>{entries.entries.map(entry => {
+            const reversal = entries.entries.find(item => item.reversal_of === entry.id);
+            return <tr key={entry.id}><td>{entry.entry_date}</td><td>{entry.id}</td><td>{entry.note ?? '-'}</td>
+              <td>{entry.lines.map((line, index) => <div key={index}>{accounts?.accounts.find(account => account.code === line.account_code)?.name ?? line.account_code}: debit {line.debit}, credit {line.credit}</div>)}</td>
+              <td>{entry.entered_by ?? 'Not recorded'}</td><td>{entry.entered_at}</td>
+              <td>{entry.reversal_of ? `Reverses ${entry.reversal_of}: ${entry.reversal_reason ?? ''}` : reversal ? `Reversed by ${reversal.id}` : '-'}</td>
+              <td>{canManage && !entry.reversal_of && !reversal && (reversingId === entry.id
+                ? <form onSubmit={event => void reverseEntry(event, entry)} aria-label={`Reverse accounting entry ${entry.id}`} className="row-actions">
+                  <label className="field">Reversal date<input type="date" required value={reversalDate} disabled={disabled} onChange={event => setReversalDate(event.target.value)} /></label>
+                  <label className="field">Reason<input required maxLength={400} value={reason} disabled={disabled} onChange={event => setReason(event.target.value)} /></label>
+                  <button disabled={disabled || !reason.trim()}>Confirm reversal</button>
+                  <button type="button" className="secondary" disabled={disabled} onClick={() => { setReversingId(null); setReason(''); }}>Cancel</button>
+                </form>
+                : <button type="button" className="secondary" disabled={disabled} onClick={() => { setReversingId(entry.id); setReason(''); setReversalDate(today()); }}>Reverse</button>)}</td>
+            </tr>;
+          })}</tbody>
+        </table></div>}
+      <p>{entries.notes.join(' ')}</p>
+    </>}
+  </section>;
 }
 
 export function Reports({ locationId, canExpenseWrite, canExpenseManage, canReportsManage, canReports, request, onBusyChange }: {
@@ -1226,6 +1360,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
             <p>{bankReconciliations.notes.join(' ')}</p>
           </>}
         </section>}
+        {locationId && <ManualAccounting key={locationId} locationId={locationId} asOf={asOf} canManage={canReportsManage} busy={busy} request={request} onBusyChange={onBusyChange} />}
         {pnl && <section aria-label="Payment-based invoice P and L summary">
           <h3>P&amp;L summary: invoice payments</h3>
           <dl>

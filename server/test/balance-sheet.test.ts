@@ -447,7 +447,11 @@ describe('balance sheet opening amounts', () => {
     const anonymousWrite = await server.inject({ method: 'PUT', url: url(location), headers: { origin: 'http://localhost:80' }, payload });
     expect(anonymousWrite.statusCode).toBe(401);
 
-    // The migration down-steps remove the bank tables, fixed asset tables, vendor bill tables, remittance tables, owner movement tables, permission, then the opening table.
+    // The migration down-steps remove manual accounting, then the balance sheet tables and permission.
+    await migrate(db, 'down');
+    const journalGone = await sql<{ entries: string | null; lines: string | null }>`SELECT to_regclass('journal_entries')::text AS entries,
+      to_regclass('journal_lines')::text AS lines`.execute(database);
+    expect(journalGone.rows[0]).toEqual({ entries: null, lines: null });
     await migrate(db, 'down');
     const bankGone = await sql<{ accounts: string | null; reconciliations: string | null; account_voids: string | null; reconciliation_voids: string | null }>`SELECT to_regclass('bank_accounts')::text AS accounts,
       to_regclass('bank_reconciliations')::text AS reconciliations, to_regclass('bank_account_voids')::text AS account_voids,

@@ -46,7 +46,7 @@ describe('migration and health integration', () => {
   afterAll(async () => {
     if (db) {
       try {
-        if (migrated) { for (let i = 0; i < 39; i++) await migrate(db, 'down'); }
+        if (migrated) { for (let i = 0; i < 40; i++) await migrate(db, 'down'); }
       } finally {
         await db.destroy();
       }
@@ -685,6 +685,10 @@ describe('migration and health integration', () => {
       await app.close();
     }
 
+    await migrate(db, 'down');
+    const journal = await sql<{ entries: string | null; lines: string | null }>`SELECT to_regclass('journal_entries')::text AS entries,
+      to_regclass('journal_lines')::text AS lines`.execute(db);
+    expect(journal.rows[0]).toEqual({ entries: null, lines: null });
     await migrate(db, 'down');
     const bankAccounts = await sql<{ accounts: string | null; account_voids: string | null; reconciliations: string | null; reconciliation_voids: string | null }>`SELECT to_regclass('bank_accounts')::text AS accounts,
       to_regclass('bank_account_voids')::text AS account_voids, to_regclass('bank_reconciliations')::text AS reconciliations,

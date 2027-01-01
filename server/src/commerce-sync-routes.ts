@@ -23,16 +23,20 @@ const notesSchema = arrayOf(str);
 
 const connectorRow = obj({
   id, location_id: id, platform: { type: 'string', enum: ['custom', 'woocommerce', 'shopify'] }, webhook_url: str,
-  enabled: { type: 'boolean' }, secret_configured: { type: 'boolean' }, updated_by: nullableId,
+  api_url: nullableString, api_key_configured: { type: 'boolean' }, external_location_id: nullableString,
+  enabled: { type: 'boolean' }, auto_stock_sync: { type: 'boolean' }, secret_configured: { type: 'boolean' }, updated_by: nullableId,
   created_at: timestamp, updated_at: timestamp,
-}, ['id', 'location_id', 'platform', 'webhook_url', 'enabled', 'secret_configured', 'updated_by', 'created_at', 'updated_at']);
+}, ['id', 'location_id', 'platform', 'webhook_url', 'api_url', 'api_key_configured', 'external_location_id', 'enabled',
+  'auto_stock_sync', 'secret_configured', 'updated_by', 'created_at', 'updated_at']);
 const connectorResponse = obj({
   location_id: id, connector: { anyOf: [connectorRow, { type: 'null' }] }, notes: notesSchema,
 }, ['location_id', 'connector', 'notes']);
 const connectorBody = obj({
   location_id: id, platform: { type: 'string', enum: ['custom', 'woocommerce', 'shopify'] },
-  webhook_url: { type: 'string', maxLength: 500 }, secret: { type: 'string', minLength: 8, maxLength: 200 },
-  enabled: { type: 'boolean' },
+  webhook_url: { type: 'string', maxLength: 500 }, api_url: { type: 'string', maxLength: 500 },
+  api_key: { type: 'string', maxLength: 500 }, external_location_id: { type: 'string', maxLength: 200 },
+  secret: { type: 'string', minLength: 8, maxLength: 500 },
+  enabled: { type: 'boolean' }, auto_stock_sync: { type: 'boolean' },
 }, ['location_id', 'platform', 'webhook_url', 'enabled']);
 const connectorQuery = obj({ location_id: id }, ['location_id']);
 
@@ -63,20 +67,20 @@ export async function registerCommerceSyncRoutes(app: FastifyInstance, db: Kysel
   };
 
   app.get('/api/v1/commerce/connector', {
-    schema: { summary: 'Get the location store connector settings without the shared secret', querystring: connectorQuery, response: result(connectorResponse) },
+    schema: { summary: 'Get the location store connector settings without credentials', querystring: connectorQuery, response: result(connectorResponse) },
   }, async request => {
     const location = z.object({ location_id: uuid }).parse(request.query).location_id;
     return getCommerceConnector(db, actorOf(request), location);
   });
   app.put('/api/v1/commerce/connector', {
-    schema: { summary: 'Save the location store connector URL, platform, shared secret, and enabled flag', body: connectorBody, response: result(connectorResponse) },
+    schema: { summary: 'Save the location store connector platform, URLs, credentials, automatic stock sync flag, and enabled flag', body: connectorBody, response: result(connectorResponse) },
   }, async request => saveCommerceConnector(db, actorOf(request), connectorInput.parse(request.body)));
 
   app.get('/api/v1/commerce/sync/jobs', {
     schema: { summary: 'List outbound commerce sync jobs for a location, newest first', querystring: jobsQuery, response: result(jobsResponse) },
   }, async request => listCommerceSyncJobs(db, actorOf(request), syncJobsQuery.parse(request.query)));
   app.post('/api/v1/commerce/sync/stock', {
-    schema: { summary: 'Queue one outbound stock snapshot job for the location when a connector is enabled', body: locationBody, response: result(stockResponse, 201) },
+    schema: { summary: 'Queue one outbound stock snapshot job for the location when a connector is enabled; automatic sync also queues on stock changes', body: locationBody, response: result(stockResponse, 201) },
   }, async (request, reply) => {
     const body = syncLocationInput.parse(request.body);
     return reply.code(201).send(await queueStockSnapshot(db, actorOf(request), body.location_id));

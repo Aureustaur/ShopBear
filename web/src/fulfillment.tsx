@@ -7,7 +7,10 @@ type Order = {
   carrier: string | null; tracking_number: string | null; shipment_note: string | null; shipment_created_at: string | null;
 };
 type StatusFilter = 'open' | 'new' | 'picking' | 'packed' | 'shipped' | 'cancelled' | 'all';
-type Connector = { id: string; platform: string; webhook_url: string; enabled: boolean; secret_configured: boolean; updated_at: string };
+type Connector = {
+  id: string; platform: string; webhook_url: string; api_url: string | null; api_key_configured: boolean;
+  external_location_id: string | null; enabled: boolean; auto_stock_sync: boolean; secret_configured: boolean; updated_at: string;
+};
 type ConnectorResponse = { location_id: string; connector: Connector | null; notes: string[] };
 type SyncJob = {
   id: string; job_type: string; status: string; attempts: number; max_attempts: number; last_error: string | null;
@@ -35,8 +38,12 @@ export function Fulfillment({ locationId, canWrite, request, onBusyChange }: {
   const [connectorData, setConnectorData] = useState<ConnectorResponse | null>(null);
   const [platform, setPlatform] = useState('custom');
   const [webhookUrl, setWebhookUrl] = useState('');
+  const [apiUrl, setApiUrl] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [externalLocationId, setExternalLocationId] = useState('');
   const [secret, setSecret] = useState('');
   const [enabled, setEnabled] = useState(true);
+  const [autoStockSync, setAutoStockSync] = useState(false);
   const [jobsData, setJobsData] = useState<SyncJobsResponse | null>(null);
   const [shippingOrderId, setShippingOrderId] = useState<string | null>(null);
   const [carrier, setCarrier] = useState('');
@@ -65,7 +72,11 @@ export function Fulfillment({ locationId, canWrite, request, onBusyChange }: {
     if (updateForm) {
       setPlatform(data.connector?.platform ?? 'custom');
       setWebhookUrl(data.connector?.webhook_url ?? '');
+      setApiUrl(data.connector?.api_url ?? '');
+      setApiKey('');
+      setExternalLocationId(data.connector?.external_location_id ?? '');
       setEnabled(data.connector?.enabled ?? true);
+      setAutoStockSync(data.connector?.auto_stock_sync ?? false);
       setSecret('');
     }
   }, [locationId, request]);
@@ -140,7 +151,17 @@ export function Fulfillment({ locationId, canWrite, request, onBusyChange }: {
     if (!locationId) return;
     await run(async () => {
       setNotice(null);
-      const body: Record<string, unknown> = { location_id: locationId, platform, webhook_url: webhookUrl.trim(), enabled };
+      const body: Record<string, unknown> = {
+        location_id: locationId, platform, webhook_url: webhookUrl.trim(), enabled, auto_stock_sync: autoStockSync,
+      };
+      if (platform !== 'custom') {
+        body.api_url = apiUrl.trim();
+        body.external_location_id = externalLocationId.trim();
+      } else {
+        body.api_url = '';
+        body.external_location_id = '';
+      }
+      if (platform === 'woocommerce' && apiKey.trim()) body.api_key = apiKey.trim();
       if (secret.trim()) body.secret = secret.trim();
       await request<ConnectorResponse>('/api/v1/commerce/connector', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -238,7 +259,7 @@ export function Fulfillment({ locationId, canWrite, request, onBusyChange }: {
         {!connectorData && <p role="status">Loading store connector…</p>}
         {connectorData && <>
           <p>{connectorData.connector
-            ? `Connected to ${connectorData.connector.platform} at ${connectorData.connector.webhook_url} (${connectorData.connector.enabled ? 'enabled' : 'disabled'}).`
+            ? `Connected to ${connectorData.connector.platform} at ${connectorData.connector.api_url ?? connectorData.connector.webhook_url} (${connectorData.connector.enabled ? 'enabled' : 'disabled'}).`
             : 'No store connector is saved for this location.'}</p>
           {canWrite && <form onSubmit={event => void saveConnector(event)} aria-label="Save store connector">
             <label className="field">Platform
@@ -248,12 +269,23 @@ export function Fulfillment({ locationId, canWrite, request, onBusyChange }: {
                 <option value="shopify">Shopify</option>
               </select>
             </label>
-            <label className="field">Outbound webhook URL<input type="url" required maxLength={500} placeholder="https://store.example.test/shopbear/sync" value={webhookUrl} disabled={busy} onChange={event => setWebhookUrl(event.target.value)} /></label>
-            <label className="field">Shared secret
-              <input type="password" maxLength={200} minLength={8} autoComplete="new-password" placeholder={connectorData.connector?.secret_configured ? 'Leave blank to keep the saved secret' : 'At least 8 characters'}
+            <label className="field">{platform === 'custom' ? 'Outbound webhook URL' : 'Outbound webhook URL (tracking and fallback)'}
+              <input type="url" required maxLength={500} placeholder="https://store.example.test/shopbear/sync" value={webhookUrl} disabled={busy} onChange={event => setWebhookUrl(event.target.value)} /></label>
+            {platform !== 'custom' && <label className="field">Store API base URL
+              <input type="url" maxLength={500} placeholder={platform === 'woocommerce' ? 'https://store.example.test' : 'https://store.myshopify.com'}
+                value={apiUrl} disabled={busy} onChange={event => setApiUrl(event.target.value)} /></label>}
+            {platform === 'woocommerce' && <label className="field">Consumer key
+              <input type="password" autoComplete="off" maxLength={500} placeholder={connectorData.connector?.api_key_configured ? 'Leave blank to keep the saved key' : 'WooCommerce consumer key'}
+                value={apiKey} disabled={busy} onChange={event => setApiKey(event.target.value)} /></label>}
+            {platform === 'shopify' && <label className="field">Shopify location ID
+              <input inputMode="numeric" maxLength={200} placeholder="Numeric inventory location ID" value={externalLocationId} disabled={busy}
+                onChange={event => setExternalLocationId(event.target.value)} /></label>}
+            <label className="field">{platform === 'custom' ? 'Shared secret' : platform === 'woocommerce' ? 'Consumer secret' : 'Admin API access token'}
+              <input type="password" maxLength={500} minLength={8} autoComplete="new-password" placeholder={connectorData.connector?.secret_configured ? 'Leave blank to keep the saved secret' : 'At least 8 characters'}
                 value={secret} disabled={busy} onChange={event => setSecret(event.target.value)} />
             </label>
             <label className="field"><input type="checkbox" checked={enabled} disabled={busy} onChange={event => setEnabled(event.target.checked)} /> Send outbound sync jobs</label>
+            <label className="field"><input type="checkbox" checked={autoStockSync} disabled={busy} onChange={event => setAutoStockSync(event.target.checked)} /> Automatically queue stock snapshots when available stock changes</label>
             <button type="submit" disabled={busy}>Save connector</button>
           </form>}
           {connectorData.notes.map((note, index) => <p key={index}>{note}</p>)}

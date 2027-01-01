@@ -12,19 +12,28 @@ export const MAX_SYNC_ATTEMPTS = 5;
 const SEND_TIMEOUT_MS = 5000;
 
 const CONNECTOR_NOTES = [
-  'The outbound sync sends signed JSON webhook events to the store URL. Only the generic webhook contract is supported; platform-specific store APIs and credentials are not used.',
-  'The shared secret is never shown after it is saved. Signatures use HMAC-SHA256 over the exact request body in the x-shopbear-signature header.',
-  'Stock snapshots are sent only when you queue them, and tracking updates are queued in the same transaction when an order ships while the connector is enabled.',
-  'Failed jobs retry up to 5 times with a growing delay, then stop as failed. Internet outages do not block local shop operations.',
+  'Custom connectors send signed JSON webhook events to the outbound webhook URL. Platform connectors send stock snapshots through the store API when a store API base URL is saved; without a store API URL, stock snapshots use the signed webhook contract.',
+  'WooCommerce store API stock sync looks up each SKU with the consumer key and consumer secret, then sets its stock quantity. Shopify store API stock sync finds each SKU with the Admin API access token, then sets the inventory level at the saved Shopify location ID. Writes use available stock: on-hand quantity minus active reservations.',
+  'The shared secret, access token, and WooCommerce consumer key are never shown after they are saved. Signed webhook deliveries use HMAC-SHA256 over the exact request body in the x-shopbear-signature header.',
+  'When automatic stock sync is enabled, the server queues a stock snapshot when available stock changes. It skips unchanged stock and waits while a stock snapshot is already pending. Manual queueing still works. Tracking updates are queued when an order ships and always use the signed webhook contract.',
+  'Failed jobs retry up to 5 times with a growing delay, then stop as failed. Internet outages do not block local shop operations. Platform store APIs are used for stock snapshots only; order pull and tracking API calls are not built.',
 ];
 
 const SYNC_NOTES = [
-  'Outbound sync jobs send one signed JSON webhook per job to the location store connector. Jobs retry up to 5 times, then stop as failed.',
-  'Due jobs are retried by the server every minute while it runs; Process due jobs runs them now. Stock snapshots are not automatic: queue a stock sync when stock changes. Tracking updates are queued when an order ships and the connector is enabled.',
-  'The queue is a generic signed JSON contract, not a specific store platform API. Shipping labels are printable local pages and do not come from a carrier API.',
+  'Outbound sync jobs use the platform store API for stock snapshots when a platform connector has a store API base URL; other jobs and custom connectors send one signed JSON webhook. Jobs retry up to 5 times, then stop as failed.',
+  'Due jobs are queued and retried by the server every minute while it runs; Process due jobs runs them now. When automatic stock sync is enabled, available stock changes queue a stock snapshot; unchanged stock and locations with a pending stock snapshot are skipped.',
+  'Stock API writes use available quantity (on-hand minus active reservations). Platform store APIs are used for stock snapshots only. Shipping labels are printable local pages and do not come from a carrier API.',
 ];
 
 const httpUrl = z.string().trim().min(1).max(500).refine(value => {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch { return false; }
+}, 'Use an http or https URL');
+
+const optionalHttpUrl = z.string().trim().max(500).refine(value => {
+  if (value === '') return true;
   try {
     const parsed = new URL(value);
     return parsed.protocol === 'http:' || parsed.protocol === 'https:';
@@ -35,8 +44,12 @@ export const connectorInput = z.object({
   location_id: uuid,
   platform: z.enum(['custom', 'woocommerce', 'shopify']),
   webhook_url: httpUrl,
-  secret: z.string().trim().min(8).max(200).optional(),
+  api_url: optionalHttpUrl.optional(),
+  api_key: z.string().trim().max(500).optional(),
+  external_location_id: z.string().trim().max(200).optional(),
+  secret: z.string().trim().min(8).max(500).optional(),
   enabled: z.boolean(),
+  auto_stock_sync: z.boolean().optional(),
 }).strict();
 export type ConnectorInput = z.infer<typeof connectorInput>;
 
@@ -62,20 +75,24 @@ function actorUserId(p: Principal): string | null {
 }
 
 type ConnectorRecord = {
-  id: string; location_id: string; platform: string; webhook_url: string; secret: string;
-  enabled: boolean; updated_by: string | null; created_at: string; updated_at: string;
+  id: string; location_id: string; platform: string; webhook_url: string; api_url: string | null;
+  api_key: string | null; external_location_id: string | null; secret: string;
+  enabled: boolean; auto_stock_sync: boolean; updated_by: string | null; created_at: string; updated_at: string;
 };
 
 async function connectorRecord(db: DB, org: string, location: string): Promise<ConnectorRecord | null> {
-  const row = (await sql<ConnectorRecord>`SELECT id, location_id, platform, webhook_url, secret, enabled, updated_by, created_at, updated_at
+  const row = (await sql<ConnectorRecord>`SELECT id, location_id, platform, webhook_url, api_url, api_key, external_location_id, secret,
+      enabled, auto_stock_sync, updated_by, created_at, updated_at
     FROM commerce_connectors WHERE organization_id=${org} AND location_id=${location}`.execute(db)).rows[0];
   return row ?? null;
 }
 
 function publicConnector(row: ConnectorRecord): Row {
   return {
-    id: row.id, location_id: row.location_id, platform: row.platform, webhook_url: row.webhook_url,
-    enabled: row.enabled, secret_configured: true, updated_by: row.updated_by, created_at: row.created_at, updated_at: row.updated_at,
+    id: row.id, location_id: row.location_id, platform: row.platform, webhook_url: row.webhook_url, api_url: row.api_url,
+    api_key_configured: Boolean(row.api_key), external_location_id: row.external_location_id,
+    enabled: row.enabled, auto_stock_sync: row.auto_stock_sync, secret_configured: true,
+    updated_by: row.updated_by, created_at: row.created_at, updated_at: row.updated_at,
   };
 }
 
@@ -93,15 +110,33 @@ export async function saveCommerceConnector(db: Kysely<unknown>, p: Principal | 
     if (!input.secret && !existing) throw new PlatformError('Enter a shared secret of at least 8 characters', 400);
     const secret = input.secret ?? existing?.secret;
     if (!secret) throw new PlatformError('Enter a shared secret of at least 8 characters', 400);
-    const saved = (await sql<ConnectorRecord>`INSERT INTO commerce_connectors(organization_id, location_id, platform, webhook_url, secret, enabled, updated_by)
-      VALUES (${actor.orgId}, ${input.location_id}, ${input.platform}, ${input.webhook_url}, ${secret}, ${input.enabled}, ${actorUserId(actor)})
-      ON CONFLICT(location_id) DO UPDATE SET platform=EXCLUDED.platform, webhook_url=EXCLUDED.webhook_url, secret=EXCLUDED.secret,
-        enabled=EXCLUDED.enabled, updated_by=EXCLUDED.updated_by, updated_at=now()
-      RETURNING id, location_id, platform, webhook_url, secret, enabled, updated_by, created_at, updated_at`.execute(trx)).rows[0];
+    const apiUrl = input.api_url === undefined ? (existing?.api_url ?? null) : (input.api_url === '' ? null : input.api_url);
+    const inputApiKey = input.api_key?.trim();
+    const apiKey = inputApiKey === undefined || inputApiKey === '' ? (existing?.api_key ?? null) : inputApiKey;
+    const externalLocationId = input.external_location_id === undefined
+      ? (existing?.external_location_id ?? null)
+      : (input.external_location_id === '' ? null : input.external_location_id);
+    const autoStockSync = input.auto_stock_sync ?? existing?.auto_stock_sync ?? false;
+    if (input.platform === 'woocommerce' && apiUrl && !apiKey) {
+      throw new PlatformError('Enter a WooCommerce consumer key for the store API', 400);
+    }
+    if (input.platform === 'shopify' && apiUrl) {
+      if (!externalLocationId) throw new PlatformError('Enter the Shopify location ID for the store API', 400);
+      if (!/^\d+$/.test(externalLocationId)) throw new PlatformError('Shopify location ID must use numbers only', 400);
+    }
+    const saved = (await sql<ConnectorRecord>`INSERT INTO commerce_connectors(organization_id, location_id, platform, webhook_url, api_url,
+        api_key, external_location_id, secret, enabled, auto_stock_sync, updated_by)
+      VALUES (${actor.orgId}, ${input.location_id}, ${input.platform}, ${input.webhook_url}, ${apiUrl},
+        ${apiKey}, ${externalLocationId}, ${secret}, ${input.enabled}, ${autoStockSync}, ${actorUserId(actor)})
+      ON CONFLICT(location_id) DO UPDATE SET platform=EXCLUDED.platform, webhook_url=EXCLUDED.webhook_url, api_url=EXCLUDED.api_url,
+        api_key=EXCLUDED.api_key, external_location_id=EXCLUDED.external_location_id, secret=EXCLUDED.secret,
+        enabled=EXCLUDED.enabled, auto_stock_sync=EXCLUDED.auto_stock_sync, updated_by=EXCLUDED.updated_by, updated_at=now()
+      RETURNING id, location_id, platform, webhook_url, api_url, api_key, external_location_id, secret,
+        enabled, auto_stock_sync, updated_by, created_at, updated_at`.execute(trx)).rows[0];
     if (!saved) throw new Error('Store connector save failed');
     const before = existing ? publicConnector(existing) : null;
     await auditAuth(trx, actor, 'commerce_connector.update', 'commerce_connector', saved.id, input.location_id, {
-      before, after: publicConnector(saved), secret_changed: Boolean(input.secret),
+      before, after: publicConnector(saved), secret_changed: Boolean(input.secret), api_key_changed: Boolean(inputApiKey),
     });
     return { location_id: input.location_id, connector: publicConnector(saved), notes: CONNECTOR_NOTES };
   });
@@ -124,6 +159,35 @@ async function insertJob(db: DB, org: string, location: string, jobType: JobReco
   return job;
 }
 
+async function stockItems(db: DB, org: string, location: string): Promise<Row[]> {
+  return (await sql<Row>`WITH bulk AS (
+      SELECT product_id, sum(quantity_on_hand) AS qty FROM stock_levels
+      WHERE organization_id=${org} AND location_id=${location} GROUP BY product_id
+    ), serial AS (
+      SELECT product_id, count(*)::numeric AS qty FROM inventory_units
+      WHERE organization_id=${org} AND location_id=${location} AND status IN ('in_stock','reserved') GROUP BY product_id
+    )
+    SELECT p.id AS product_id, p.sku::text AS sku,
+      (COALESCE(b.qty, 0) + COALESCE(s.qty, 0))::numeric(14,3)::text AS quantity_on_hand,
+      COALESCE((SELECT sum(r.quantity) FROM stock_reservations r
+        WHERE r.organization_id=${org} AND r.location_id=${location} AND r.product_id=p.id AND r.status='active'), 0)::numeric(14,3)::text AS reserved,
+      ((COALESCE(b.qty, 0) + COALESCE(s.qty, 0)) - COALESCE((SELECT sum(r.quantity) FROM stock_reservations r
+        WHERE r.organization_id=${org} AND r.location_id=${location} AND r.product_id=p.id AND r.status='active'), 0))::numeric(14,3)::text AS available
+    FROM products p
+    LEFT JOIN bulk b ON b.product_id=p.id
+    LEFT JOIN serial s ON s.product_id=p.id
+    WHERE p.organization_id=${org} AND p.archived_at IS NULL AND (COALESCE(b.qty, 0) + COALESCE(s.qty, 0)) > 0
+    ORDER BY p.sku`.execute(db)).rows;
+}
+
+function stockPayload(location: string, items: Row[]): Row {
+  return { event: 'stock.update', location_id: location, generated_at: new Date().toISOString(), items };
+}
+
+function stockSnapshotHash(items: Row[]): string {
+  return createHash('sha256').update(JSON.stringify(items)).digest('hex');
+}
+
 export async function queueStockSnapshot(db: Kysely<unknown>, p: Principal | null, location: string): Promise<Row> {
   const actor = await access(db, p, 'fulfillment.write', location);
   return db.transaction().execute(async trx => {
@@ -131,29 +195,55 @@ export async function queueStockSnapshot(db: Kysely<unknown>, p: Principal | nul
     if (!connector || !connector.enabled) {
       return { queued: false, job: null, reason: 'Store connector is not configured or is disabled', notes: SYNC_NOTES };
     }
-    const items = (await sql<Row>`WITH bulk AS (
-        SELECT product_id, sum(quantity_on_hand) AS qty FROM stock_levels
-        WHERE organization_id=${actor.orgId} AND location_id=${location} GROUP BY product_id
-      ), serial AS (
-        SELECT product_id, count(*)::numeric AS qty FROM inventory_units
-        WHERE organization_id=${actor.orgId} AND location_id=${location} AND status IN ('in_stock','reserved') GROUP BY product_id
-      )
-      SELECT p.id AS product_id, p.sku::text AS sku,
-        (COALESCE(b.qty, 0) + COALESCE(s.qty, 0))::numeric(14,3)::text AS quantity_on_hand,
-        COALESCE((SELECT sum(r.quantity) FROM stock_reservations r
-          WHERE r.organization_id=${actor.orgId} AND r.location_id=${location} AND r.product_id=p.id AND r.status='active'), 0)::numeric(14,3)::text AS reserved,
-        ((COALESCE(b.qty, 0) + COALESCE(s.qty, 0)) - COALESCE((SELECT sum(r.quantity) FROM stock_reservations r
-          WHERE r.organization_id=${actor.orgId} AND r.location_id=${location} AND r.product_id=p.id AND r.status='active'), 0))::numeric(14,3)::text AS available
-      FROM products p
-      LEFT JOIN bulk b ON b.product_id=p.id
-      LEFT JOIN serial s ON s.product_id=p.id
-      WHERE p.organization_id=${actor.orgId} AND p.archived_at IS NULL AND (COALESCE(b.qty, 0) + COALESCE(s.qty, 0)) > 0
-      ORDER BY p.sku`.execute(trx)).rows;
-    const payload = { event: 'stock.update', location_id: location, generated_at: new Date().toISOString(), items };
-    const job = await insertJob(trx, actor.orgId, location, 'stock_snapshot', payload, actorUserId(actor));
+    const items = await stockItems(trx, actor.orgId, location);
+    const job = await insertJob(trx, actor.orgId, location, 'stock_snapshot', stockPayload(location, items), actorUserId(actor));
     await auditAuth(trx, actor, 'commerce_sync.enqueue', 'commerce_sync_job', job.id, location, { job_type: 'stock_snapshot', item_count: items.length });
     return { queued: true, job, reason: null, notes: SYNC_NOTES };
   });
+}
+
+async function enqueueAutomaticStockSnapshot(db: DB, org: string, location: string): Promise<JobRecord | null> {
+  const connector = await connectorRecord(db, org, location);
+  if (!connector || !connector.enabled || !connector.auto_stock_sync) return null;
+  const items = await stockItems(db, org, location);
+  const hash = stockSnapshotHash(items);
+  const state = (await sql<{ last_snapshot_hash: string }>`SELECT last_snapshot_hash FROM commerce_stock_sync_state
+    WHERE organization_id=${org} AND location_id=${location}`.execute(db)).rows[0];
+  if (state && state.last_snapshot_hash === hash) return null;
+  if (!state && items.length === 0) {
+    await sql`INSERT INTO commerce_stock_sync_state(organization_id, location_id, last_snapshot_hash)
+      VALUES (${org}, ${location}, ${hash}) ON CONFLICT (organization_id, location_id) DO NOTHING`.execute(db);
+    return null;
+  }
+  const pending = (await sql<{ id: string }>`SELECT id FROM commerce_sync_jobs
+    WHERE organization_id=${org} AND location_id=${location} AND job_type='stock_snapshot' AND status='pending'
+    LIMIT 1`.execute(db)).rows[0];
+  if (pending) return null;
+  const job = await insertJob(db, org, location, 'stock_snapshot', stockPayload(location, items), null);
+  await sql`INSERT INTO commerce_stock_sync_state(organization_id, location_id, last_snapshot_hash, last_queued_at, updated_at)
+    VALUES (${org}, ${location}, ${hash}, now(), now())
+    ON CONFLICT (organization_id, location_id) DO UPDATE SET last_snapshot_hash=EXCLUDED.last_snapshot_hash,
+      last_queued_at=now(), updated_at=now()`.execute(db);
+  return job;
+}
+
+// Queues stock snapshots for automatic connectors when available stock changes.
+export async function enqueueAutomaticStockSnapshots(db: Kysely<unknown>): Promise<{ location_count: number; queued: number }> {
+  const locations = (await sql<{ organization_id: string; location_id: string }>`SELECT c.organization_id, c.location_id
+    FROM commerce_connectors c JOIN locations l ON l.organization_id=c.organization_id AND l.id=c.location_id
+      AND l.is_active AND l.archived_at IS NULL
+    WHERE c.enabled AND c.auto_stock_sync
+    ORDER BY c.organization_id, c.location_id`.execute(db)).rows;
+  let queued = 0;
+  for (const item of locations) {
+    try {
+      const job = await db.transaction().execute(trx => enqueueAutomaticStockSnapshot(trx, item.organization_id, item.location_id));
+      if (job) queued += 1;
+    } catch (error) {
+      console.error('Automatic stock sync queue failed', item.location_id, error instanceof Error ? error.message : error);
+    }
+  }
+  return { location_count: locations.length, queued };
 }
 
 // Called inside the shipping transaction so the tracking event commits with the shipment.
@@ -201,7 +291,119 @@ async function recordSyncFailure(db: Kysely<unknown>, job: JobRecord, location: 
   }
 }
 
+const SHOPIFY_API_VERSION = '2024-10';
+
+type StockJobItem = { sku: string; available: string };
+
+function jobStockItems(job: JobRecord): StockJobItem[] {
+  const payload = job.payload as { items?: unknown } | null;
+  if (!payload || !Array.isArray(payload.items)) return [];
+  const items: StockJobItem[] = [];
+  for (const value of payload.items) {
+    if (!value || typeof value !== 'object') continue;
+    const row = value as Record<string, unknown>;
+    if (typeof row.sku !== 'string' || typeof row.available !== 'string') continue;
+    items.push({ sku: row.sku, available: row.available });
+  }
+  return items;
+}
+
+function storeQuantity(value: string): number {
+  const quantity = Number(value);
+  if (!Number.isFinite(quantity)) throw new Error(`Store stock quantity is not valid: ${value}`);
+  return Math.max(0, quantity);
+}
+
+async function responseDetail(response: Response): Promise<string> {
+  try { return (await response.text()).trim().slice(0, 200); } catch { return ''; }
+}
+
+async function deliverWooCommerceStock(job: JobRecord, connector: ConnectorRecord): Promise<void> {
+  const base = (connector.api_url ?? '').replace(/\/+$/, '');
+  if (!connector.api_key) throw new Error('WooCommerce consumer key is missing');
+  const authorization = `Basic ${Buffer.from(`${connector.api_key}:${connector.secret}`, 'utf8').toString('base64')}`;
+  for (const item of jobStockItems(job)) {
+    const lookup = await fetch(`${base}/wp-json/wc/v3/products?sku=${encodeURIComponent(item.sku)}&per_page=1`, {
+      headers: { authorization, accept: 'application/json' },
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    });
+    if (!lookup.ok) {
+      const detail = await responseDetail(lookup);
+      throw new Error(`WooCommerce product lookup failed with status ${lookup.status}${detail ? `: ${detail}` : ''}`);
+    }
+    const products = await lookup.json().catch(() => null) as unknown;
+    if (!Array.isArray(products)) throw new Error('WooCommerce product lookup returned invalid JSON');
+    const product = products[0] as { id?: unknown } | undefined;
+    if (!product || (typeof product.id !== 'number' && typeof product.id !== 'string')) {
+      throw new Error(`WooCommerce product not found for SKU ${item.sku}`);
+    }
+    const update = await fetch(`${base}/wp-json/wc/v3/products/${encodeURIComponent(String(product.id))}`, {
+      method: 'PUT',
+      headers: { authorization, accept: 'application/json', 'content-type': 'application/json' },
+      body: JSON.stringify({ manage_stock: true, stock_quantity: storeQuantity(item.available) }),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    });
+    if (!update.ok) {
+      const detail = await responseDetail(update);
+      throw new Error(`WooCommerce stock update failed with status ${update.status}${detail ? `: ${detail}` : ''}`);
+    }
+    await update.arrayBuffer().catch(() => undefined);
+  }
+}
+
+async function deliverShopifyStock(job: JobRecord, connector: ConnectorRecord): Promise<void> {
+  const base = (connector.api_url ?? '').replace(/\/+$/, '');
+  if (!connector.external_location_id || !/^\d+$/.test(connector.external_location_id)) {
+    throw new Error('Shopify location ID must use numbers only');
+  }
+  for (const item of jobStockItems(job)) {
+    const lookup = await fetch(`${base}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`, {
+      method: 'POST',
+      headers: { 'x-shopify-access-token': connector.secret, 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({
+        query: 'query VariantBySku($query: String!) { productVariants(first: 1, query: $query) { nodes { id inventoryItem { id } } } }',
+        variables: { query: `sku:"${item.sku.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` },
+      }),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    });
+    if (!lookup.ok) {
+      const detail = await responseDetail(lookup);
+      throw new Error(`Shopify variant lookup failed with status ${lookup.status}${detail ? `: ${detail}` : ''}`);
+    }
+    const result = await lookup.json().catch(() => null) as {
+      data?: { productVariants?: { nodes?: { id?: string; inventoryItem?: { id?: string } }[] } };
+      errors?: { message?: string }[];
+    } | null;
+    if (result?.errors?.length) {
+      throw new Error(`Shopify variant lookup failed: ${result.errors.map(error => error.message ?? 'unknown error').join('; ').slice(0, 200)}`);
+    }
+    const inventoryItemId = result?.data?.productVariants?.nodes?.[0]?.inventoryItem?.id;
+    if (!inventoryItemId) throw new Error(`Shopify variant not found for SKU ${item.sku}`);
+    const match = /^gid:\/\/shopify\/InventoryItem\/(\d+)$/.exec(inventoryItemId);
+    if (!match) throw new Error('Shopify returned an invalid inventory item ID');
+    const update = await fetch(`${base}/admin/api/${SHOPIFY_API_VERSION}/inventory_levels/set.json`, {
+      method: 'POST',
+      headers: { 'x-shopify-access-token': connector.secret, 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({
+        location_id: Number(connector.external_location_id),
+        inventory_item_id: Number(match[1]),
+        available: storeQuantity(item.available),
+      }),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    });
+    if (!update.ok) {
+      const detail = await responseDetail(update);
+      throw new Error(`Shopify inventory update failed with status ${update.status}${detail ? `: ${detail}` : ''}`);
+    }
+    await update.arrayBuffer().catch(() => undefined);
+  }
+}
+
 async function deliverJob(job: JobRecord, connector: ConnectorRecord): Promise<void> {
+  if (job.job_type === 'stock_snapshot' && connector.platform !== 'custom' && connector.api_url) {
+    if (connector.platform === 'woocommerce') return deliverWooCommerceStock(job, connector);
+    if (connector.platform === 'shopify') return deliverShopifyStock(job, connector);
+  }
   const body = JSON.stringify(job.payload ?? {});
   const signature = createHmac('sha256', connector.secret).update(body).digest('hex');
   const response = await fetch(connector.webhook_url, {
@@ -216,8 +418,7 @@ async function deliverJob(job: JobRecord, connector: ConnectorRecord): Promise<v
     signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
   });
   if (!response.ok) {
-    let detail = '';
-    try { detail = (await response.text()).trim().slice(0, 200); } catch { /* Keep the status only. */ }
+    const detail = await responseDetail(response);
     throw new Error(`Store responded with status ${response.status}${detail ? `: ${detail}` : ''}`);
   }
   await response.arrayBuffer().catch(() => undefined);
@@ -274,12 +475,18 @@ async function processLocationJobs(db: Kysely<unknown>, org: string, location: s
 
 export async function processDueCommerceSync(db: Kysely<unknown>, p: Principal | null, location: string): Promise<Row> {
   const actor = await access(db, p, 'fulfillment.write', location);
+  try {
+    await db.transaction().execute(trx => enqueueAutomaticStockSnapshot(trx, actor.orgId, location));
+  } catch (error) {
+    console.error('Automatic stock sync queue failed', location, error instanceof Error ? error.message : error);
+  }
   const outcome = await processLocationJobs(db, actor.orgId, location, actor);
   return { location_id: location, ...outcome, notes: SYNC_NOTES };
 }
 
 // Runs due outbound sync jobs for every active location, for the scheduler.
 export async function processAllDueCommerceSync(db: Kysely<unknown>): Promise<{ location_count: number; processed: number; sent: number; failed: number }> {
+  await enqueueAutomaticStockSnapshots(db);
   const locations = (await sql<{ organization_id: string; location_id: string }>`SELECT DISTINCT j.organization_id, j.location_id
     FROM commerce_sync_jobs j JOIN locations l ON l.organization_id=j.organization_id AND l.id=j.location_id AND l.is_active AND l.archived_at IS NULL
     WHERE j.status='pending' AND j.attempts < j.max_attempts AND (j.next_attempt_at IS NULL OR j.next_attempt_at <= now())

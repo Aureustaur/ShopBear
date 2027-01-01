@@ -267,5 +267,57 @@ describe('store platform connectors and automatic stock sync', () => {
     const shopifyJobs = (await sql<{ status: string; created_by: string | null }>`SELECT status, created_by FROM commerce_sync_jobs
       WHERE location_id=${shopifyLocation} ORDER BY created_at`.execute(database)).rows;
     expect(shopifyJobs).toEqual([{ status: 'sent', created_by: null }]);
+
+    // Clear the earlier failed WooCommerce job, then sell out all stock. The snapshot must still include
+    // WOO-1 at zero so the store receives stock_quantity 0.
+    await sql`UPDATE commerce_sync_jobs SET next_attempt_at=now() - interval '1 second'
+      WHERE location_id=${location} AND status='pending'`.execute(database);
+    received.length = 0;
+    expect(await processAllDueCommerceSync(database)).toEqual({ location_count: 1, processed: 1, sent: 1, failed: 0 });
+    expect((await inject({ method: 'POST', url: '/api/v1/inventory/adjustments', payload: {
+      location_id: location, product_id: wooProductId, quantity: '-7', reason: 'sellout',
+    } })).statusCode).toBe(201);
+    expect((await inject({ method: 'POST', url: '/api/v1/inventory/adjustments', payload: {
+      location_id: location, product_id: wooProductId, bin_id: bin.json().id, quantity: '-5', reason: 'sellout',
+    } })).statusCode).toBe(201);
+    received.length = 0;
+    expect(await processAllDueCommerceSync(database)).toEqual({ location_count: 1, processed: 1, sent: 1, failed: 0 });
+    expect(received.map(item => `${item.method} ${item.path}`)).toEqual([
+      'GET /woo/wp-json/wc/v3/products',
+      'PUT /woo/wp-json/wc/v3/products/501',
+    ]);
+    expect(received[0]?.query.get('sku')).toBe('WOO-1');
+    expect(JSON.parse(received[1]?.body ?? '{}')).toEqual({ manage_stock: true, stock_quantity: 0 });
+    const selloutJob = (await sql<{ status: string; payload: { items: { sku: string; quantity_on_hand: string; available: string }[] } }>`
+      SELECT status, payload FROM commerce_sync_jobs WHERE location_id=${location} ORDER BY created_at DESC LIMIT 1`.execute(database)).rows[0];
+    expect(selloutJob?.status).toBe('sent');
+    expect(selloutJob?.payload.items).toContainEqual(expect.objectContaining({
+      sku: 'WOO-1', quantity_on_hand: '0.000', available: '0.000',
+    }));
+
+    // A terminal failure clears the saved hash, so unchanged stock is queued and sent on the next run.
+    failWooStockUpdate = true;
+    expect((await inject({ method: 'POST', url: '/api/v1/inventory/adjustments', payload: {
+      location_id: location, product_id: wooProductId, quantity: '1', reason: 'terminal retry',
+    } })).statusCode).toBe(201);
+    expect(await processAllDueCommerceSync(database)).toEqual({ location_count: 1, processed: 1, sent: 0, failed: 0 });
+    await sql`UPDATE commerce_sync_jobs SET attempts=max_attempts-1, next_attempt_at=now() - interval '1 second'
+      WHERE location_id=${location} AND status='pending'`.execute(database);
+    expect(await processAllDueCommerceSync(database)).toEqual({ location_count: 1, processed: 1, sent: 0, failed: 1 });
+    expect((await sql<{ n: number }>`SELECT count(*)::int AS n FROM commerce_stock_sync_state WHERE location_id=${location}`.execute(database)).rows[0]?.n).toBe(0);
+    const terminalJob = (await sql<{ status: string; attempts: number }>`SELECT status, attempts FROM commerce_sync_jobs
+      WHERE location_id=${location} ORDER BY created_at DESC LIMIT 1`.execute(database)).rows[0];
+    expect(terminalJob).toMatchObject({ status: 'failed', attempts: 5 });
+    failWooStockUpdate = false;
+    received.length = 0;
+    expect(await processAllDueCommerceSync(database)).toEqual({ location_count: 1, processed: 1, sent: 1, failed: 0 });
+    expect(received.map(item => `${item.method} ${item.path}`)).toEqual([
+      'GET /woo/wp-json/wc/v3/products',
+      'PUT /woo/wp-json/wc/v3/products/501',
+    ]);
+    expect(JSON.parse(received[1]?.body ?? '{}')).toEqual({ manage_stock: true, stock_quantity: 1 });
+    const retriedJob = (await sql<{ status: string; attempts: number }>`SELECT status, attempts FROM commerce_sync_jobs
+      WHERE location_id=${location} ORDER BY created_at DESC LIMIT 1`.execute(database)).rows[0];
+    expect(retriedJob).toMatchObject({ status: 'sent', attempts: 1 });
   });
 });

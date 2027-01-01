@@ -22,7 +22,7 @@ const CONNECTOR_NOTES = [
 const SYNC_NOTES = [
   'Outbound sync jobs use the platform store API for stock snapshots when a platform connector has a store API base URL; other jobs and custom connectors send one signed JSON webhook. Jobs retry up to 5 times, then stop as failed.',
   'Due jobs are queued and retried by the server every minute while it runs; Process due jobs runs them now. When automatic stock sync is enabled, available stock changes queue a stock snapshot; unchanged stock and locations with a pending stock snapshot are skipped.',
-  'Stock API writes use available quantity (on-hand minus active reservations). Platform store APIs are used for stock snapshots only. Shipping labels are printable local pages and do not come from a carrier API.',
+  'Stock snapshots include products with a stock record at the location even when stock is zero, so sell-outs send zero to the store. Stock API writes use available quantity (on-hand minus active reservations). Platform store APIs are used for stock snapshots only. Shipping labels are printable local pages and do not come from a carrier API.',
 ];
 
 const httpUrl = z.string().trim().min(1).max(500).refine(value => {
@@ -176,7 +176,9 @@ async function stockItems(db: DB, org: string, location: string): Promise<Row[]>
     FROM products p
     LEFT JOIN bulk b ON b.product_id=p.id
     LEFT JOIN serial s ON s.product_id=p.id
-    WHERE p.organization_id=${org} AND p.archived_at IS NULL AND (COALESCE(b.qty, 0) + COALESCE(s.qty, 0)) > 0
+    WHERE p.organization_id=${org} AND p.archived_at IS NULL
+      AND (EXISTS (SELECT 1 FROM stock_levels sl WHERE sl.organization_id=${org} AND sl.location_id=${location} AND sl.product_id=p.id)
+        OR EXISTS (SELECT 1 FROM inventory_units iu WHERE iu.organization_id=${org} AND iu.location_id=${location} AND iu.product_id=p.id))
     ORDER BY p.sku`.execute(db)).rows;
 }
 
@@ -200,6 +202,10 @@ export async function queueStockSnapshot(db: Kysely<unknown>, p: Principal | nul
     await auditAuth(trx, actor, 'commerce_sync.enqueue', 'commerce_sync_job', job.id, location, { job_type: 'stock_snapshot', item_count: items.length });
     return { queued: true, job, reason: null, notes: SYNC_NOTES };
   });
+}
+
+async function clearStockSyncState(db: DB, org: string, location: string): Promise<void> {
+  await sql`DELETE FROM commerce_stock_sync_state WHERE organization_id=${org} AND location_id=${location}`.execute(db);
 }
 
 async function enqueueAutomaticStockSnapshot(db: DB, org: string, location: string): Promise<JobRecord | null> {
@@ -446,6 +452,7 @@ async function processLocationJobs(db: Kysely<unknown>, org: string, location: s
       await sql`UPDATE commerce_sync_jobs SET status='failed', last_error='Store connector is not configured or is disabled',
         next_attempt_at=NULL, updated_at=now() WHERE id=${claimed.id}`.execute(db);
       await recordSyncFailure(db, claimed, location, 'Store connector is not configured or is disabled');
+      if (claimed.job_type === 'stock_snapshot') await clearStockSyncState(db, org, location);
       failed++;
       continue;
     }
@@ -462,6 +469,7 @@ async function processLocationJobs(db: Kysely<unknown>, org: string, location: s
         await sql`UPDATE commerce_sync_jobs SET status='failed', last_error=${message}, next_attempt_at=NULL, updated_at=now()
           WHERE id=${claimed.id}`.execute(db);
         await recordSyncFailure(db, claimed, location, message);
+        if (claimed.job_type === 'stock_snapshot') await clearStockSyncState(db, org, location);
         failed++;
       } else {
         // Retry after a growing delay: 1 minute per attempt so far.

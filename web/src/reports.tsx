@@ -133,13 +133,14 @@ type FixedAssets = { location_id: string; assets: FixedAsset[]; notes: string[] 
 type BankStatementLine = {
   id: string; location_id: string; account_id: string; account_name: string; line_date: string; description: string;
   amount: string; reference: string | null; note: string | null; entered_by: string | null; entered_at: string;
-  voided: boolean; void_reason: string | null; matched: boolean; match_id: string | null;
+  voided: boolean; void_reason: string | null; matched: boolean; partially_matched: boolean;
+  matched_amount: string; remaining_amount: string; match_id: string | null;
   journal_entry_id: string | null; entry_date: string | null; entry_note: string | null;
   matched_by: string | null; matched_at: string | null;
 };
 type BankStatementLines = {
   location_id: string; lines: BankStatementLine[];
-  open_entries: { journal_entry_id: string; entry_date: string; note: string | null; bank_amount: string }[];
+  open_entries: { journal_entry_id: string; entry_date: string; note: string | null; bank_amount: string; matched_amount: string; remaining_amount: string }[];
   notes: string[];
 };
 type CurrencySettings = { location_id: string; base_currency: string; updated_by: string | null; updated_at: string | null; notes: string[] };
@@ -706,6 +707,7 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [bankLineVoidReason, setBankLineVoidReason] = useState('');
   const [matchingLineId, setMatchingLineId] = useState<string | null>(null);
   const [matchEntryId, setMatchEntryId] = useState('');
+  const [matchAmount, setMatchAmount] = useState('');
   const [voidingMatchLineId, setVoidingMatchLineId] = useState<string | null>(null);
   const [unmatchReason, setUnmatchReason] = useState('');
   const [currencySettings, setCurrencySettings] = useState<CurrencySettings | null>(null);
@@ -1044,9 +1046,22 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     if (!matchEntryId) return;
     await run(async () => {
       setBankLineMessage(null);
-      await request(`/api/v1/reports/bank-statement-lines/${encodeURIComponent(line.id)}/match`, json('POST', { journal_entry_id: matchEntryId }));
-      setMatchingLineId(null); setMatchEntryId('');
+      const amount = matchAmount.trim();
+      await request(`/api/v1/reports/bank-statement-lines/${encodeURIComponent(line.id)}/match`, json('POST', {
+        journal_entry_id: matchEntryId, ...(amount ? { amount } : {}),
+      }));
+      setMatchingLineId(null); setMatchEntryId(''); setMatchAmount('');
       setBankLineMessage('Bank statement line matched.');
+      await loadBankLines();
+    });
+  }
+
+  async function autoMatchBankLines() {
+    if (!locationId) return;
+    await run(async () => {
+      setBankLineMessage(null);
+      const result = await request<{ matched_count: number }>('/api/v1/reports/bank-statement-lines/auto-match', json('POST', { location_id: locationId }));
+      setBankLineMessage(result.matched_count === 1 ? 'Matched 1 bank statement line automatically.' : `Matched ${result.matched_count} bank statement lines automatically.`);
       await loadBankLines();
     });
   }
@@ -1825,6 +1840,8 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {bankLinesLoading && <p role="status">Loading bank statement lines…</p>}
           {bankLinesError && <p className="alert error" role="alert">{bankLinesError}</p>}
           {bankLineMessage && <p role="status">{bankLineMessage}</p>}
+          {bankLines && bankLines.location_id === locationId && canReportsManage && <button type="button" disabled={busy}
+            onClick={() => void autoMatchBankLines()}>Match exact remaining amounts automatically</button>}
           {canReportsManage && <form onSubmit={event => void addBankLine(event)} aria-label="Add bank statement line">
             <label className="field">Bank account<select required value={bankLineDraft.account_id} disabled={busy}
               onChange={event => setBankLineDraft({ ...bankLineDraft, account_id: event.target.value })}>
@@ -1849,8 +1866,9 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
                 <thead><tr><th>Date</th><th>Account</th><th>Description</th><th>Amount</th><th>Reference</th><th>Status</th><th>Match</th><th></th></tr></thead>
                 <tbody>{bankLines.lines.map(line => <tr key={line.id}>
                   <td>{line.line_date}</td><td>{line.account_name}</td><td>{line.description}</td><td>{line.amount}</td><td>{line.reference ?? '-'}</td>
-                  <td>{line.voided ? `Voided: ${line.void_reason ?? ''}` : line.matched ? `Matched to entry on ${line.entry_date ?? ''}` : 'Unmatched'}</td>
-                  <td>{line.matched && line.match_id && canReportsManage && !line.voided && (voidingMatchLineId === line.id
+                  <td>{line.voided ? `Voided: ${line.void_reason ?? ''}` : line.matched ? `Matched to entry on ${line.entry_date ?? ''}`
+                    : line.partially_matched ? `Partially matched: ${line.matched_amount} of ${line.amount} (remaining ${line.remaining_amount})` : 'Unmatched'}</td>
+                  <td>{(line.matched || line.partially_matched) && line.match_id && canReportsManage && !line.voided && (voidingMatchLineId === line.id
                     ? <form onSubmit={event => void unmatchBankLine(event, line)} aria-label={`Unmatch statement line ${line.description}`} className="row-actions">
                       <label className="field">Reason<input required maxLength={400} value={unmatchReason} disabled={busy}
                         onChange={event => setUnmatchReason(event.target.value)} /></label>
@@ -1865,14 +1883,16 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
                         <label className="field">Journal entry<select required value={matchEntryId} disabled={busy}
                           onChange={event => setMatchEntryId(event.target.value)}>
                           <option value="">Choose an entry</option>{bankLines.open_entries.map(entry =>
-                            <option key={entry.journal_entry_id} value={entry.journal_entry_id}>{entry.entry_date} · {entry.bank_amount}{entry.note ? ` · ${entry.note}` : ''}</option>)}
+                            <option key={entry.journal_entry_id} value={entry.journal_entry_id}>{entry.entry_date} · remaining {entry.remaining_amount}{entry.note ? ` · ${entry.note}` : ''}</option>)}
                         </select></label>
-                        <button disabled={busy || !matchEntryId}>Confirm match</button>
+                        <label className="field">Amount<input required inputMode="decimal" value={matchAmount} disabled={busy}
+                          onChange={event => setMatchAmount(event.target.value)} /></label>
+                        <button disabled={busy || !matchEntryId || !matchAmount.trim()}>Confirm match</button>
                         <button type="button" className="secondary" disabled={busy}
-                          onClick={() => { setMatchingLineId(null); setMatchEntryId(''); }}>Cancel</button>
+                          onClick={() => { setMatchingLineId(null); setMatchEntryId(''); setMatchAmount(''); }}>Cancel</button>
                       </form>
                       : <button type="button" className="secondary" disabled={busy}
-                        onClick={() => { setMatchingLineId(line.id); setMatchEntryId(''); }}>Match</button>)}</td>
+                        onClick={() => { setMatchingLineId(line.id); setMatchEntryId(''); setMatchAmount(line.remaining_amount); }}>Match</button>)}</td>
                   <td>{canReportsManage && !line.voided && !line.matched && (voidingBankLineId === line.id
                     ? <form onSubmit={event => void voidBankLine(event, line)} aria-label={`Void bank statement line ${line.description}`} className="row-actions">
                       <label className="field">Reason for voiding<input required maxLength={400} value={bankLineVoidReason} disabled={busy}

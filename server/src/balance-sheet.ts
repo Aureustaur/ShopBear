@@ -133,8 +133,12 @@ export const bankStatementLineInput = z.object({
 }).strict();
 export type BankStatementLineInput = z.infer<typeof bankStatementLineInput>;
 
-// Manager-only: match a bank statement line to one journal entry that touches the bank account.
-export const bankStatementLineMatchInput = z.object({ journal_entry_id: uuid }).strict();
+// Manager-only: match part or all of a bank statement line to one journal entry that touches the bank account.
+export const bankStatementLineMatchInput = z.object({
+  journal_entry_id: uuid,
+  amount: moneyInput(true).refine(value => Number(value) !== 0, 'Match amount must not be zero').optional(),
+}).strict();
+
 export type BankStatementLineMatchInput = z.infer<typeof bankStatementLineMatchInput>;
 
 // Manager-only: set the base currency for one location.
@@ -993,11 +997,22 @@ export async function balanceSheetPdf(db: Kysely<unknown>, p: Principal | null, 
 }
 
 const BANK_LINE_NOTES = [
-  'Bank statement lines are entered by hand and stay unchanged. Void a line with a reason; a matched line must be unmatched first.',
-  'A match links one statement line to one journal entry in the same location whose bank line equals the statement amount. Positive statement amounts are deposits (debit bank) and negative amounts are withdrawals (credit bank).',
-  'Matching and unmatching are manual and do not change any report, cash balance, or journal entry.',
+  'Bank statement lines are entered by hand and stay unchanged. Void a line with a reason; a line with any active match must be unmatched first.',
+  'A match links part or all of a statement line to one journal entry in the same location whose bank line has the same direction. Positive amounts are deposits (debit bank) and negative amounts are withdrawals (credit bank). The active matches on a line or entry can add up to its full amount, but not more.',
+  'Matching and unmatching do not change any report, cash balance, or journal entry. Automatic matching matches exact remaining amounts only, preferring the closest entry date and then the oldest entry; partial matches are manual.',
   'Automatic bank reconciliation balance adjustments are not open statement lines.',
 ];
+
+const toCents = (value: unknown): number => {
+  const match = /^(-?)(\d+)(?:\.(\d{1,2}))?$/.exec(String(value).trim());
+  if (!match) throw new PlatformError('Use a money amount with at most 2 places', 400);
+  const sign = match[1] === '-' ? -1 : 1;
+  return sign * (Number(match[2]) * 100 + Number((match[3] ?? '').padEnd(2, '0')));
+};
+const fromCents = (cents: number): string => {
+  const sign = cents < 0 ? '-' : ''; const abs = Math.abs(cents);
+  return `${sign}${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, '0')}`;
+};
 
 const CURRENCY_NOTES = [
   'The base currency is the currency used for converted totals. It does not change stored amounts or add conversion to invoices or other reports.',
@@ -1041,10 +1056,16 @@ export async function bankStatementLinesReport(db: Kysely<unknown>, p: Principal
   const raw = (await sql<Row>`SELECT l.id, l.location_id, l.account_id, a.name AS account_name, l.line_date::text AS line_date,
       l.description, l.amount::text AS amount, l.reference, l.note, l.entered_by, l.entered_at,
       v.id IS NOT NULL AS voided, v.reason AS void_reason,
+      COALESCE(t.matched_amount, 0)::numeric(30,2)::text AS matched_amount, COALESCE(t.active_match_count, 0) AS active_match_count,
       m.id AS match_id, m.journal_entry_id, m.matched_by, m.matched_at, e.entry_date::text AS entry_date, e.note AS entry_note
     FROM bank_statement_lines l
     JOIN bank_accounts a ON a.location_id=l.location_id AND a.id=l.account_id
     LEFT JOIN bank_statement_line_voids v ON v.line_id=l.id
+    LEFT JOIN LATERAL (
+      SELECT count(*)::int AS active_match_count, COALESCE(sum(mm.amount), 0)::numeric(30,2) AS matched_amount
+      FROM bank_statement_line_matches mm
+      WHERE mm.line_id=l.id AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=mm.id)
+    ) t ON true
     LEFT JOIN LATERAL (
       SELECT mm.id, mm.journal_entry_id, mm.matched_by, mm.matched_at FROM bank_statement_line_matches mm
       WHERE mm.line_id=l.id AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=mm.id)
@@ -1053,26 +1074,53 @@ export async function bankStatementLinesReport(db: Kysely<unknown>, p: Principal
     LEFT JOIN journal_entries e ON e.id=m.journal_entry_id AND e.location_id=l.location_id
     WHERE l.organization_id=${actor.orgId} AND l.location_id=${q.location_id}
     ORDER BY l.line_date, l.entered_at, l.id`.execute(db)).rows;
-  const lines = raw.map(row => ({
-    ...row,
-    matched: row.match_id !== null && row.match_id !== undefined,
-    match_id: row.match_id ?? null,
-    journal_entry_id: row.journal_entry_id ?? null,
-    matched_by: row.matched_by ?? null,
-    matched_at: row.matched_at ?? null,
-    entry_date: row.entry_date ?? null,
-    entry_note: row.entry_note ?? null,
-  }));
+  const activeMatches = (await sql<Row>`SELECT m.id, m.location_id, m.line_id, m.journal_entry_id,
+      m.amount::numeric(30,2)::text AS amount, m.matched_by, m.matched_at, false AS voided, NULL::text AS void_reason,
+      e.entry_date::text AS entry_date, e.note AS entry_note
+    FROM bank_statement_line_matches m
+    JOIN bank_statement_lines l ON l.location_id=m.location_id AND l.id=m.line_id
+    JOIN journal_entries e ON e.location_id=m.location_id AND e.id=m.journal_entry_id
+    WHERE m.organization_id=${actor.orgId} AND m.location_id=${q.location_id}
+      AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id)
+    ORDER BY m.matched_at, m.id`.execute(db)).rows;
+  const matchesByLine = new Map<string, Row[]>();
+  for (const match of activeMatches) {
+    const lineId = String(match.line_id);
+    matchesByLine.set(lineId, [...(matchesByLine.get(lineId) ?? []), match]);
+  }
+  const lines = raw.map(row => {
+    const remaining = fromCents(toCents(row.amount) - toCents(row.matched_amount));
+    const activeCount = Number(row.active_match_count);
+    return {
+      ...row,
+      active_match_count: undefined,
+      matched: activeCount > 0 && remaining === '0.00',
+      partially_matched: activeCount > 0 && remaining !== '0.00',
+      remaining_amount: remaining,
+      match_id: row.match_id ?? null,
+      journal_entry_id: row.journal_entry_id ?? null,
+      matched_by: row.matched_by ?? null,
+      matched_at: row.matched_at ?? null,
+      entry_date: row.entry_date ?? null,
+      entry_note: row.entry_note ?? null,
+      matches: matchesByLine.get(String(row.id)) ?? [],
+    };
+  });
   const openEntries = (await sql<Row>`SELECT e.id AS journal_entry_id, e.entry_date::text AS entry_date, e.note,
-      sum(l.debit - l.credit)::numeric(30,2)::text AS bank_amount
+      sum(l.debit - l.credit)::numeric(30,2)::text AS bank_amount,
+      mm.matched::numeric(30,2)::text AS matched_amount,
+      (sum(l.debit - l.credit) - mm.matched)::numeric(30,2)::text AS remaining_amount
     FROM journal_entries e
     JOIN journal_lines l ON l.location_id=e.location_id AND l.entry_id=e.id AND l.account_code='bank'
+    JOIN LATERAL (
+      SELECT COALESCE(sum(m.amount), 0)::numeric(30,2) AS matched FROM bank_statement_line_matches m
+      WHERE m.journal_entry_id=e.id
+        AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id)
+    ) mm ON true
     WHERE e.organization_id=${actor.orgId} AND e.location_id=${q.location_id}
       AND e.source_type NOT IN ('bank_reconciliation','bank_reconciliation_void','bank_reconciliation_adjustment')
-      AND NOT EXISTS (SELECT 1 FROM bank_statement_line_matches m WHERE m.journal_entry_id=e.id
-        AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id))
-    GROUP BY e.id, e.entry_date, e.note, e.entered_at
-    HAVING sum(l.debit - l.credit) <> 0
+    GROUP BY e.id, e.entry_date, e.note, e.entered_at, mm.matched
+    HAVING sum(l.debit - l.credit) <> 0 AND sum(l.debit - l.credit) - mm.matched <> 0
     ORDER BY e.entry_date, e.entered_at, e.id`.execute(db)).rows;
   return { location_id: q.location_id, lines, open_entries: openEntries, notes: BANK_LINE_NOTES };
 }
@@ -1092,7 +1140,8 @@ export async function createBankStatementLine(db: Kysely<unknown>, p: Principal 
       RETURNING id, location_id, account_id, line_date::text AS line_date, description, amount::text AS amount, reference, note, entered_by, entered_at`.execute(trx)).rows[0];
     if (!row || typeof row.id !== 'string') throw new Error('Bank statement line save failed');
     const saved: Row = { ...row, account_name: account.name, voided: false, void_reason: null, matched: false,
-      match_id: null, journal_entry_id: null, entry_date: null, entry_note: null, matched_by: null, matched_at: null };
+      partially_matched: false, matched_amount: '0.00', remaining_amount: row.amount, match_id: null,
+      journal_entry_id: null, entry_date: null, entry_note: null, matched_by: null, matched_at: null, matches: [] };
     await auditAuth(trx, actor, 'bank_statement_line.create', 'bank_statement_line', row.id, location, saved);
     return saved;
   });
@@ -1120,54 +1169,119 @@ export async function voidBankStatementLine(db: Kysely<unknown>, p: Principal | 
       VALUES (${actor.orgId}, ${location}, ${id}, ${reason}, ${actor.userId}) RETURNING id, reason, voided_by, created_at`.execute(trx)).rows[0];
     if (!row) throw new Error('Bank statement line void failed');
     await auditAuth(trx, actor, 'bank_statement_line.void', 'bank_statement_line', id, location, row);
-    return { ...line, voided: true, void_reason: row.reason, matched: false, match_id: null, journal_entry_id: null,
-      entry_date: null, entry_note: null, matched_by: null, matched_at: null };
+    return { ...line, voided: true, void_reason: row.reason, matched: false, partially_matched: false,
+      matched_amount: '0.00', remaining_amount: line.amount, match_id: null, journal_entry_id: null,
+      entry_date: null, entry_note: null, matched_by: null, matched_at: null, matches: [] };
   });
 }
 
-const MATCH_COLUMNS = sql`m.id, m.location_id, m.line_id, m.journal_entry_id, m.matched_by, m.matched_at,
-  mv.id IS NOT NULL AS voided, mv.reason AS void_reason`;
-
-async function activeMatchIdForLine(db: Kysely<unknown>, lineId: string): Promise<string | null> {
-  const row = (await sql<{ id: string }>`SELECT m.id FROM bank_statement_line_matches m
-    WHERE m.line_id=${lineId} AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id)
-    LIMIT 1`.execute(db)).rows[0];
-  return row?.id ?? null;
-}
+const MATCH_COLUMNS = sql`m.id, m.location_id, m.line_id, m.journal_entry_id, m.amount::numeric(30,2)::text AS amount,
+  m.matched_by, m.matched_at, mv.id IS NOT NULL AS voided, mv.reason AS void_reason`;
 
 export async function matchBankStatementLine(db: Kysely<unknown>, p: Principal | null, lineId: string, input: BankStatementLineMatchInput): Promise<Row> {
   if (!p) throw new PlatformError('Sign in required', 401);
   const actor = p;
   return db.transaction().execute(async trx => {
-    const line = (await sql<{ id: string; location_id: string; amount: string; void_id: string | null }>`SELECT l.id, l.location_id,
+    const line = (await sql<{ id: string; location_id: string; amount: string; matched_amount: string; void_id: string | null }>`SELECT l.id, l.location_id,
         l.amount::text AS amount,
+        COALESCE((SELECT sum(m.amount) FROM bank_statement_line_matches m WHERE m.line_id=l.id
+          AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id)), 0)::numeric(30,2)::text AS matched_amount,
         (SELECT v.id FROM bank_statement_line_voids v WHERE v.line_id=l.id) AS void_id
       FROM bank_statement_lines l WHERE l.organization_id=${actor.orgId} AND l.id=${lineId} FOR UPDATE OF l`.execute(trx)).rows[0];
     if (!line || typeof line.location_id !== 'string') throw new PlatformError('Bank statement line not found', 404);
     const location = line.location_id;
     await access(trx, actor, 'reports.manage', location);
     if (line.void_id) throw new PlatformError('Bank statement line is voided', 409);
-    if (await activeMatchIdForLine(trx, lineId)) throw new PlatformError('Bank statement line is already matched', 409);
+    const lineRemaining = toCents(line.amount) - toCents(line.matched_amount);
+    if (lineRemaining === 0) throw new PlatformError('Bank statement line is already matched', 409);
     const entry = (await sql<{ id: string; entry_date: string; note: string | null }>`SELECT e.id, e.entry_date::text AS entry_date, e.note
       FROM journal_entries e WHERE e.organization_id=${actor.orgId} AND e.location_id=${location} AND e.id=${input.journal_entry_id}
       FOR UPDATE`.execute(trx)).rows[0];
     if (!entry) throw new PlatformError('Journal entry not found', 404);
-    const entryMatch = (await sql<{ id: string }>`SELECT m.id FROM bank_statement_line_matches m
-      WHERE m.journal_entry_id=${entry.id} AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id)
-      LIMIT 1`.execute(trx)).rows[0];
-    if (entryMatch) throw new PlatformError('Journal entry is already matched', 409);
+    const entryMatched = (await sql<{ matched_amount: string }>`SELECT COALESCE(sum(m.amount), 0)::numeric(30,2)::text AS matched_amount
+      FROM bank_statement_line_matches m WHERE m.journal_entry_id=${entry.id}
+        AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id)`.execute(trx)).rows[0];
     const bank = (await sql<{ bank_amount: string }>`SELECT COALESCE(sum(debit - credit), 0)::numeric(30,2)::text AS bank_amount
       FROM journal_lines WHERE entry_id=${entry.id} AND location_id=${location} AND account_code='bank'`.execute(trx)).rows[0];
-    if (!bank || bank.bank_amount === '0.00' || bank.bank_amount !== line.amount) {
-      throw new PlatformError('The statement amount must equal the bank line amount on the journal entry', 400);
+    const bankCents = toCents(bank?.bank_amount ?? '0.00');
+    const entryRemaining = bankCents - toCents(entryMatched?.matched_amount ?? '0.00');
+    if (entryRemaining === 0) throw new PlatformError('Journal entry is already matched', 409);
+    const matchCents = input.amount !== undefined ? toCents(input.amount) : lineRemaining;
+    if (matchCents === 0) throw new PlatformError('Match amount must not be zero', 400);
+    if (Math.sign(matchCents) !== Math.sign(lineRemaining)) throw new PlatformError('Match amount must have the same direction as the statement line', 400);
+    if (bankCents === 0 || Math.sign(matchCents) !== Math.sign(bankCents)) {
+      throw new PlatformError('The statement amount must have the same direction as the bank line on the journal entry', 400);
     }
-    const row = (await sql<Row>`INSERT INTO bank_statement_line_matches(organization_id, location_id, line_id, journal_entry_id, matched_by, matched_at)
-      VALUES (${actor.orgId}, ${location}, ${lineId}, ${entry.id}, ${actor.userId}, now())
-      RETURNING id, location_id, line_id, journal_entry_id, matched_by, matched_at`.execute(trx)).rows[0];
+    if (Math.abs(matchCents) > Math.abs(lineRemaining)) throw new PlatformError('Match amount is more than the remaining statement amount', 400);
+    if (Math.abs(matchCents) > Math.abs(entryRemaining)) throw new PlatformError('Match amount is more than the remaining bank entry amount', 400);
+    const row = (await sql<Row>`INSERT INTO bank_statement_line_matches(organization_id, location_id, line_id, journal_entry_id, amount, matched_by, matched_at)
+      VALUES (${actor.orgId}, ${location}, ${lineId}, ${entry.id}, ${fromCents(matchCents)}::numeric, ${actor.userId}, now())
+      RETURNING id, location_id, line_id, journal_entry_id, amount::numeric(30,2)::text AS amount, matched_by, matched_at`.execute(trx)).rows[0];
     if (!row || typeof row.id !== 'string') throw new Error('Bank statement line match save failed');
     const saved: Row = { ...row, voided: false, void_reason: null, entry_date: entry.entry_date, entry_note: entry.note };
     await auditAuth(trx, actor, 'bank_statement_line.match', 'bank_statement_line_match', row.id, location, saved);
     return saved;
+  });
+}
+
+const daysBetween = (left: string, right: string): number =>
+  Math.abs(Date.parse(`${left}T00:00:00Z`) - Date.parse(`${right}T00:00:00Z`)) / 86400000;
+
+export async function autoMatchBankStatementLines(db: Kysely<unknown>, p: Principal | null, location: string): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    await access(trx, actor, 'reports.manage', location);
+    const lines = (await sql<{ id: string; line_date: string; amount: string; matched_amount: string }>`SELECT l.id, l.line_date::text AS line_date,
+        l.amount::text AS amount,
+        COALESCE((SELECT sum(m.amount) FROM bank_statement_line_matches m WHERE m.line_id=l.id
+          AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id)), 0)::numeric(30,2)::text AS matched_amount
+      FROM bank_statement_lines l
+      WHERE l.organization_id=${actor.orgId} AND l.location_id=${location}
+        AND NOT EXISTS (SELECT 1 FROM bank_statement_line_voids v WHERE v.line_id=l.id)
+      ORDER BY l.line_date, l.entered_at, l.id`.execute(trx)).rows;
+    const entries = (await sql<{ journal_entry_id: string; entry_date: string; note: string | null; bank_amount: string; matched_amount: string }>`SELECT e.id AS journal_entry_id, e.entry_date::text AS entry_date, e.note,
+        sum(l.debit - l.credit)::numeric(30,2)::text AS bank_amount,
+        mm.matched::numeric(30,2)::text AS matched_amount
+      FROM journal_entries e
+      JOIN journal_lines l ON l.location_id=e.location_id AND l.entry_id=e.id AND l.account_code='bank'
+      JOIN LATERAL (
+        SELECT COALESCE(sum(m.amount), 0)::numeric(30,2) AS matched FROM bank_statement_line_matches m
+        WHERE m.journal_entry_id=e.id
+          AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id)
+      ) mm ON true
+      WHERE e.organization_id=${actor.orgId} AND e.location_id=${location}
+        AND e.source_type NOT IN ('bank_reconciliation','bank_reconciliation_void','bank_reconciliation_adjustment')
+      GROUP BY e.id, e.entry_date, e.note, e.entered_at, mm.matched
+      HAVING sum(l.debit - l.credit) <> 0
+      ORDER BY e.entry_date, e.entered_at, e.id`.execute(trx)).rows;
+    const openEntries = entries.map((entry, index) => ({
+      ...entry, index, remaining: toCents(entry.bank_amount) - toCents(entry.matched_amount),
+    })).filter(entry => entry.remaining !== 0);
+    const matches: Row[] = [];
+    for (const line of lines) {
+      const lineRemaining = toCents(line.amount) - toCents(line.matched_amount);
+      if (lineRemaining === 0) continue;
+      let best: (typeof openEntries)[number] | null = null;
+      let bestDays = Number.POSITIVE_INFINITY;
+      for (const entry of openEntries) {
+        if (entry.remaining !== lineRemaining) continue;
+        const days = daysBetween(line.line_date, entry.entry_date);
+        if (days < bestDays || (days === bestDays && entry.index < (best?.index ?? Number.POSITIVE_INFINITY))) {
+          best = entry; bestDays = days;
+        }
+      }
+      if (!best) continue;
+      const row = (await sql<Row>`INSERT INTO bank_statement_line_matches(organization_id, location_id, line_id, journal_entry_id, amount, matched_by, matched_at)
+        VALUES (${actor.orgId}, ${location}, ${line.id}, ${best.journal_entry_id}, ${fromCents(lineRemaining)}::numeric, ${actor.userId}, now())
+        RETURNING id, location_id, line_id, journal_entry_id, amount::numeric(30,2)::text AS amount, matched_by, matched_at`.execute(trx)).rows[0];
+      if (!row || typeof row.id !== 'string') throw new Error('Bank statement line match save failed');
+      const saved: Row = { ...row, voided: false, void_reason: null, entry_date: best.entry_date, entry_note: best.note };
+      await auditAuth(trx, actor, 'bank_statement_line.auto_match', 'bank_statement_line_match', row.id, location, saved);
+      matches.push(saved);
+      best.remaining = 0;
+    }
+    return { location_id: location, matched_count: matches.length, matches, notes: BANK_LINE_NOTES };
   });
 }
 

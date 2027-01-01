@@ -196,6 +196,7 @@ export function Fulfillment({ locationId, canWrite, request, onBusyChange }: {
   }
 
   if (!locationId) return <section aria-labelledby="fulfillment-heading"><h1 id="fulfillment-heading">Fulfillment</h1><p>Choose an active location to view online orders.</p></section>;
+  const failedJobs = jobsData?.jobs.filter(job => job.status === 'failed') ?? [];
 
   return (
     <section aria-labelledby="fulfillment-heading">
@@ -298,6 +299,10 @@ export function Fulfillment({ locationId, canWrite, request, onBusyChange }: {
           {canWrite && <div className="toolbar">
             <button type="button" disabled={busy} onClick={() => void queueStockSync()}>Queue stock sync</button>
             <button type="button" className="secondary" disabled={busy} onClick={() => void runSync()}>Process due jobs</button>
+          </div>}
+          {failedJobs.length > 0 && <div className="alert error" role="alert">
+            <p>{failedJobs.length} outbound sync {failedJobs.length === 1 ? 'job' : 'jobs'} stopped after the last attempt. Check the store connection, then click Process due jobs or Queue stock sync to try again. Stock sync also queues again automatically on the next scheduler run when its saved snapshot was cleared.</p>
+            <ul>{failedJobs.map(job => <li key={job.id}>{new Date(job.created_at).toLocaleString()} · {job.job_type}: {job.last_error ?? 'No error text'}</li>)}</ul>
           </div>}
           {!jobsData.jobs.length ? <p>No outbound sync jobs for this location.</p> : <table>
             <thead><tr><th>Created</th><th>Type</th><th>Status</th><th>Attempts</th><th>Next attempt</th><th>Sent</th><th>Last error</th></tr></thead>

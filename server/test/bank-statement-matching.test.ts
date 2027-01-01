@@ -131,6 +131,30 @@ describe('partial and automatic bank statement matching', () => {
     expect(autoAgain.statusCode).toBe(200);
     expect(autoAgain.json().matched_count).toBe(0);
 
+    // A whole automatic run can be undone with a reason, freeing all of its matches.
+    const autoRunId: string = auto.json().run_id;
+    expect((await counterInject({ method: 'POST', url: `/api/v1/reports/bank-statement-line-match-runs/${autoRunId}/undo`, payload: { reason: 'No access' } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: `/api/v1/reports/bank-statement-line-match-runs/${autoRunId}/undo`, payload: { reason: '   ' } })).statusCode).toBe(400);
+    const undone = await managerInject({ method: 'POST', url: `/api/v1/reports/bank-statement-line-match-runs/${autoRunId}/undo`, payload: { reason: 'Ran too early' } });
+    expect(undone.statusCode).toBe(200);
+    expect(undone.json()).toMatchObject({ location_id: location, run_id: autoRunId, unmatched_count: 2 });
+    expect((await managerInject({ method: 'POST', url: `/api/v1/reports/bank-statement-line-match-runs/${autoRunId}/undo`, payload: { reason: 'Again' } })).statusCode).toBe(409);
+    const afterUndo = await managerInject({ method: 'GET', url: linesUrl });
+    expect(afterUndo.json().lines.find((line: { id: string }) => line.id === autoPlusLine)).toMatchObject({ matched: false, partially_matched: false, matched_amount: '0.00', remaining_amount: '75.00' });
+    expect(afterUndo.json().open_entries.map((entry: { journal_entry_id: string }) => entry.journal_entry_id)).toEqual(expect.arrayContaining([closeEntry, farEntry, withdrawalEntry]));
+
+    // A date window restricts automatic matches to entries inside that many days.
+    const tightWindow = await managerInject({ method: 'POST', url: autoUrl, payload: { location_id: location, date_window_days: 0 } });
+    expect(tightWindow.statusCode).toBe(200);
+    expect(tightWindow.json()).toMatchObject({ matched_count: 0, date_window_days: 0 });
+    const windowed = await managerInject({ method: 'POST', url: autoUrl, payload: { location_id: location, date_window_days: 1 } });
+    expect(windowed.statusCode).toBe(200);
+    expect(windowed.json()).toMatchObject({ matched_count: 2, date_window_days: 1 });
+    expect(windowed.json().matches).toEqual(expect.arrayContaining([
+      expect.objectContaining({ line_id: autoPlusLine, journal_entry_id: closeEntry }),
+      expect.objectContaining({ line_id: autoMinusLine, journal_entry_id: withdrawalEntry }),
+    ]));
+
     // A manager can match part of a line, and the rest stays open.
     expect((await counterInject({ method: 'POST', url: `/api/v1/reports/bank-statement-lines/${partLine}/match`, payload: { journal_entry_id: partEntry, amount: '40.00' } })).statusCode).toBe(403);
     const part = await managerInject({ method: 'POST', url: `/api/v1/reports/bank-statement-lines/${partLine}/match`, payload: { journal_entry_id: partEntry, amount: '40.00' } });
@@ -191,5 +215,27 @@ describe('partial and automatic bank statement matching', () => {
     expect(audit.rows.map(row => row.action)).toEqual(expect.arrayContaining([
       'bank_statement_line.match', 'bank_statement_line.auto_match', 'bank_statement_line.unmatch',
     ]));
+    const runAudit = await sql<{ action: string }>`SELECT action FROM audit_logs WHERE entity_type='bank_statement_line_match_run' AND location_id=${location}`.execute(database);
+    expect(runAudit.rows.map(row => row.action)).toContain('bank_statement_line.undo_auto_match');
+
+    // CSV import validates rows, skips duplicate lines, and stays manager-only.
+    const importUrl = `/api/v1/reports/bank-statement-lines/import?location_id=${location}`;
+    const csv = 'date,description,amount,reference,note\n2026-05-01,CSV coffee,12.34,C1,Imported\n2026-05-01,CSV coffee,12.34,C1,Imported\n2026-05-02,CSV refund,-5.00,C2,\n';
+    expect((await counterInject({ method: 'POST', url: importUrl, payload: { account_id: accountId, content: csv } })).statusCode).toBe(403);
+    expect((await managerInject({ method: 'POST', url: importUrl, payload: { account_id: accountId, content: 'date,description\n2026-05-01,Bad' } })).statusCode).toBe(400);
+    expect((await managerInject({ method: 'POST', url: importUrl, payload: { account_id: accountId, content: 'date,description,amount\n2026-02-30,Bad date,1.00' } })).statusCode).toBe(400);
+    const importedCsv = await managerInject({ method: 'POST', url: importUrl, payload: { account_id: accountId, content: csv } });
+    expect(importedCsv.statusCode).toBe(201);
+    expect(importedCsv.json()).toMatchObject({ location_id: location, account_id: accountId, imported_count: 2, skipped_count: 1 });
+    expect(importedCsv.json().imported).toEqual(expect.arrayContaining([
+      expect.objectContaining({ line_date: '2026-05-01', description: 'CSV coffee', amount: '12.34', reference: 'C1', note: 'Imported' }),
+      expect.objectContaining({ line_date: '2026-05-02', description: 'CSV refund', amount: '-5.00', reference: 'C2' }),
+    ]));
+    expect(importedCsv.json().skipped).toEqual([expect.objectContaining({ row_number: 3, reason: 'Duplicate line' })]);
+    const importedAgain = await managerInject({ method: 'POST', url: importUrl, payload: { account_id: accountId, content: csv } });
+    expect(importedAgain.statusCode).toBe(201);
+    expect(importedAgain.json()).toMatchObject({ imported_count: 0, skipped_count: 3 });
+    const importAudit = await sql<{ action: string }>`SELECT action FROM audit_logs WHERE entity_type='bank_statement_line' AND location_id=${location} AND action='bank_statement_line.import'`.execute(database);
+    expect(importAudit.rows).toHaveLength(2);
   });
 });

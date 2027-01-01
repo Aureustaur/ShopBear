@@ -40,10 +40,10 @@ let restoreListFailMarker = '';
 let tarFailMarker = '';
 let offsiteFailMarker = '';
 const savedEnv: Record<string, string | undefined> = {};
-const ENV_KEYS = ['DATABASE_URL', 'BACKUP_DIR', 'MEDIA_DIR', 'PG_DUMP_BIN', 'PG_RESTORE_BIN', 'TAR_BIN',
-  'BACKUP_ENCRYPTION_KEY', 'BACKUP_OFFSITE_BIN', 'BACKUP_OFFSITE_TARGET', 'OPENSSL_BIN', 'FAKE_REMOTE_ROOT',
-  'FAKE_RESTORE_LOG', 'FAKE_RESTORE_FAIL', 'FAKE_RESTORE_LIST_FAIL', 'FAKE_TAR_FAIL', 'FAKE_OFFSITE_FAIL_MARKER',
-  'FAKE_DUMP_FAIL_MARKER'] as const;
+const ENV_KEYS = ['DATABASE_URL', 'BACKUP_DIR', 'MEDIA_DIR', 'PG_DUMP_BIN', 'PG_RESTORE_BIN', 'PG_CREATEDB_BIN',
+  'PG_DROPDB_BIN', 'PG_PSQL_BIN', 'TAR_BIN', 'BACKUP_ENCRYPTION_KEY', 'BACKUP_OFFSITE_BIN', 'BACKUP_OFFSITE_TARGET',
+  'OPENSSL_BIN', 'FAKE_REMOTE_ROOT', 'FAKE_RESTORE_LOG', 'FAKE_RESTORE_FAIL', 'FAKE_RESTORE_LIST_FAIL', 'FAKE_TAR_FAIL',
+  'FAKE_OFFSITE_FAIL_MARKER', 'FAKE_DUMP_FAIL_MARKER'] as const;
 
 const asAdmin = (options: InjectOptions) => {
   if (!app) throw new Error('App not ready');
@@ -102,6 +102,9 @@ describe('backup completion', () => {
 
     const pgDumpScript = path.join(binDir, 'fake-pg-dump.sh');
     const pgRestoreScript = path.join(binDir, 'fake-pg-restore.sh');
+    const pgCreateDbScript = path.join(binDir, 'fake-createdb.sh');
+    const pgDropDbScript = path.join(binDir, 'fake-dropdb.sh');
+    const pgPsqlScript = path.join(binDir, 'fake-psql.sh');
     const tarScript = path.join(binDir, 'fake-tar.sh');
     const offsiteScript = path.join(binDir, 'fake-offsite.sh');
     writeFileSync(pgDumpScript, ['#!/bin/sh', 'out=""', 'while [ "$#" -gt 0 ]; do', '  if [ "$1" = "--file" ]; then out="$2"; shift 2; else shift; fi', 'done', 'if [ -f "$FAKE_DUMP_FAIL_MARKER" ]; then echo "fake dump failed" >&2; exit 1; fi', 'printf "FAKE-PG-DUMP-DATA\\n" > "$out"', ''].join('\n'));
@@ -117,6 +120,9 @@ describe('backup completion', () => {
       'exit 0',
       '',
     ].join('\n'));
+    writeFileSync(pgCreateDbScript, ['#!/bin/sh', 'echo "createdb:$@" >> "$FAKE_RESTORE_LOG"', 'exit 0', ''].join('\n'));
+    writeFileSync(pgDropDbScript, ['#!/bin/sh', 'echo "dropdb:$@" >> "$FAKE_RESTORE_LOG"', 'exit 0', ''].join('\n'));
+    writeFileSync(pgPsqlScript, ['#!/bin/sh', 'echo "psql:$@" >> "$FAKE_RESTORE_LOG"', 'echo "42:1"', 'exit 0', ''].join('\n'));
     writeFileSync(tarScript, ['#!/bin/sh', 'if [ -f "$FAKE_TAR_FAIL" ]; then echo "fake tar failed" >&2; exit 1; fi', 'exec /usr/bin/tar "$@"', ''].join('\n'));
     writeFileSync(offsiteScript, [
       '#!/bin/sh',
@@ -126,7 +132,7 @@ describe('backup completion', () => {
       'cp "$src" "$FAKE_REMOTE_ROOT/$rel"',
       '',
     ].join('\n'));
-    for (const script of [pgDumpScript, pgRestoreScript, tarScript, offsiteScript]) chmodSync(script, 0o755);
+    for (const script of [pgDumpScript, pgRestoreScript, pgCreateDbScript, pgDropDbScript, pgPsqlScript, tarScript, offsiteScript]) chmodSync(script, 0o755);
 
     for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
     process.env.DATABASE_URL = isolatedUrl.toString();
@@ -134,6 +140,9 @@ describe('backup completion', () => {
     process.env.MEDIA_DIR = mediaDir;
     process.env.PG_DUMP_BIN = pgDumpScript;
     process.env.PG_RESTORE_BIN = pgRestoreScript;
+    process.env.PG_CREATEDB_BIN = pgCreateDbScript;
+    process.env.PG_DROPDB_BIN = pgDropDbScript;
+    process.env.PG_PSQL_BIN = pgPsqlScript;
     process.env.TAR_BIN = tarScript;
     process.env.BACKUP_ENCRYPTION_KEY = 'completion-test-passphrase';
     process.env.BACKUP_OFFSITE_BIN = offsiteScript;
@@ -207,6 +216,62 @@ describe('backup completion', () => {
     expect((await asManager({ method: 'POST', url: `/api/v1/admin/backups/${body.id}/verify` })).statusCode).toBe(403);
     const audit = await sql<{ action: string }>`SELECT action FROM audit_logs WHERE organization_id=${organizationId} AND action='backup.verify'`.execute(database);
     expect(audit.rows.length).toBeGreaterThan(0);
+  });
+
+  it('test restores a backup into a scratch database and drops it', async () => {
+    if (!db || !app) throw new Error('Test setup failed');
+    const database = db;
+    const run = await asAdmin({ method: 'POST', url: '/api/v1/admin/backups' });
+    expect(run.statusCode).toBe(201);
+    const body = run.json();
+    const logLines = () => (existsSync(restoreLog) ? readFileSync(restoreLog, 'utf8').trim().split('\n').filter(Boolean) : []);
+    const before = logLines().length;
+    expect((await asManager({ method: 'POST', url: `/api/v1/admin/backups/${body.id}/test-restore` })).statusCode).toBe(403);
+    const tested = await asAdmin({ method: 'POST', url: `/api/v1/admin/backups/${body.id}/test-restore` });
+    expect(tested.statusCode).toBe(200);
+    const result = tested.json();
+    expect(result).toMatchObject({ tested: true, file_name: body.file_name, table_count: 42, user_count: 1, cleaned_up: true });
+    expect(result.scratch_database).toMatch(/^shopbear_test_restore_[0-9a-f]{12}$/);
+    const after = logLines().slice(before);
+    expect(after).toHaveLength(4);
+    expect(after[0]).toContain('createdb:--maintenance-db');
+    expect(after[0]).toContain(result.scratch_database);
+    expect(after[1]).not.toContain('--clean');
+    expect(after[1]).toContain(`/${result.scratch_database}`);
+    expect(after[2]).toContain('psql:--dbname');
+    expect(after[2]).toContain('ON_ERROR_STOP=1');
+    expect(after[3]).toContain('dropdb:--maintenance-db');
+    expect(after[3]).toContain(result.scratch_database);
+
+    // A tampered file fails before any scratch database is created.
+    const dumpPath = path.join(backupDirPath, body.file_name);
+    const original = readFileSync(dumpPath);
+    writeFileSync(dumpPath, 'TAMPERED');
+    const beforeTampered = logLines().length;
+    const tampered = await asAdmin({ method: 'POST', url: `/api/v1/admin/backups/${body.id}/test-restore` });
+    expect(tampered.statusCode).toBe(409);
+    expect(tampered.json().error).toContain('hash does not match');
+    expect(logLines().slice(beforeTampered)).toHaveLength(0);
+    writeFileSync(dumpPath, original);
+
+    // A failed restore still drops the scratch database.
+    writeFileSync(restoreFailMarker, 'fail');
+    const beforeFailed = logLines().length;
+    const failed = await asAdmin({ method: 'POST', url: `/api/v1/admin/backups/${body.id}/test-restore` });
+    expect(failed.statusCode).toBe(502);
+    expect(failed.json().error).toContain('Test restore failed');
+    rmSync(restoreFailMarker, { force: true });
+    const failedLines = logLines().slice(beforeFailed);
+    expect(failedLines).toHaveLength(3);
+    expect(failedLines[0]).toContain('createdb:');
+    expect(failedLines[1]).not.toContain('--clean');
+    expect(failedLines[2]).toContain('dropdb:');
+    const scratch = /shopbear_test_restore_[0-9a-f]{12}/.exec(failedLines[0] ?? '')?.[0];
+    expect(scratch).toBeTruthy();
+    expect(failedLines[2]).toContain(scratch);
+    const audit = await sql<{ after: { tested: boolean } }>`SELECT after FROM audit_logs
+      WHERE organization_id=${organizationId} AND action='backup.test_restore' AND entity_id=${body.id}`.execute(database);
+    expect(audit.rows.map(row => row.after.tested)).toEqual(expect.arrayContaining([true, false]));
   });
 
   it('uploads the dump and media archive to the default and extra offsite targets', async () => {

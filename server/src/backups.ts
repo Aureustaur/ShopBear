@@ -593,6 +593,89 @@ export async function restoreBackup(db: Kysely<unknown>, p: Principal | null, id
   }
 }
 
+export async function testRestoreBackup(db: Kysely<unknown>, p: Principal | null, id: string): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  await requirePermission(db, p, 'backups.manage', null);
+  const run = (await sql<{ id: string; status: string; file_name: string | null; sha256: string | null }>`
+    SELECT id, status, file_name, sha256 FROM backup_runs WHERE organization_id=${p.orgId} AND id=${id}`.execute(db)).rows[0];
+  if (!run) throw new PlatformError('Backup run not found', 404);
+  if (run.status !== 'succeeded' || !run.file_name) throw new PlatformError('Only a succeeded backup can be test restored', 409);
+  const dsn = envValue('DATABASE_URL');
+  if (!dsn) throw new PlatformError('DATABASE_URL is not configured', 409);
+  if (path.basename(run.file_name) !== run.file_name) throw new PlatformError('Backup file name is not valid', 409);
+  const dumpPath = path.join(backupDirectory(), run.file_name);
+  try {
+    const fileInfo = await stat(dumpPath);
+    if (!fileInfo.isFile()) throw new PlatformError('Backup file is missing from local storage', 409);
+  } catch (error) {
+    if (error instanceof PlatformError) throw error;
+    throw new PlatformError('Backup file is missing from local storage', 409);
+  }
+  if (run.sha256) {
+    let actual: string;
+    try { actual = await hashFile(dumpPath); }
+    catch (error) { throw new PlatformError(`Cannot read the backup file: ${error instanceof Error ? error.message : 'unknown error'}`, 409); }
+    if (actual !== run.sha256) throw new PlatformError('Backup file hash does not match the recorded hash', 409);
+  }
+  let adminDsn: string; let scratchDsn: string;
+  try {
+    const adminUrl = new URL(dsn); adminUrl.pathname = '/postgres'; adminDsn = adminUrl.toString();
+    const scratchUrl = new URL(dsn); const scratchName = `shopbear_test_restore_${randomBytes(6).toString('hex')}`;
+    scratchUrl.pathname = `/${scratchName}`;
+    scratchDsn = scratchUrl.toString();
+  } catch {
+    throw new PlatformError('DATABASE_URL is not valid for test restore', 409);
+  }
+  const scratchName = new URL(scratchDsn).pathname.slice(1);
+  let scratchCreated = false;
+  let failure: string | null = null;
+  let tableCount = 0;
+  let userCount = 0;
+  try {
+    const created = await runProcess(envValue('PG_CREATEDB_BIN') ?? 'createdb', ['--maintenance-db', adminDsn, scratchName]);
+    if (created.code !== 0) {
+      failure = sanitize(`Cannot create scratch database${created.code !== null ? ` (code ${created.code})` : ''}: ${created.stderr.trim() || created.error?.message || 'no error text'}`, dsn);
+    } else {
+      scratchCreated = true;
+      const restored = await runProcess(envValue('PG_RESTORE_BIN') ?? 'pg_restore', ['--no-owner', '--dbname', scratchDsn, dumpPath]);
+      if (restored.code !== 0) {
+        failure = sanitize(`Restore failed${restored.code !== null ? ` with code ${restored.code}` : ''}: ${restored.stderr.trim() || restored.error?.message || 'no error text'}`, dsn);
+      } else {
+        const verified = await runProcess(envValue('PG_PSQL_BIN') ?? 'psql', [
+          '--dbname', scratchDsn, '--tuples-only', '--no-align', '--set=ON_ERROR_STOP=1', '--command',
+          "SELECT (SELECT count(*) FROM information_schema.tables WHERE table_schema='public') || ':' || (SELECT count(*) FROM users)",
+        ]);
+        if (verified.code !== 0) {
+          failure = sanitize(`Scratch database check failed${verified.code !== null ? ` with code ${verified.code}` : ''}: ${verified.stderr.trim() || verified.error?.message || 'no error text'}`, dsn);
+        } else {
+          const counts = /(\d+):(\d+)/.exec(verified.stdout.trim());
+          if (!counts) failure = 'Scratch database check returned no counts';
+          else {
+            tableCount = Number(counts[1]); userCount = Number(counts[2]);
+            if (tableCount < 1) failure = 'Scratch database contains no tables';
+          }
+        }
+      }
+    }
+  } catch (error) {
+    failure = sanitize(`Test restore failed: ${error instanceof Error ? error.message : 'unknown error'}`, dsn);
+  } finally {
+    if (scratchCreated) {
+      const dropped = await runProcess(envValue('PG_DROPDB_BIN') ?? 'dropdb', ['--maintenance-db', adminDsn, scratchName]);
+      if (dropped.code !== 0 && !failure) {
+        failure = sanitize(`Cannot drop scratch database${dropped.code !== null ? ` (code ${dropped.code})` : ''}: ${dropped.stderr.trim() || dropped.error?.message || 'no error text'}`, dsn);
+      }
+    }
+  }
+  if (failure) {
+    await auditAuth(db, p, 'backup.test_restore', 'backup_run', id, null, { tested: false, file_name: run.file_name, scratch_database: scratchName, error: failure });
+    throw new PlatformError(`Test restore failed: ${failure}`, 502);
+  }
+  const outcome = { tested: true, file_name: run.file_name, scratch_database: scratchName, table_count: tableCount, user_count: userCount, cleaned_up: true };
+  await auditAuth(db, p, 'backup.test_restore', 'backup_run', id, null, outcome);
+  return outcome;
+}
+
 const targetColumns = sql`t.id, t.organization_id, t.name, t.remote_target, t.is_active, t.created_by, t.created_at,
   t.updated_at, t.disabled_at, t.disabled_by`;
 

@@ -140,6 +140,15 @@ export const bankStatementLineMatchInput = z.object({
 }).strict();
 
 export type BankStatementLineMatchInput = z.infer<typeof bankStatementLineMatchInput>;
+export const bankStatementAutoMatchInput = z.object({
+  location_id: uuid,
+  date_window_days: z.number().int().min(0).max(30).optional(),
+}).strict();
+export const bankStatementImportInput = z.object({
+  account_id: uuid,
+  content: z.string().trim().min(1).max(1_000_000),
+}).strict();
+export type BankStatementImportInput = z.infer<typeof bankStatementImportInput>;
 
 // Manager-only: set the base currency for one location.
 export const currencySettingInput = z.object({
@@ -1000,6 +1009,7 @@ const BANK_LINE_NOTES = [
   'Bank statement lines are entered by hand and stay unchanged. Void a line with a reason; a line with any active match must be unmatched first.',
   'A match links part or all of a statement line to one journal entry in the same location whose bank line has the same direction. Positive amounts are deposits (debit bank) and negative amounts are withdrawals (credit bank). The active matches on a line or entry can add up to its full amount, but not more.',
   'Matching and unmatching do not change any report, cash balance, or journal entry. Automatic matching matches exact remaining amounts only, preferring the closest entry date and then the oldest entry; partial matches are manual.',
+  'CSV import accepts date, description, and signed amount columns, with optional reference and note columns. Rows with the same account, date, description, amount, and reference as an existing line are skipped.',
   'Automatic bank reconciliation balance adjustments are not open statement lines.',
 ];
 
@@ -1125,6 +1135,78 @@ export async function bankStatementLinesReport(db: Kysely<unknown>, p: Principal
   return { location_id: q.location_id, lines, open_entries: openEntries, notes: BANK_LINE_NOTES };
 }
 
+function parseCsvRows(content: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let quoted = false;
+  for (let index = 0; index < content.length; index++) {
+    const char = content[index];
+    if (quoted) {
+      if (char === '"' && content[index + 1] === '"') { cell += '"'; index++; }
+      else if (char === '"') quoted = false;
+      else cell += char;
+    } else if (char === '"') quoted = true;
+    else if (char === ',') { row.push(cell.trim()); cell = ''; }
+    else if (char === '\n') { row.push(cell.trim()); rows.push(row); row = []; cell = ''; }
+    else if (char !== '\r') cell += char;
+  }
+  if (quoted) throw new PlatformError('CSV has an unclosed quote', 400);
+  if (cell.length > 0 || row.length > 0) { row.push(cell.trim()); rows.push(row); }
+  return rows.filter(item => item.some(value => value.length > 0));
+}
+
+export async function importBankStatementLines(db: Kysely<unknown>, p: Principal | null, location: string, input: BankStatementImportInput): Promise<Row> {
+  const actor = await access(db, p, 'reports.manage', location);
+  const parsedRows = parseCsvRows(input.content);
+  if (parsedRows.length < 2) throw new PlatformError('CSV must have a header row and at least one data row', 400);
+  const header = parsedRows[0]!.map(value => value.toLowerCase());
+  const column = (...names: string[]) => names.map(name => header.indexOf(name)).find(index => index >= 0) ?? -1;
+  const dateIndex = column('date', 'line_date');
+  const descriptionIndex = column('description', 'memo', 'details');
+  const amountIndex = column('amount');
+  const referenceIndex = column('reference', 'ref');
+  const noteIndex = column('note');
+  if (dateIndex < 0 || descriptionIndex < 0 || amountIndex < 0) throw new PlatformError('CSV must have date, description, and amount columns', 400);
+  return db.transaction().execute(async trx => {
+    const account = (await sql<{ id: string; name: string; void_id: string | null }>`SELECT a.id, a.name,
+        (SELECT av.id FROM bank_account_voids av WHERE av.account_id=a.id) AS void_id
+      FROM bank_accounts a WHERE a.organization_id=${actor.orgId} AND a.location_id=${location} AND a.id=${input.account_id} FOR UPDATE`.execute(trx)).rows[0];
+    if (!account) throw new PlatformError('Bank account not found', 404);
+    if (account.void_id) throw new PlatformError('Bank account is voided', 409);
+    const existing = (await sql<{ line_date: string; description: string; amount: string; reference: string | null }>`SELECT l.line_date::text AS line_date, l.description, l.amount::numeric(30,2)::text AS amount, l.reference
+      FROM bank_statement_lines l WHERE l.organization_id=${actor.orgId} AND l.location_id=${location} AND l.account_id=${account.id}`.execute(trx)).rows;
+    const seen = new Set(existing.map(row => `${row.line_date}|${row.description}|${row.amount}|${row.reference ?? ''}`));
+    const imported: Row[] = [];
+    const skipped: Row[] = [];
+    for (let index = 1; index < parsedRows.length; index++) {
+      const row = parsedRows[index]!;
+      const rowNumber = index + 1;
+      const candidate = {
+        account_id: account.id, line_date: row[dateIndex] ?? '', description: row[descriptionIndex] ?? '', amount: row[amountIndex] ?? '',
+        ...(referenceIndex >= 0 && row[referenceIndex] ? { reference: row[referenceIndex] } : {}),
+        ...(noteIndex >= 0 && row[noteIndex] ? { note: row[noteIndex] } : {}),
+      };
+      const parsed = bankStatementLineInput.safeParse(candidate);
+      if (!parsed.success) throw new PlatformError(`Row ${rowNumber}: ${parsed.error.issues[0]?.message ?? 'Invalid row'}`, 400);
+      const value = parsed.data;
+      const key = `${value.line_date}|${value.description}|${fromCents(toCents(value.amount))}|${value.reference ?? ''}`;
+      if (seen.has(key)) { skipped.push({ row_number: rowNumber, reason: 'Duplicate line' }); continue; }
+      seen.add(key);
+      const line = (await sql<Row>`INSERT INTO bank_statement_lines(organization_id, location_id, account_id, line_date, description, amount, reference, note, entered_by, entered_at)
+        VALUES (${actor.orgId}, ${location}, ${account.id}, ${value.line_date}::date, ${value.description}, ${value.amount}::numeric, ${value.reference ?? null}, ${value.note ?? null}, ${actor.userId}, now())
+        RETURNING id, location_id, account_id, line_date::text AS line_date, description, amount::numeric(30,2)::text AS amount, reference, note, entered_by, entered_at`.execute(trx)).rows[0];
+      if (!line || typeof line.id !== 'string') throw new Error('Bank statement line import failed');
+      const saved: Row = { ...line, account_name: account.name, voided: false, void_reason: null, matched: false, partially_matched: false,
+        matched_amount: '0.00', remaining_amount: line.amount, match_id: null, journal_entry_id: null, entry_date: null, entry_note: null,
+        matched_by: null, matched_at: null, matches: [] };
+      await auditAuth(trx, actor, 'bank_statement_line.import', 'bank_statement_line', line.id, location, { row_number: rowNumber, ...saved });
+      imported.push(saved);
+    }
+    return { location_id: location, account_id: account.id, imported_count: imported.length, skipped_count: skipped.length, imported, skipped, notes: BANK_LINE_NOTES };
+  });
+}
+
 export async function createBankStatementLine(db: Kysely<unknown>, p: Principal | null, location: string, input: BankStatementLineInput): Promise<Row> {
   const actor = await access(db, p, 'reports.manage', location);
   return db.transaction().execute(async trx => {
@@ -1227,11 +1309,14 @@ export async function matchBankStatementLine(db: Kysely<unknown>, p: Principal |
 const daysBetween = (left: string, right: string): number =>
   Math.abs(Date.parse(`${left}T00:00:00Z`) - Date.parse(`${right}T00:00:00Z`)) / 86400000;
 
-export async function autoMatchBankStatementLines(db: Kysely<unknown>, p: Principal | null, location: string): Promise<Row> {
+export async function autoMatchBankStatementLines(db: Kysely<unknown>, p: Principal | null, location: string, dateWindowDays: number | null = null): Promise<Row> {
   if (!p) throw new PlatformError('Sign in required', 401);
   const actor = p;
   return db.transaction().execute(async trx => {
     await access(trx, actor, 'reports.manage', location);
+    const run = (await sql<{ id: string }>`INSERT INTO bank_statement_line_match_runs(organization_id, location_id, date_window_days, created_by)
+      VALUES (${actor.orgId}, ${location}, ${dateWindowDays}, ${actor.userId}) RETURNING id`.execute(trx)).rows[0];
+    if (!run) throw new Error('Bank statement match run save failed');
     const lines = (await sql<{ id: string; line_date: string; amount: string; matched_amount: string }>`SELECT l.id, l.line_date::text AS line_date,
         l.amount::text AS amount,
         COALESCE((SELECT sum(m.amount) FROM bank_statement_line_matches m WHERE m.line_id=l.id
@@ -1267,13 +1352,14 @@ export async function autoMatchBankStatementLines(db: Kysely<unknown>, p: Princi
       for (const entry of openEntries) {
         if (entry.remaining !== lineRemaining) continue;
         const days = daysBetween(line.line_date, entry.entry_date);
+        if (dateWindowDays !== null && days > dateWindowDays) continue;
         if (days < bestDays || (days === bestDays && entry.index < (best?.index ?? Number.POSITIVE_INFINITY))) {
           best = entry; bestDays = days;
         }
       }
       if (!best) continue;
-      const row = (await sql<Row>`INSERT INTO bank_statement_line_matches(organization_id, location_id, line_id, journal_entry_id, amount, matched_by, matched_at)
-        VALUES (${actor.orgId}, ${location}, ${line.id}, ${best.journal_entry_id}, ${fromCents(lineRemaining)}::numeric, ${actor.userId}, now())
+      const row = (await sql<Row>`INSERT INTO bank_statement_line_matches(organization_id, location_id, line_id, journal_entry_id, amount, auto_run_id, matched_by, matched_at)
+        VALUES (${actor.orgId}, ${location}, ${line.id}, ${best.journal_entry_id}, ${fromCents(lineRemaining)}::numeric, ${run.id}, ${actor.userId}, now())
         RETURNING id, location_id, line_id, journal_entry_id, amount::numeric(30,2)::text AS amount, matched_by, matched_at`.execute(trx)).rows[0];
       if (!row || typeof row.id !== 'string') throw new Error('Bank statement line match save failed');
       const saved: Row = { ...row, voided: false, void_reason: null, entry_date: best.entry_date, entry_note: best.note };
@@ -1281,7 +1367,37 @@ export async function autoMatchBankStatementLines(db: Kysely<unknown>, p: Princi
       matches.push(saved);
       best.remaining = 0;
     }
-    return { location_id: location, matched_count: matches.length, matches, notes: BANK_LINE_NOTES };
+    return { location_id: location, run_id: run.id, date_window_days: dateWindowDays, matched_count: matches.length, matches, notes: BANK_LINE_NOTES };
+  });
+}
+
+export async function undoBankStatementAutoMatchRun(db: Kysely<unknown>, p: Principal | null, runId: string, reason: string): Promise<Row> {
+  if (!p) throw new PlatformError('Sign in required', 401);
+  const actor = p;
+  return db.transaction().execute(async trx => {
+    const run = (await sql<{ id: string; location_id: string }>`SELECT id, location_id FROM bank_statement_line_match_runs
+      WHERE organization_id=${actor.orgId} AND id=${runId} FOR UPDATE`.execute(trx)).rows[0];
+    if (!run) throw new PlatformError('Bank statement automatic match run not found', 404);
+    const location = run.location_id;
+    await access(trx, actor, 'reports.manage', location);
+    const active = (await sql<Row>`SELECT ${MATCH_COLUMNS}, e.entry_date::text AS entry_date, e.note AS entry_note
+      FROM bank_statement_line_matches m
+      LEFT JOIN bank_statement_line_match_voids mv ON mv.match_id=m.id
+      JOIN journal_entries e ON e.id=m.journal_entry_id AND e.location_id=m.location_id
+      WHERE m.organization_id=${actor.orgId} AND m.location_id=${location} AND m.auto_run_id=${runId} AND mv.id IS NULL
+      ORDER BY m.matched_at, m.id FOR UPDATE OF m`.execute(trx)).rows;
+    if (active.length === 0) throw new PlatformError('This automatic match run has no active matches', 409);
+    const voided: Row[] = [];
+    for (const match of active) {
+      const row = (await sql<Row>`INSERT INTO bank_statement_line_match_voids(organization_id, location_id, match_id, reason, voided_by)
+        VALUES (${actor.orgId}, ${location}, ${String(match.id)}, ${reason}, ${actor.userId}) RETURNING id, reason, voided_by, created_at`.execute(trx)).rows[0];
+      if (!row) throw new Error('Bank statement unmatch failed');
+      const updated = { ...match, voided: true, void_reason: row.reason };
+      await auditAuth(trx, actor, 'bank_statement_line.unmatch', 'bank_statement_line_match', String(match.id), location, { ...row, run_id: runId });
+      voided.push(updated);
+    }
+    await auditAuth(trx, actor, 'bank_statement_line.undo_auto_match', 'bank_statement_line_match_run', runId, location, { reason, unmatched_count: voided.length });
+    return { location_id: location, run_id: runId, unmatched_count: voided.length, matches: voided, notes: BANK_LINE_NOTES };
   });
 }
 

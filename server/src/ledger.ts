@@ -21,7 +21,7 @@ const POSTING_NOTES = [
   'POS sales and refunds post cash, card and store credit tenders, income, sales tax owed, and cost of goods sold (stored line cost) against inventory. Store credit issued on refunds and redeemed on sales posts with those POS entries and has no separate source record.',
   'Fixed asset additions credit owner equity because fixed assets have no payment account. Depreciation posts monthly against expenses and fixed assets. Disposal proceeds post to cash, with any gain to income or loss to expenses.',
   'Online order totals post to bank and income in the order currency amount without conversion. Shipped stock cost and restocked cost come from inventory movements.',
-  'Expense edits after posting post the amount change on the edit date. Date-only expense edits do not move saved entries.',
+  'Expense edits after posting post amount changes on the edit date. A date change reverses the previous expense on its old date and posts the new expense on its new date; both entries are skipped when either date is closed.',
   'Expenses and cost of goods sold both use the expenses account. Expense tax amounts are not posted separately.',
   'Invoice cards, checks, bank transfers, and other non-cash payments post to bank. Automatic postings dated on or before a closed period date are skipped and counted. Source records are not frozen.',
   'Transaction dates use the database session time zone. Saved timestamps use transaction-start time, not commit time. Ledger cash can differ from the balance sheet cash line, which is built from manual amounts.',
@@ -36,7 +36,7 @@ const OPENING_NOTES = [
 const TRIAL_BALANCE_NOTES = [
   'The trial balance includes manual entries and automatic ledger postings dated on or before the selected date.',
   'Manual entries and automatic postings use the same accounting categories. Assets and expenses show debit balances; other accounts show credit balances.',
-  'Automatic postings skip closed period dates. Bank reconciliation postings adjust bank to statement balances against owner equity and do not add statement balances on top of transaction postings. Date-only expense edits are not posted automatically; see the posting notes.',
+  'Automatic postings skip closed period dates. Bank reconciliation postings adjust bank to statement balances against owner equity and do not add statement balances on top of transaction postings. Expense date edits post reversals and new entries on the old and new dates when both dates are open; see the posting notes.',
   'Dates use the database session time zone. This trial balance is not a complete set of financial statements.',
 ];
 
@@ -272,13 +272,14 @@ async function buildCandidates(trx: Transaction<unknown>, orgId: string, locatio
     candidates.push(candidate('expense', row.id, row.entry_date, 'Expense', builder));
   }
   const expenseEdits = (await sql<Row>`SELECT h.id, h.recorded_at::date::text AS entry_date,
+      h.expense_date::text AS new_date, prev.expense_date::text AS previous_date,
       h.amount::numeric(14,2)::text AS amount, prev.amount::numeric(14,2)::text AS previous_amount
     FROM expense_history h
     JOIN journal_entries e ON e.organization_id=h.organization_id AND e.location_id=h.location_id
       AND e.source_type='expense' AND e.source_id=h.expense_id::text AND e.automatic=true
       AND e.entered_at < h.recorded_at
     JOIN LATERAL (
-      SELECT p.amount FROM expense_history p
+      SELECT p.amount, p.expense_date FROM expense_history p
       WHERE p.organization_id=h.organization_id AND p.location_id=h.location_id AND p.expense_id=h.expense_id
         AND p.sequence < h.sequence
       ORDER BY p.sequence DESC LIMIT 1
@@ -287,6 +288,13 @@ async function buildCandidates(trx: Transaction<unknown>, orgId: string, locatio
       AND h.recorded_at::date <= ${through}::date
     ORDER BY h.recorded_at, h.sequence`.execute(trx)).rows;
   for (const row of expenseEdits) {
+    if (row.new_date !== row.previous_date) {
+      const reversal = new EntryBuilder().debit('cash', row.previous_amount).credit('expenses', row.previous_amount);
+      candidates.push(candidate('expense_date_edit_reversal', row.id, row.previous_date, 'Expense date edit reversal', reversal, row.new_date));
+      const moved = new EntryBuilder().debit('expenses', row.amount).credit('cash', row.amount);
+      candidates.push(candidate('expense_date_edit', row.id, row.new_date, 'Expense date edit', moved, row.previous_date));
+      continue;
+    }
     const difference = toCents(row.amount) - toCents(row.previous_amount);
     if (difference === 0n) continue;
     const builder = difference > 0n

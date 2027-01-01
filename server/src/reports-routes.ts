@@ -5,7 +5,7 @@ import { principal } from './auth-routes.js';
 import { PlatformError, uuid } from './platform.js';
 import { closeManualPeriod, createManualEntry, manualAccountCodes, manualAccountsQuery, manualAccountsReport, manualEntriesReport, manualEntryInput, manualPeriodCloseInput, manualPeriodReopenInput, manualPeriodReport, manualReversalInput, reopenManualPeriod, reverseManualEntry } from './manual-accounting.js';
 import { importLedgerOpening, ledgerOpeningInput, ledgerPostingsInput, ledgerTrialBalanceCsv, ledgerTrialBalancePdf, ledgerTrialBalanceQuery, ledgerTrialBalanceReport, runLedgerPostings } from './ledger.js';
-import { historicalVendorBillsQuery, historicalVendorBillsReport, balanceSheetCsv, bankAccountInput, bankAccountVoidInput, bankAccountsReport, bankReconciliationInput, bankReconciliationVoidInput, bankReconciliationsReport, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createBankAccount, createBankReconciliation, createFixedAsset, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, fixedAssetInput, fixedAssetDisposalInput, fixedAssetVoidInput, fixedAssetsReport, disposeFixedAsset, bankStatementLineInput, bankStatementLineMatchInput, bankStatementLinesReport, createBankStatementLine, voidBankStatementLine, matchBankStatementLine, autoMatchBankStatementLines, voidBankStatementLineMatch, currencySettingInput, currencySettingsReport, saveCurrencySetting, exchangeRateInput, exchangeRatesReport, createExchangeRate, exchangeRateFeedReport, importExchangeRateFeed, taxFormLayoutInput, taxFormLayoutsReport, saveTaxFormLayout, taxFilingSubmissionInput, taxFilingSubmissionEventInput, taxFilingSubmissionsReport, createTaxFilingSubmission, exportTaxFilingSubmission, addTaxFilingSubmissionEvent, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidBankAccount, voidBankReconciliation, voidFixedAsset, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
+import { historicalVendorBillsQuery, historicalVendorBillsReport, balanceSheetCsv, bankAccountInput, bankAccountVoidInput, bankAccountsReport, bankReconciliationInput, bankReconciliationVoidInput, bankReconciliationsReport, balanceSheetOpeningQuery, balanceSheetOpeningReport, balanceSheetOpeningWriteInput, balanceSheetOwnerMovementInput, balanceSheetOwnerMovementVoidInput, balanceSheetOwnerMovementsReport, balanceSheetPdf, balanceSheetReport, createBalanceSheetOwnerMovement, createBankAccount, createBankReconciliation, createFixedAsset, createSalesTaxRemittance, createVendorBill, createVendorBillPayment, fixedAssetInput, fixedAssetDisposalInput, fixedAssetVoidInput, fixedAssetsReport, disposeFixedAsset, bankStatementLineInput, bankStatementLineMatchInput, bankStatementAutoMatchInput, bankStatementImportInput, bankStatementLinesReport, createBankStatementLine, importBankStatementLines, voidBankStatementLine, matchBankStatementLine, autoMatchBankStatementLines, undoBankStatementAutoMatchRun, voidBankStatementLineMatch, currencySettingInput, currencySettingsReport, saveCurrencySetting, exchangeRateInput, exchangeRatesReport, createExchangeRate, exchangeRateFeedReport, importExchangeRateFeed, taxFormLayoutInput, taxFormLayoutsReport, saveTaxFormLayout, taxFilingSubmissionInput, taxFilingSubmissionEventInput, taxFilingSubmissionsReport, createTaxFilingSubmission, exportTaxFilingSubmission, addTaxFilingSubmissionEvent, salesTaxRemittanceInput, salesTaxRemittanceVoidInput, salesTaxRemittancesReport, saveBalanceSheetOpening, vendorBillInput, vendorBillPaymentInput, vendorBillPaymentVoidInput, vendorBillPaymentsReport, vendorBillVoidInput, vendorBillsReport, voidBalanceSheetOwnerMovement, voidBankAccount, voidBankReconciliation, voidFixedAsset, voidSalesTaxRemittance, voidVendorBill, voidVendorBillPayment } from './balance-sheet.js';
 import {
   accrualPnlCsv, accrualPnlPdf, accrualPnlReport, cashFlowCsv, cashFlowPdf, cashFlowReport, ecommerceRevenueCsv, ecommerceRevenuePdf, ecommerceRevenueReport, filingQuery,
   customerDepositsCsv, customerDepositsPdf, customerDepositsQuery, customerDepositsReport,
@@ -260,10 +260,26 @@ const bankStatementLineMatchBody = obj({
   journal_entry_id: id,
   amount: { anyOf: [{ type: 'string', pattern: '^-?\\d{1,10}(\\.\\d{1,2})?$' }, { type: 'number' }], description: 'Signed match amount, not zero; defaults to the remaining statement amount' },
 }, ['journal_entry_id']);
-const bankStatementAutoMatchBody = obj({ location_id: id }, ['location_id']);
+const bankStatementAutoMatchBody = obj({
+  location_id: id,
+  date_window_days: { type: 'integer', minimum: 0, maximum: 30 },
+}, ['location_id']);
+const bankStatementImportBody = obj({
+  account_id: id, content: { type: 'string', minLength: 1, maxLength: 1000000 },
+}, ['account_id', 'content']);
+const bankStatementImportResponse = obj({
+  location_id: id, account_id: id, imported_count: { type: 'integer' }, skipped_count: { type: 'integer' },
+  imported: arrayOf(bankStatementLineRow),
+  skipped: arrayOf(obj({ row_number: { type: 'integer' }, reason: str }, ['row_number', 'reason'])),
+  notes: arrayOf(str),
+}, ['location_id', 'account_id', 'imported_count', 'skipped_count', 'imported', 'skipped', 'notes']);
 const bankStatementAutoMatchResponse = obj({
-  location_id: id, matched_count: { type: 'integer' }, matches: arrayOf(bankStatementLineMatchRow), notes: arrayOf(str),
-}, ['location_id', 'matched_count', 'matches', 'notes']);
+  location_id: id, run_id: id, date_window_days: { type: ['integer', 'null'] }, matched_count: { type: 'integer' },
+  matches: arrayOf(bankStatementLineMatchRow), notes: arrayOf(str),
+}, ['location_id', 'run_id', 'date_window_days', 'matched_count', 'matches', 'notes']);
+const bankStatementAutoMatchUndoResponse = obj({
+  location_id: id, run_id: id, unmatched_count: { type: 'integer' }, matches: arrayOf(bankStatementLineMatchRow), notes: arrayOf(str),
+}, ['location_id', 'run_id', 'unmatched_count', 'matches', 'notes']);
 const currencySettingsResponse = obj({
   location_id: id, base_currency: str, updated_by: { type: ['string', 'null'], format: 'uuid' },
   updated_at: { type: ['string', 'null'], format: 'date-time' }, notes: arrayOf(str),
@@ -780,6 +796,9 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   app.post('/api/v1/reports/bank-statement-lines', {
     schema: { summary: 'Record a bank statement line (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: bankStatementLineBody, response: result(bankStatementLineRow, 201) },
   }, async (request, reply) => reply.code(201).send(await createBankStatementLine(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, bankStatementLineInput.parse(request.body))));
+  app.post('/api/v1/reports/bank-statement-lines/import', {
+    schema: { summary: 'Import bank statement lines from CSV text (manager only)', querystring: obj({ location_id: id }, ['location_id']), body: bankStatementImportBody, response: result(bankStatementImportResponse, 201) },
+  }, async (request, reply) => reply.code(201).send(await importBankStatementLines(db, actorOf(request), balanceSheetOpeningQuery.parse(request.query).location_id, bankStatementImportInput.parse(request.body))));
   app.post('/api/v1/reports/bank-statement-lines/:id/void', {
     schema: { summary: 'Void a bank statement line with a reason (manager only)', params, body: bankStatementLineVoidBody, response: result(bankStatementLineRow, 201) },
   }, async (request, reply) => reply.code(201).send(await voidBankStatementLine(db, actorOf(request), parsedId(request), fixedAssetVoidInput.parse(request.body).reason)));
@@ -788,7 +807,13 @@ export async function registerReportRoutes(app: FastifyInstance, db: Kysely<unkn
   }, async (request, reply) => reply.code(201).send(await matchBankStatementLine(db, actorOf(request), parsedId(request), bankStatementLineMatchInput.parse(request.body))));
   app.post('/api/v1/reports/bank-statement-lines/auto-match', {
     schema: { summary: 'Match exact remaining bank statement line and bank entry amounts automatically (manager only)', body: bankStatementAutoMatchBody, response: result(bankStatementAutoMatchResponse) },
-  }, async request => autoMatchBankStatementLines(db, actorOf(request), balanceSheetOpeningQuery.parse(request.body).location_id));
+  }, async request => {
+    const input = bankStatementAutoMatchInput.parse(request.body);
+    return autoMatchBankStatementLines(db, actorOf(request), input.location_id, input.date_window_days ?? null);
+  });
+  app.post('/api/v1/reports/bank-statement-line-match-runs/:id/undo', {
+    schema: { summary: 'Undo all active matches from one automatic bank statement run with a reason (manager only)', params, body: bankStatementLineVoidBody, response: result(bankStatementAutoMatchUndoResponse) },
+  }, async request => undoBankStatementAutoMatchRun(db, actorOf(request), parsedId(request), fixedAssetVoidInput.parse(request.body).reason));
   app.post('/api/v1/reports/bank-statement-line-matches/:id/void', {
     schema: { summary: 'Unmatch a bank statement line match with a reason (manager only)', params, body: bankStatementLineVoidBody, response: result(bankStatementLineMatchRow, 201) },
   }, async (request, reply) => reply.code(201).send(await voidBankStatementLineMatch(db, actorOf(request), parsedId(request), fixedAssetVoidInput.parse(request.body).reason)));

@@ -6,7 +6,7 @@ import { requirePermission } from './auth.js';
 import { PlatformError, uuid } from './platform.js';
 import {
   backupSettingsInput, getSettings, updateSettings, listBackups, runBackup, syncBackup, statusSummary, offsiteConfigured,
-  verifyBackup, restoreBackup, backupTargetInput, backupTargetUpdateInput, backupRestoreInput, listBackupTargets,
+  verifyBackup, restoreBackup, testRestoreBackup, backupTargetInput, backupTargetUpdateInput, backupRestoreInput, listBackupTargets,
   createBackupTarget, updateBackupTarget, disableBackupTarget, listBackupTargetSyncs, listAlerts, acknowledgeAlert,
   mediaBackupConfigured,
 } from './backups.js';
@@ -108,6 +108,11 @@ const restoreResponse = obj({
   restored: { type: 'boolean' }, file_name: str, safety_backup_id: id, safety_backup_file_name: nullableString,
 }, ['restored', 'file_name', 'safety_backup_id', 'safety_backup_file_name']);
 
+const testRestoreResponse = obj({
+  tested: { type: 'boolean' }, file_name: str, scratch_database: str, table_count: { type: 'integer' },
+  user_count: { type: 'integer' }, cleaned_up: { type: 'boolean' },
+}, ['tested', 'file_name', 'scratch_database', 'table_count', 'user_count', 'cleaned_up']);
+
 export async function registerBackupRoutes(app: FastifyInstance, db: Kysely<unknown>): Promise<void> {
   const actorOf = (request: FastifyRequest) => {
     const p = principal(request);
@@ -158,6 +163,12 @@ export async function registerBackupRoutes(app: FastifyInstance, db: Kysely<unkn
     schema: { summary: 'Verify a backup file hash and check that pg_restore can read it (manager only)', params, response: { 200: backupRunResponse, ...errors } },
   }, async request => {
     return verifyBackup(db, actorOf(request), parsedId(request));
+  });
+
+  app.post('/api/v1/admin/backups/:id/test-restore', {
+    schema: { summary: 'Test-restore a succeeded backup into a separate scratch database and drop it (manager only)', params, response: { 200: testRestoreResponse, ...errors } },
+  }, async request => {
+    return testRestoreBackup(db, actorOf(request), parsedId(request));
   });
 
   app.post('/api/v1/admin/backups/:id/restore', {

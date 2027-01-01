@@ -56,6 +56,7 @@ import * as exchangeRateFeed from '../../db/migrations/0053_exchange_rate_feed.j
 import * as alertDelivery from '../../db/migrations/0054_alert_delivery.js';
 import * as storePlatformConnectors from '../../db/migrations/0055_store_platform_connectors.js';
 import * as bankStatementPartialMatching from '../../db/migrations/0056_bank_statement_partial_matching.js';
+import * as bankStatementAutoMatchRuns from '../../db/migrations/0057_bank_statement_auto_match_runs.js';
 
 const provider: MigrationProvider = {
   async getMigrations() {
@@ -66,7 +67,8 @@ const provider: MigrationProvider = {
       '0051_stock_transfers': stockTransfers, '0052_supplier_adapters': supplierAdapters,
       '0053_exchange_rate_feed': exchangeRateFeed, '0054_alert_delivery': alertDelivery,
       '0055_store_platform_connectors': storePlatformConnectors,
-      '0056_bank_statement_partial_matching': bankStatementPartialMatching };
+      '0056_bank_statement_partial_matching': bankStatementPartialMatching,
+      '0057_bank_statement_auto_match_runs': bankStatementAutoMatchRuns };
   },
 };
 

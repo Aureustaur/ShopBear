@@ -33,6 +33,7 @@ type AdminAlert = {
   deliveries: AlertDelivery[];
 };
 type RestoreResult = { restored: boolean; file_name: string; safety_backup_id: string; safety_backup_file_name: string | null };
+type TestRestoreResult = { tested: boolean; file_name: string; scratch_database: string; table_count: number; user_count: number; cleaned_up: boolean };
 type Draft = { enabled: boolean; interval_hours: string; keep_daily: string; keep_weekly: string; keep_monthly: string; offsite_enabled: boolean };
 
 const msg = (error: unknown) => error instanceof Error ? error.message : 'Request failed.';
@@ -121,6 +122,14 @@ export function Admin({ canManage, request, onBusyChange }: {
       const verified = await request<BackupRun>(`/api/v1/admin/backups/${encodeURIComponent(item.id)}/verify`, json('POST'));
       setNotice(verified.verified_status === 'verified' ? 'Backup verified.' : `Verification failed: ${verified.verification_error ?? 'unknown error'}`);
       await load();
+    });
+  }
+
+  async function testRestoreBackup(item: BackupRun) {
+    setNotice(null);
+    await run(async () => {
+      const result = await request<TestRestoreResult>(`/api/v1/admin/backups/${encodeURIComponent(item.id)}/test-restore`, json('POST'));
+      setNotice(`Test restore passed for ${result.file_name}: ${result.table_count} tables and ${result.user_count} users in a temporary copy. The temporary database was removed.`);
     });
   }
 
@@ -284,6 +293,8 @@ export function Admin({ canManage, request, onBusyChange }: {
             {canManage && <td>
               <div className="row-actions">
                 {item.status === 'succeeded' && <button type="button" className="secondary" disabled={busy} onClick={() => void verifyBackup(item)}>Verify</button>}
+                {item.status === 'succeeded' && <button type="button" className="secondary" disabled={busy}
+                  aria-label={`Test restore ${item.file_name ?? 'backup'}`} onClick={() => void testRestoreBackup(item)}>Test restore</button>}
                 {item.status === 'succeeded' && (item.offsite_status === 'pending' || item.offsite_status === 'failed')
                   && <button type="button" className="secondary" disabled={busy} aria-label={`Retry offsite sync for ${item.file_name ?? 'backup'}`} onClick={() => void retrySync(item)}>Retry sync</button>}
                 {item.status === 'succeeded' && item.file_name && <button type="button" className="secondary" disabled={busy} onClick={() => void restoreBackup(item)}>Restore</button>}

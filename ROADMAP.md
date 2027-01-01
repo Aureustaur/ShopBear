@@ -17,10 +17,23 @@ Baseline: **`v0.2.0`** (aligned with [SPEC.md](SPEC.md)).
 3. [x] Partial and automatic bank statement matching
    - [x] Partial matching: a match has its own signed amount. Active matches on one statement line or one bank journal entry can add up to its full amount, but not more, and must keep the same deposit or withdrawal direction. A line shows its matched and remaining amounts, and open entries show their remaining amount. Voiding one match frees just that part.
    - [x] Automatic matching: a manager can match all exact remaining signed line and entry amounts in one step. For ties it picks the closest entry date, then the oldest entry, and it skips anything that is only a partial exact amount. Repeated runs skip already matched amounts.
-4. [ ] Restore test on a separate copy
-5. [ ] Built-in exchange-rate feeds and schedules
+4. [x] Restore test on a separate copy
+   - Built a SuperAdmin test-restore route and admin button that restore a backup into a temporary PostgreSQL database, check basic table and user counts, audit the result, and always drop the temporary database. The live database stays untouched. Tests use fake restore commands; a real restore test is still open.
+5. [x] Import bank statement lines from a file
+   - Built CSV text/file import for bank statement lines. Validate rows before saving, skip duplicate lines, and keep the manual entry form available. OFX import is not built.
 6. [ ] Invoice-level currencies
-7. [ ] Official government tax forms and e-filing transmission
+7. [ ] Built-in exchange-rate feeds and schedules
+8. [x] Automatic postings for date-only expense edits
+   - Built ledger postings when an expense date changes after posting: reverse the old amount on the old date and post the current amount on the new date. If both date and amount change, use the previous amount for the reversal and the new amount for the new entry. Edits affecting a closed period post neither side until reopen.
+9. [ ] Official government tax forms and e-filing transmission
+10. [x] Match across a date window
+    - Built an optional date window in days for automatic bank matching. The default has no date limit, and a set window only matches entries inside that many days.
+11. [x] Undo a whole automatic matching run
+    - Built automatic match run records and a manager undo route and button that reverse all active matches from one run with a reason.
+12. [ ] Platform order pull and tracking API calls
+    - Pull orders and send tracking through WooCommerce and Shopify APIs instead of relying only on webhooks.
+13. [x] Sync failure details on screen
+    - Built a clear failed-job summary on the Fulfillment sync queue with the failed job list, last error text, and next steps.
 
 ## Remaining work plan (built)
 

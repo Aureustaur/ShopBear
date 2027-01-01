@@ -702,12 +702,17 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
   const [bankLinesLoading, setBankLinesLoading] = useState(false);
   const [bankLinesError, setBankLinesError] = useState<string | null>(null);
   const [bankLineDraft, setBankLineDraft] = useState({ account_id: '', line_date: today(), description: '', amount: '', reference: '', note: '' });
+  const [bankImportAccountId, setBankImportAccountId] = useState('');
+  const [bankImportContent, setBankImportContent] = useState('');
   const [bankLineMessage, setBankLineMessage] = useState<string | null>(null);
   const [voidingBankLineId, setVoidingBankLineId] = useState<string | null>(null);
   const [bankLineVoidReason, setBankLineVoidReason] = useState('');
   const [matchingLineId, setMatchingLineId] = useState<string | null>(null);
   const [matchEntryId, setMatchEntryId] = useState('');
   const [matchAmount, setMatchAmount] = useState('');
+  const [autoWindowDays, setAutoWindowDays] = useState('');
+  const [autoRunId, setAutoRunId] = useState<string | null>(null);
+  const [undoAutoReason, setUndoAutoReason] = useState('');
   const [voidingMatchLineId, setVoidingMatchLineId] = useState<string | null>(null);
   const [unmatchReason, setUnmatchReason] = useState('');
   const [currencySettings, setCurrencySettings] = useState<CurrencySettings | null>(null);
@@ -1029,6 +1034,21 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     });
   }
 
+  async function importBankLines(event: React.FormEvent) {
+    event.preventDefault();
+    if (!locationId || !bankImportAccountId || !bankImportContent.trim()) return;
+    await run(async () => {
+      setBankLineMessage(null);
+      const result = await request<{ imported_count: number; skipped_count: number }>(
+        `/api/v1/reports/bank-statement-lines/import?location_id=${encodeURIComponent(locationId)}`,
+        json('POST', { account_id: bankImportAccountId, content: bankImportContent }),
+      );
+      setBankImportContent('');
+      setBankLineMessage(`Imported ${result.imported_count} statement lines and skipped ${result.skipped_count}.`);
+      await loadBankLines();
+    });
+  }
+
   async function voidBankLine(event: React.FormEvent, line: BankStatementLine) {
     event.preventDefault();
     const reason = bankLineVoidReason.trim();
@@ -1060,8 +1080,26 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
     if (!locationId) return;
     await run(async () => {
       setBankLineMessage(null);
-      const result = await request<{ matched_count: number }>('/api/v1/reports/bank-statement-lines/auto-match', json('POST', { location_id: locationId }));
+      const windowDays = autoWindowDays.trim();
+      const result = await request<{ run_id: string; matched_count: number }>('/api/v1/reports/bank-statement-lines/auto-match', json('POST', {
+        location_id: locationId, ...(windowDays ? { date_window_days: Number(windowDays) } : {}),
+      }));
+      setAutoRunId(result.matched_count > 0 ? result.run_id : null);
+      setUndoAutoReason('');
       setBankLineMessage(result.matched_count === 1 ? 'Matched 1 bank statement line automatically.' : `Matched ${result.matched_count} bank statement lines automatically.`);
+      await loadBankLines();
+    });
+  }
+
+  async function undoAutoMatchRun(event: React.FormEvent) {
+    event.preventDefault();
+    const reason = undoAutoReason.trim();
+    if (!autoRunId || !reason) return;
+    await run(async () => {
+      setBankLineMessage(null);
+      const result = await request<{ unmatched_count: number }>(`/api/v1/reports/bank-statement-line-match-runs/${encodeURIComponent(autoRunId)}/undo`, json('POST', { reason }));
+      setAutoRunId(null); setUndoAutoReason('');
+      setBankLineMessage(result.unmatched_count === 1 ? 'Undid 1 automatic match.' : `Undid ${result.unmatched_count} automatic matches.`);
       await loadBankLines();
     });
   }
@@ -1840,8 +1878,31 @@ export function Reports({ locationId, canExpenseWrite, canExpenseManage, canRepo
           {bankLinesLoading && <p role="status">Loading bank statement lines…</p>}
           {bankLinesError && <p className="alert error" role="alert">{bankLinesError}</p>}
           {bankLineMessage && <p role="status">{bankLineMessage}</p>}
-          {bankLines && bankLines.location_id === locationId && canReportsManage && <button type="button" disabled={busy}
-            onClick={() => void autoMatchBankLines()}>Match exact remaining amounts automatically</button>}
+          {canReportsManage && <form onSubmit={event => void importBankLines(event)} aria-label="Import bank statement lines from CSV">
+            <h4>Import statement lines from CSV</h4>
+            <label className="field">Bank account<select required value={bankImportAccountId} disabled={busy}
+              onChange={event => setBankImportAccountId(event.target.value)}>
+              <option value="">Choose an account</option>{(bankAccounts?.accounts ?? []).filter(account => !account.voided).map(account =>
+                <option key={account.id} value={account.id}>{account.name}{account.account_reference ? ` (${account.account_reference})` : ''}</option>)}
+            </select></label>
+            <label className="field">CSV file<input type="file" accept=".csv,text/csv" disabled={busy}
+              onChange={event => { const file = event.target.files?.[0]; if (file) void file.text().then(setBankImportContent); }} /></label>
+            <label className="field">CSV text<textarea required rows={3} value={bankImportContent} disabled={busy}
+              placeholder="date,description,amount,reference,note" onChange={event => setBankImportContent(event.target.value)} /></label>
+            <button type="submit" disabled={busy || !bankImportAccountId || !bankImportContent.trim()}>Import statement lines</button>
+          </form>}
+          {bankLines && bankLines.location_id === locationId && canReportsManage && <div className="toolbar">
+            <label className="field">Date window in days (optional)<input type="number" min={0} max={30} step={1} value={autoWindowDays} disabled={busy}
+              onChange={event => setAutoWindowDays(event.target.value)} /></label>
+            <button type="button" disabled={busy} onClick={() => void autoMatchBankLines()}>Match exact remaining amounts automatically</button>
+          </div>}
+          {autoRunId && canReportsManage && <form onSubmit={event => void undoAutoMatchRun(event)} aria-label="Undo automatic bank matching run" className="row-actions">
+            <label className="field">Reason for undo<input required maxLength={400} value={undoAutoReason} disabled={busy}
+              onChange={event => setUndoAutoReason(event.target.value)} /></label>
+            <button disabled={busy || !undoAutoReason.trim()}>Undo automatic run</button>
+            <button type="button" className="secondary" disabled={busy}
+              onClick={() => { setAutoRunId(null); setUndoAutoReason(''); }}>Keep matches</button>
+          </form>}
           {canReportsManage && <form onSubmit={event => void addBankLine(event)} aria-label="Add bank statement line">
             <label className="field">Bank account<select required value={bankLineDraft.account_id} disabled={busy}
               onChange={event => setBankLineDraft({ ...bankLineDraft, account_id: event.target.value })}>

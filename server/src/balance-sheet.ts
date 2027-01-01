@@ -996,6 +996,7 @@ const BANK_LINE_NOTES = [
   'Bank statement lines are entered by hand and stay unchanged. Void a line with a reason; a matched line must be unmatched first.',
   'A match links one statement line to one journal entry in the same location whose bank line equals the statement amount. Positive statement amounts are deposits (debit bank) and negative amounts are withdrawals (credit bank).',
   'Matching and unmatching are manual and do not change any report, cash balance, or journal entry.',
+  'Automatic bank reconciliation balance adjustments are not open statement lines.',
 ];
 
 const CURRENCY_NOTES = [
@@ -1067,6 +1068,7 @@ export async function bankStatementLinesReport(db: Kysely<unknown>, p: Principal
     FROM journal_entries e
     JOIN journal_lines l ON l.location_id=e.location_id AND l.entry_id=e.id AND l.account_code='bank'
     WHERE e.organization_id=${actor.orgId} AND e.location_id=${q.location_id}
+      AND e.source_type NOT IN ('bank_reconciliation','bank_reconciliation_void','bank_reconciliation_adjustment')
       AND NOT EXISTS (SELECT 1 FROM bank_statement_line_matches m WHERE m.journal_entry_id=e.id
         AND NOT EXISTS (SELECT 1 FROM bank_statement_line_match_voids mv WHERE mv.match_id=m.id))
     GROUP BY e.id, e.entry_date, e.note, e.entered_at

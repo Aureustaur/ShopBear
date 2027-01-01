@@ -2,6 +2,10 @@
 
 All notable changes to ShopBear are documented in this file.
 
+## Unreleased
+
+* **Automatic ledger postings for fixed assets, online orders, expense edits, and bank reconciliations:** Fixed assets now post acquisition (fixed assets against owner equity), monthly straight-line depreciation (expenses against fixed assets), disposal (cash proceeds and gain or loss against remaining fixed asset value), and void reversals. Shipped online orders post revenue to bank and income plus stock cost from inventory movements, and returns reverse both. Expense amount edits saved after the base expense post an adjustment on the edit date; date-only edits do not move saved entries. Store credit posts with POS sale and refund entries and has no separate source. Online order amounts post without currency conversion. Bank reconciliations adjust bank to the latest statement balance at each reconciliation date, against owner equity. The adjustment is only the gap between the statement balance and ledger bank, which already includes card sales and other bank transaction postings, so statement balances are not added on top of them. Bank transactions dated after a statement add to ledger bank normally. Statements post in date order, older statements added after a newer posted statement do not post, and voids restore the latest remaining statement balance plus bank transactions after it. These bank reconciliation entries are balance adjustments, not cash transactions, and are excluded from open bank statement lines. No migration is needed. Tests cover fixed assets, disposals, voids, online orders, returns, expense edits, bank reconciliation adjustments with card sales and voids, and POS store credit issues and redemptions through the existing sale and refund entries on isolated databases.
+
 ## v0.2.0 — 2026-12-27
 
 ### Added

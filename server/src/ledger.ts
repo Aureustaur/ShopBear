@@ -16,9 +16,13 @@ export type LedgerPostingsInput = z.infer<typeof ledgerPostingsInput>;
 export type LedgerOpeningInput = z.infer<typeof ledgerOpeningInput>;
 
 const POSTING_NOTES = [
-  'Automatic postings come from recorded POS sales and refunds, invoices and voids, invoice payments, customer deposits and refunds, expenses and voids, vendor bills and payments and voids, owner movements and voids, and sales tax remittances and voids through the selected date.',
-  'Fixed assets, bank reconciliations, store credit balances, online orders, and expense edits made after posting are not posted automatically. Record a manual correcting entry for those changes.',
-  'POS sales and refunds post cash, card and store credit tenders, income, sales tax owed, and cost of goods sold (stored line cost) against inventory. Expenses and cost of goods sold both use the expenses account. Expense tax amounts are not posted separately.',
+  'Automatic postings come from recorded POS sales and refunds, invoices and voids, invoice payments, customer deposits and refunds, expenses and voids, expense edits made after posting, vendor bills and payments and voids, owner movements and voids, sales tax remittances and voids, online order shipments and returns, and fixed assets including monthly straight-line depreciation, disposals, and voids through the selected date.',
+  'Bank reconciliations post an adjustment when ledger bank differs from the latest statement balance at a reconciliation date. The adjustment posts to bank against owner equity, so ledger bank equals the statement balance at that date without adding statement balances on top of card sales and other bank transaction postings. Bank transactions dated after that date add to ledger bank normally. Statements post in date order, and older statements added after a newer posted statement do not post. A void dated on or before the posting date posts the difference needed to return ledger bank to the latest remaining statement balance plus bank transactions after that statement date; when no active statement remains, only the bank transaction postings remain.',
+  'POS sales and refunds post cash, card and store credit tenders, income, sales tax owed, and cost of goods sold (stored line cost) against inventory. Store credit issued on refunds and redeemed on sales posts with those POS entries and has no separate source record.',
+  'Fixed asset additions credit owner equity because fixed assets have no payment account. Depreciation posts monthly against expenses and fixed assets. Disposal proceeds post to cash, with any gain to income or loss to expenses.',
+  'Online order totals post to bank and income in the order currency amount without conversion. Shipped stock cost and restocked cost come from inventory movements.',
+  'Expense edits after posting post the amount change on the edit date. Date-only expense edits do not move saved entries.',
+  'Expenses and cost of goods sold both use the expenses account. Expense tax amounts are not posted separately.',
   'Invoice cards, checks, bank transfers, and other non-cash payments post to bank. Automatic postings dated on or before a closed period date are skipped and counted. Source records are not frozen.',
   'Transaction dates use the database session time zone. Saved timestamps use transaction-start time, not commit time. Ledger cash can differ from the balance sheet cash line, which is built from manual amounts.',
 ];
@@ -32,7 +36,7 @@ const OPENING_NOTES = [
 const TRIAL_BALANCE_NOTES = [
   'The trial balance includes manual entries and automatic ledger postings dated on or before the selected date.',
   'Manual entries and automatic postings use the same accounting categories. Assets and expenses show debit balances; other accounts show credit balances.',
-  'Automatic postings skip closed period dates. Fixed assets, bank reconciliations, online orders, and some other records are not posted automatically; see the posting notes.',
+  'Automatic postings skip closed period dates. Bank reconciliation postings adjust bank to statement balances against owner equity and do not add statement balances on top of transaction postings. Date-only expense edits are not posted automatically; see the posting notes.',
   'Dates use the database session time zone. This trial balance is not a complete set of financial statements.',
 ];
 
@@ -81,6 +85,10 @@ class EntryBuilder {
     return sum;
   }
 
+  net(account: string): bigint {
+    return this.amounts.get(account) ?? 0n;
+  }
+
   lines(): Line[] {
     const lines: Line[] = [];
     for (const [account_code, amount] of this.amounts) {
@@ -92,6 +100,27 @@ class EntryBuilder {
 }
 
 type Candidate = { source_type: string; source_id: string; entry_date: string; original_date?: string; note: string; builder: EntryBuilder };
+
+const pad2 = (value: number): string => String(value).padStart(2, '0');
+
+function parseIsoDate(value: string): { year: number; month: number; day: number } {
+  const [year, month, day] = value.split('-').map(Number);
+  return { year: year ?? 0, month: month ?? 1, day: day ?? 1 };
+}
+
+function addMonthsFirstDay(value: string, months: number): string {
+  const { year, month } = parseIsoDate(value);
+  const index = year * 12 + (month - 1) + months;
+  const nextYear = Math.floor(index / 12);
+  const nextMonth = (index % 12) + 1;
+  return `${String(nextYear).padStart(4, '0')}-${pad2(nextMonth)}-01`;
+}
+
+function monthDifference(from: string, to: string): number {
+  const start = parseIsoDate(from);
+  const end = parseIsoDate(to);
+  return (end.year - start.year) * 12 + (end.month - start.month);
+}
 
 function candidate(sourceType: string, sourceId: unknown, entryDate: unknown, note: string, builder: EntryBuilder, originalDate?: unknown): Candidate {
   return {
@@ -234,13 +263,36 @@ async function buildCandidates(trx: Transaction<unknown>, orgId: string, locatio
     candidates.push(candidate('deposit_refund', row.id, row.entry_date, 'Customer deposit refunded', builder));
   }
 
-  // Expenses: recorded rows by expense date, and void reversals by void date.
+  // Expenses: recorded rows by expense date, edits after posting, and void reversals by void date.
   const expenses = (await sql<Row>`SELECT e.id, e.expense_date::text AS entry_date, e.amount::numeric(14,2)::text AS amount
     FROM expenses e WHERE e.organization_id=${orgId} AND e.location_id=${location} AND e.expense_date <= ${through}::date
     ORDER BY e.expense_date, e.created_at, e.id`.execute(trx)).rows;
   for (const row of expenses) {
     const builder = new EntryBuilder().debit('expenses', row.amount).credit('cash', row.amount);
     candidates.push(candidate('expense', row.id, row.entry_date, 'Expense', builder));
+  }
+  const expenseEdits = (await sql<Row>`SELECT h.id, h.recorded_at::date::text AS entry_date,
+      h.amount::numeric(14,2)::text AS amount, prev.amount::numeric(14,2)::text AS previous_amount
+    FROM expense_history h
+    JOIN journal_entries e ON e.organization_id=h.organization_id AND e.location_id=h.location_id
+      AND e.source_type='expense' AND e.source_id=h.expense_id::text AND e.automatic=true
+      AND e.entered_at < h.recorded_at
+    JOIN LATERAL (
+      SELECT p.amount FROM expense_history p
+      WHERE p.organization_id=h.organization_id AND p.location_id=h.location_id AND p.expense_id=h.expense_id
+        AND p.sequence < h.sequence
+      ORDER BY p.sequence DESC LIMIT 1
+    ) prev ON true
+    WHERE h.organization_id=${orgId} AND h.location_id=${location} AND h.event_type='updated'
+      AND h.recorded_at::date <= ${through}::date
+    ORDER BY h.recorded_at, h.sequence`.execute(trx)).rows;
+  for (const row of expenseEdits) {
+    const difference = toCents(row.amount) - toCents(row.previous_amount);
+    if (difference === 0n) continue;
+    const builder = difference > 0n
+      ? new EntryBuilder().debit('expenses', difference).credit('cash', difference)
+      : new EntryBuilder().debit('cash', -difference).credit('expenses', -difference);
+    candidates.push(candidate('expense_edit', row.id, row.entry_date, 'Expense edit adjustment', builder));
   }
   const expenseVoids = (await sql<Row>`SELECT v.id, v.created_at::date::text AS entry_date, e.expense_date::text AS original_date,
       e.amount::numeric(14,2)::text AS amount
@@ -333,6 +385,207 @@ async function buildCandidates(trx: Transaction<unknown>, orgId: string, locatio
   for (const row of remittanceVoids) {
     const builder = new EntryBuilder().debit('bank', row.amount).credit('sales_tax_owed', row.amount);
     candidates.push(candidate('tax_remittance_void', row.id, row.entry_date, 'Sales tax remittance void', builder, row.original_date));
+  }
+
+  // Online orders: revenue and cost when shipped, and reversals when returned.
+  const onlineSales = (await sql<Row>`SELECT o.id, o.shipped_at::date::text AS entry_date, o.total::numeric(14,2)::text AS total,
+      COALESCE((SELECT round(sum(-m.quantity_delta * m.unit_cost),2) FROM inventory_movements m
+        WHERE m.organization_id=o.organization_id AND m.location_id=o.location_id
+          AND m.reference_type='online_order' AND m.reference_id=o.id::text AND m.movement_type='online_sale'),0)::numeric(14,2)::text AS cost
+    FROM online_orders o WHERE o.organization_id=${orgId} AND o.location_id=${location}
+      AND o.status='shipped' AND o.shipped_at::date <= ${through}::date
+    ORDER BY o.shipped_at, o.id`.execute(trx)).rows;
+  for (const row of onlineSales) {
+    const builder = new EntryBuilder().debit('bank', row.total).credit('income', row.total);
+    const cost = toCents(row.cost);
+    if (cost > 0n) builder.debit('expenses', cost).credit('inventory', cost);
+    if (builder.lines().length >= 2) candidates.push(candidate('online_order_sale', row.id, row.entry_date, 'Online order shipped', builder));
+  }
+  const onlineReturns = (await sql<Row>`SELECT r.id, r.created_at::date::text AS entry_date, o.total::numeric(14,2)::text AS total,
+      COALESCE((SELECT round(sum(m.quantity_delta * m.unit_cost),2) FROM inventory_movements m
+        WHERE m.organization_id=o.organization_id AND m.location_id=o.location_id
+          AND m.reference_type='online_order' AND m.reference_id=o.id::text AND m.movement_type='online_return'),0)::numeric(14,2)::text AS restock_cost
+    FROM online_order_returns r JOIN online_orders o ON o.organization_id=r.organization_id AND o.location_id=r.location_id AND o.id=r.order_id
+    WHERE r.organization_id=${orgId} AND r.location_id=${location} AND r.created_at::date <= ${through}::date
+    ORDER BY r.created_at, r.id`.execute(trx)).rows;
+  for (const row of onlineReturns) {
+    const builder = new EntryBuilder().debit('income', row.total).credit('bank', row.total);
+    const restock = toCents(row.restock_cost);
+    if (restock > 0n) builder.debit('inventory', restock).credit('expenses', restock);
+    if (builder.lines().length >= 2) candidates.push(candidate('online_order_return', row.id, row.entry_date, 'Online order returned', builder));
+  }
+
+  // Fixed assets: acquisition, monthly straight-line depreciation, disposal, and void reversals.
+  const fixedAssets = (await sql<Row>`SELECT a.id, a.acquired_date::text AS acquired_date, a.cost::numeric(14,2)::text AS cost,
+      a.salvage_value::numeric(14,2)::text AS salvage_value, a.useful_life_months,
+      d.id AS disposal_id, d.disposal_date::text AS disposal_date, d.proceeds::numeric(14,2)::text AS proceeds,
+      v.id AS void_id, v.created_at::date::text AS void_date
+    FROM fixed_assets a
+    LEFT JOIN fixed_asset_disposals d ON d.organization_id=a.organization_id AND d.location_id=a.location_id AND d.asset_id=a.id
+    LEFT JOIN fixed_asset_voids v ON v.organization_id=a.organization_id AND v.location_id=a.location_id AND v.asset_id=a.id
+    WHERE a.organization_id=${orgId} AND a.location_id=${location} AND a.acquired_date <= ${through}::date
+    ORDER BY a.acquired_date, a.entered_at, a.id`.execute(trx)).rows;
+  for (const row of fixedAssets) {
+    const assetId = String(row.id);
+    const acquiredDate = String(row.acquired_date);
+    const cost = toCents(row.cost);
+    const salvage = toCents(row.salvage_value);
+    const usefulLife = row.useful_life_months === null || row.useful_life_months === undefined ? null : Number(row.useful_life_months);
+    const disposalDate = row.disposal_date === null ? null : String(row.disposal_date);
+    const voidId = row.void_id === null ? null : String(row.void_id);
+    const voidDate = row.void_date === null ? null : String(row.void_date);
+    if (voidId) {
+      if (voidDate && voidDate <= through) {
+        const prior = (await sql<{ account_code: string; net: string }>`SELECT l.account_code, sum(l.debit - l.credit)::numeric(30,2)::text AS net
+          FROM journal_entries e JOIN journal_lines l ON l.entry_id=e.id AND l.location_id=e.location_id
+          WHERE e.organization_id=${orgId} AND e.location_id=${location} AND e.automatic=true
+            AND ((e.source_type='fixed_asset' AND e.source_id=${assetId})
+              OR (e.source_type='fixed_asset_depreciation' AND e.source_id LIKE ${`${assetId}:%`}))
+          GROUP BY l.account_code`.execute(trx)).rows;
+        const builder = new EntryBuilder();
+        for (const line of prior) {
+          const net = toCents(line.net);
+          if (net > 0n) builder.credit(line.account_code, net);
+          else if (net < 0n) builder.debit(line.account_code, -net);
+        }
+        if (builder.lines().length >= 2) candidates.push(candidate('fixed_asset_void', voidId, voidDate, 'Fixed asset void', builder));
+      }
+      continue;
+    }
+    candidates.push(candidate('fixed_asset', assetId, acquiredDate, 'Fixed asset acquired', new EntryBuilder().debit('fixed_assets', cost).credit('owner_equity', cost)));
+    const depreciable = cost - salvage;
+    let accumulated = 0n;
+    if (usefulLife !== null && usefulLife > 0 && depreciable > 0n) {
+      const elapsed = Math.max(0, Math.min(usefulLife, monthDifference(acquiredDate, through)));
+      let previous = 0n;
+      for (let month = 1; month <= elapsed; month += 1) {
+        const entryDate = addMonthsFirstDay(acquiredDate, month);
+        if (disposalDate !== null && entryDate >= disposalDate) break;
+        const cumulative = (depreciable * BigInt(month) * 2n + BigInt(usefulLife)) / (2n * BigInt(usefulLife));
+        const target = cumulative > depreciable ? depreciable : cumulative;
+        const amount = target - previous;
+        previous = target;
+        if (amount <= 0n) continue;
+        accumulated += amount;
+        candidates.push(candidate('fixed_asset_depreciation', `${assetId}:${month}`, entryDate, 'Fixed asset depreciation',
+          new EntryBuilder().debit('expenses', amount).credit('fixed_assets', amount)));
+      }
+    }
+    if (disposalDate && disposalDate <= through) {
+      const proceeds = toCents(row.proceeds);
+      const netBookValue = cost - accumulated;
+      const builder = new EntryBuilder();
+      if (proceeds > 0n) builder.debit('cash', proceeds);
+      if (netBookValue > proceeds) builder.debit('expenses', netBookValue - proceeds);
+      if (netBookValue > 0n) builder.credit('fixed_assets', netBookValue);
+      if (proceeds > netBookValue) builder.credit('income', proceeds - netBookValue);
+      if (builder.lines().length >= 2) candidates.push(candidate('fixed_asset_disposal', row.disposal_id, disposalDate, 'Fixed asset disposed', builder));
+    }
+  }
+
+  // Bank reconciliations: adjust ledger bank to statement balances without adding them on top of bank transaction postings.
+  type Reconciliation = {
+    id: string; account: string; date: string; balance: bigint; enteredAt: string;
+    voidId: string | null; voidDate: string | null; voidCreatedAt: string | null;
+  };
+  const rawReconciliations = (await sql<Row>`SELECT r.id, r.account_id, r.reconciliation_date::text AS entry_date,
+      r.statement_balance::numeric(30,2)::text AS statement_balance, r.entered_at::text AS entered_at,
+      rv.id AS void_id, rv.created_at::date::text AS void_date, rv.created_at::text AS void_created_at
+    FROM bank_reconciliations r
+    JOIN bank_accounts a ON a.organization_id=r.organization_id AND a.location_id=r.location_id AND a.id=r.account_id
+    LEFT JOIN bank_reconciliation_voids rv ON rv.organization_id=r.organization_id AND rv.location_id=r.location_id
+      AND rv.reconciliation_id=r.id
+    WHERE r.organization_id=${orgId} AND r.location_id=${location}
+    ORDER BY r.reconciliation_date, r.entered_at, r.id`.execute(trx)).rows;
+  const reconciliations: Reconciliation[] = rawReconciliations.map(row => ({
+    id: String(row.id), account: String(row.account_id), date: String(row.entry_date), balance: toCents(row.statement_balance),
+    enteredAt: String(row.entered_at),
+    voidId: row.void_id === null || row.void_id === undefined ? null : String(row.void_id),
+    voidDate: row.void_date === null || row.void_date === undefined ? null : String(row.void_date),
+    voidCreatedAt: row.void_created_at === null || row.void_created_at === undefined ? null : String(row.void_created_at),
+  }));
+  const isReconciliationType = (value: string) => value === 'bank_reconciliation' || value === 'bank_reconciliation_void' || value === 'bank_reconciliation_adjustment';
+  const latestByAccount = (rows: Reconciliation[], maxDate?: string): Map<string, Reconciliation> => {
+    const latest = new Map<string, Reconciliation>();
+    for (const row of rows) {
+      if (maxDate && row.date > maxDate) continue;
+      const current = latest.get(row.account);
+      if (!current || row.date > current.date || (row.date === current.date && (row.enteredAt > current.enteredAt || (row.enteredAt === current.enteredAt && row.id > current.id)))) {
+        latest.set(row.account, row);
+      }
+    }
+    return latest;
+  };
+  const existingAutomatic = (await sql<{ source_type: string; source_id: string }>`SELECT source_type, source_id FROM journal_entries
+    WHERE organization_id=${orgId} AND location_id=${location} AND automatic=true`.execute(trx)).rows;
+  const existingSourceKeys = new Set(existingAutomatic.map(row => `${String(row.source_type)}:${String(row.source_id)}`));
+  const postedRec = new Set(existingAutomatic.filter(row => String(row.source_type) === 'bank_reconciliation').map(row => String(row.source_id)));
+  const postedVoid = new Set(existingAutomatic.filter(row => String(row.source_type) === 'bank_reconciliation_void').map(row => String(row.source_id)));
+  const existingBankRows = (await sql<{ entry_date: string; source_type: string; bank_amount: string }>`SELECT e.entry_date::text AS entry_date, e.source_type,
+      COALESCE(sum(l.debit - l.credit),0)::numeric(30,2)::text AS bank_amount
+    FROM journal_entries e JOIN journal_lines l ON l.entry_id=e.id AND l.location_id=e.location_id AND l.account_code='bank'
+    WHERE e.organization_id=${orgId} AND e.location_id=${location} AND e.entry_date <= ${through}::date
+    GROUP BY e.id, e.entry_date, e.source_type`.execute(trx)).rows
+    .map(row => ({ date: String(row.entry_date), sourceType: String(row.source_type), bank: toCents(row.bank_amount) }));
+  const bankThrough = (date: string, includeReconciliation: boolean): bigint => {
+    let sum = 0n;
+    for (const row of existingBankRows) {
+      if (row.date > date) continue;
+      if (!includeReconciliation && isReconciliationType(row.sourceType)) continue;
+      sum += row.bank;
+    }
+    for (const item of candidates) {
+      if (item.entry_date > date) continue;
+      if (!includeReconciliation && isReconciliationType(item.source_type)) continue;
+      if (existingSourceKeys.has(`${item.source_type}:${item.source_id}`)) continue;
+      sum += item.builder.net('bank');
+    }
+    return sum;
+  };
+  const adjustment = (difference: bigint): EntryBuilder => difference > 0n
+    ? new EntryBuilder().debit('bank', difference).credit('owner_equity', difference)
+    : new EntryBuilder().debit('owner_equity', -difference).credit('bank', -difference);
+
+  const activeThrough = reconciliations.filter(row => row.date <= through && !(row.voidDate && row.voidDate <= through));
+  const latestPostedDateByAccount = new Map<string, string>();
+  for (const row of reconciliations) {
+    if (!postedRec.has(row.id)) continue;
+    const previous = latestPostedDateByAccount.get(row.account);
+    if (!previous || row.date > previous) latestPostedDateByAccount.set(row.account, row.date);
+  }
+  for (const row of activeThrough) {
+    if (postedRec.has(row.id)) continue;
+    const latestPosted = latestPostedDateByAccount.get(row.account);
+    if (latestPosted && row.date < latestPosted) continue;
+    const latest = latestByAccount(activeThrough, row.date);
+    let target = 0n;
+    for (const current of latest.values()) target += current.balance;
+    const difference = target - bankThrough(row.date, true);
+    if (difference === 0n) continue;
+    candidates.push(candidate('bank_reconciliation', row.id, row.date, 'Bank reconciliation statement balance', adjustment(difference)));
+  }
+
+  const voidEvents = reconciliations
+    .filter(row => row.voidId !== null && row.voidDate !== null && row.voidDate <= through && row.voidCreatedAt !== null)
+    .map(row => ({ id: row.voidId as string, date: row.voidDate as string, createdAt: row.voidCreatedAt as string }))
+    .sort((a, b) => a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  for (const event of voidEvents) {
+    if (postedVoid.has(event.id)) continue;
+    const remaining = reconciliations.filter(row => row.date <= event.date
+      && (row.voidId === null || (row.voidCreatedAt !== null && row.voidCreatedAt > event.createdAt)));
+    const latest = latestByAccount(remaining, event.date);
+    let target = 0n;
+    let latestDate: string | null = null;
+    for (const current of latest.values()) {
+      target += current.balance;
+      if (!latestDate || current.date > latestDate) latestDate = current.date;
+    }
+    const nonReconciliationThrough = bankThrough(event.date, false);
+    if (latestDate) target += nonReconciliationThrough - bankThrough(latestDate, false);
+    else target = nonReconciliationThrough;
+    const difference = target - bankThrough(event.date, true);
+    if (difference === 0n) continue;
+    candidates.push(candidate('bank_reconciliation_void', event.id, event.date, 'Bank reconciliation void', adjustment(difference)));
   }
 
   return candidates;
